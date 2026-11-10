@@ -1,0 +1,475 @@
+// Daemon.cs - 常驻守护（启动即扫一次 + 新设备接入扫描 + 子进程调度 + 心跳）
+// Resident daemon: one scan at startup, scan on new device arrival, child-process dispatch, heartbeat
+// 设计要点 / design notes:
+//   1) 启动时不无条件重扫：状态为 complete 且卷指纹未变则跳过（C 盘 238 万条重扫要 10 分钟）
+//      no unconditional rescan at startup: skip when the state is complete and the volume fingerprint is unchanged
+//   2) 去抖：同一卷 60 秒内重复到达只处理一次；正在扫的卷不再起第二个子进程
+//      debounce: repeated arrivals within 60 s are handled once; a volume already scanning is never duplicated
+//   3) 子进程隔离：每个卷的扫描跑在独立子进程里，主守护只调度不干活
+//      isolation: every volume scan runs in its own child process; the daemon only schedules
+//   4) 孤儿策略：主守护被杀时，正在跑的子进程**继续跑完**（扫描幂等且可续跑，杀掉会浪费已扫结果）；
+//      守护重启后靠「卷指纹 + 状态文件」识别已完成，不会重复扫描
+//      orphan policy: a running child keeps going when the daemon is killed (scans are idempotent and resumable;
+//      killing would waste the partial result); after a restart the fingerprint plus state file prevent a rescan
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+
+namespace FastDiskInfo
+{
+    internal sealed class DaemonOptions
+    {
+        internal string OutRoot = @"C:\FastDiskInfo";
+        internal string RulesPath;
+        internal List<string> Include = new List<string>();   // 空 = 全部卷 / empty means every volume
+        internal int PollSecs = 15;
+        internal int HeartbeatSecs = 10;
+        internal int DebounceSecs = 60;
+        internal bool StartupScan = true;
+        internal int StartupDelaySecs = 20;                   // 等虚拟盘（CloudDrive 等）挂载完成 / wait for virtual volumes to mount
+        internal bool EnableWmi = true;
+
+        // 测试钩子（默认关闭）：伪造设备到达事件，走同一个 OnArrival 处理链
+        // test hook (off by default): fabricate an arrival event that goes through the same OnArrival path
+        internal string SimulateArrival = null;
+        internal int SimulateDelaySecs = 15;
+    }
+
+    internal sealed class DriveRuntime
+    {
+        internal string Drive = string.Empty;
+        internal DateTime LastHandledUtc = DateTime.MinValue;
+        internal DateTime LastScanStartUtc = DateTime.MinValue;
+        internal DateTime LastScanEndUtc = DateTime.MinValue;
+        internal string LastResult = string.Empty;
+        internal Process Child;
+        internal string ChildStartedAt = string.Empty;
+    }
+
+    internal static class Daemon
+    {
+        private static DaemonOptions s_opt;
+        private static readonly Dictionary<string, DriveRuntime> s_runtime = new Dictionary<string, DriveRuntime>(StringComparer.OrdinalIgnoreCase);
+        private static readonly List<string> s_queue = new List<string>();
+        private static HeartbeatState s_heartbeat;
+        private static string s_stateDir;
+
+        internal static int Run(DaemonOptions opt)
+        {
+            s_opt = opt;
+            s_stateDir = Path.Combine(opt.OutRoot, "_state");
+            if (!Directory.Exists(s_stateDir)) Directory.CreateDirectory(s_stateDir);
+
+            // 单实例：同一份输出根只允许一个守护 / singleton: one daemon per output root
+            var mutex = new Mutex(false, @"Local\FastDiskInfo.Daemon");
+            bool acquired = false;
+            try
+            {
+                acquired = mutex.WaitOne(0);
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            if (!acquired)
+            {
+                Log.Error("[daemon] 已有守护在运行，本实例退出 / another daemon is already running, exiting");
+                return 12;
+            }
+
+            s_heartbeat = new HeartbeatState();
+            s_heartbeat.Version = Program.AppVersion;
+            s_heartbeat.StartedUtc = DateTime.UtcNow;
+
+            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                "[daemon] 启动 / starting version={0} out='{1}' include=[{2}] poll={3}s heartbeat={4}s debounce={5}s startupScan={6}",
+                Program.AppVersion, opt.OutRoot, string.Join(",", opt.Include.ToArray()),
+                opt.PollSecs, opt.HeartbeatSecs, opt.DebounceSecs, opt.StartupScan));
+
+            var poll = new PollVolumeWatcher();
+            poll.Prime();
+
+            WmiVolumeWatcher wmi = null;
+            if (opt.EnableWmi)
+            {
+                wmi = new WmiVolumeWatcher(delegate(VolumeEvent ev) { OnArrival(ev); });
+                if (!wmi.TryStart())
+                {
+                    s_heartbeat.WatchMode = "poll (wmi failed: " + (wmi.InitError ?? "unknown") + ")";
+                }
+                else
+                {
+                    s_heartbeat.WatchMode = "wmi+poll";
+                }
+            }
+            else
+            {
+                s_heartbeat.WatchMode = "poll";
+            }
+
+            Heartbeat.Write(s_stateDir, s_heartbeat);
+
+            try
+            {
+                // ---- 启动即扫一次（只扫未完成或指纹变化的卷）/ one startup scan, only for unfinished or changed volumes
+                if (opt.StartupScan)
+                {
+                    if (opt.StartupDelaySecs > 0)
+                    {
+                        Log.Info("[daemon] 启动扫描前等待 " + opt.StartupDelaySecs + " 秒（等虚拟盘挂载）/ waiting before the startup scan");
+                        Thread.Sleep(opt.StartupDelaySecs * 1000);
+                    }
+                    StartupScanPass();
+                }
+
+                DateTime lastHeartbeat = DateTime.UtcNow;
+
+                // ---- 测试钩子：伪造两次到达（第二次用于验证去抖）/ test hook: two fabricated arrivals (the second proves debounce)
+                if (!string.IsNullOrEmpty(opt.SimulateArrival))
+                {
+                    Log.Warn("[test] 伪造到达事件已启用（真实热插拔未覆盖）/ fabricated arrival enabled (real hot-plug not covered)");
+                    Thread.Sleep(opt.SimulateDelaySecs * 1000);
+
+                    var sim1 = new VolumeEvent();
+                    sim1.Kind = VolumeEventKind.Arrival;
+                    sim1.Drive = opt.SimulateArrival;
+                    sim1.Source = "simulated";
+                    OnArrival(sim1);
+
+                    Thread.Sleep(5000);
+
+                    var sim2 = new VolumeEvent();
+                    sim2.Kind = VolumeEventKind.Arrival;
+                    sim2.Drive = opt.SimulateArrival;
+                    sim2.Source = "simulated(dup)";
+                    OnArrival(sim2);
+                }
+
+                // ---- 主循环 / main loop ----
+                while (true)
+                {
+                    // 1) 轮询兜底 / polling fallback
+                    foreach (VolumeEvent ev in poll.Check())
+                    {
+                        if (ev.Kind == VolumeEventKind.Arrival) OnArrival(ev);
+                        else if (ev.Kind == VolumeEventKind.Removal) Log.Info("[poll] 卷离线 / volume removed: " + ev.Drive);
+                    }
+
+                    // 2) 处理排队中的扫描 / handle queued scans
+                    PumpQueue();
+
+                    // 3) 回收已结束的子进程 / reap finished children
+                    ReapChildren();
+
+                    // 4) 心跳 / heartbeat
+                    if ((DateTime.UtcNow - lastHeartbeat).TotalSeconds >= opt.HeartbeatSecs)
+                    {
+                        lastHeartbeat = DateTime.UtcNow;
+                        s_heartbeat.PendingScans = s_queue.Count;
+                        s_heartbeat.DrivesManaged = ManagedDrives().Count;
+                        Heartbeat.Write(s_stateDir, s_heartbeat);
+                    }
+
+                    Thread.Sleep(opt.PollSecs * 1000);
+                }
+            }
+            finally
+            {
+                if (wmi != null) wmi.Dispose();
+                try { mutex.ReleaseMutex(); } catch { }
+                try { mutex.Dispose(); } catch { }
+            }
+        }
+
+        // ---- 启动扫描判定 / startup scan decision ----
+        private static void StartupScanPass()
+        {
+            foreach (string drive in ManagedDrives())
+            {
+                DriveRuntime rt = GetRuntime(drive);
+                ScanStateFile st = LoadState(drive);
+                string fp = Fingerprint(drive);
+
+                if (st != null && st.ScanState == "complete" && !string.IsNullOrEmpty(st.Fingerprint) && st.Fingerprint == fp)
+                {
+                    Log.Info(string.Format(CultureInfo.InvariantCulture,
+                        "[startup] {0} 已完成且卷指纹未变，跳过 / already complete with unchanged fingerprint, skip (fingerprint={1})", drive, fp));
+                    rt.LastResult = "skipped(complete)";
+                    continue;
+                }
+
+                string reason;
+                if (st == null) reason = "no state";
+                else if (st.ScanState != "complete") reason = "state=" + st.ScanState;
+                else reason = "fingerprint changed";
+
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "[startup] {0} 需要扫描（{1}）/ needs a scan: {1}", drive, reason));
+                Enqueue(drive, "startup:" + reason);
+            }
+        }
+
+        // ---- 事件处理 / event handling ----
+        private static void OnArrival(VolumeEvent ev)
+        {
+            s_heartbeat.LastEventAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+            s_heartbeat.LastEvent = string.Format(CultureInfo.InvariantCulture, "{0} {1} ({2})",
+                ev.Kind, string.IsNullOrEmpty(ev.Drive) ? "?" : ev.Drive, ev.Source);
+
+            if (string.IsNullOrEmpty(ev.Drive))
+            {
+                // WMI 有时给不出盘符，用轮询补齐 / WMI sometimes has no drive name; let polling fill the gap
+                Log.Info("[event] 到达事件无盘符，交给轮询处理 / arrival without a drive name, handled by polling");
+                return;
+            }
+            if (!IsIncluded(ev.Drive))
+            {
+                Log.Info("[event] " + ev.Drive + " 不在 --include 范围内，忽略 / not included, ignored");
+                return;
+            }
+
+            DriveRuntime rt = GetRuntime(ev.Drive);
+            double ageSec = (DateTime.UtcNow - rt.LastHandledUtc).TotalSeconds;
+            if (rt.LastHandledUtc != DateTime.MinValue && ageSec < s_opt.DebounceSecs)
+            {
+                // 去抖：60 秒内重复到达只处理一次 / debounce: one handling per 60 s
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "[debounce] {0} arrival ignored (scanned {1:F0}s ago, debounce {2}s)",
+                    ev.Drive, ageSec, s_opt.DebounceSecs));
+                return;
+            }
+
+            if (rt.Child != null && !rt.Child.HasExited)
+            {
+                Log.Info("[event] " + ev.Drive + " 正在扫描中，忽略重复到达 / already scanning, duplicate arrival ignored");
+                return;
+            }
+
+            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                "[event] {0} 到达（{1}），安排扫描 / arrival, scheduling a scan", ev.Drive, ev.Source));
+            Enqueue(ev.Drive, "arrival:" + ev.Source);
+        }
+
+        private static void Enqueue(string drive, string reason)
+        {
+            if (!s_queue.Contains(drive)) s_queue.Add(drive);
+            Log.Info("[queue] " + drive + " 入队（" + reason + "）/ queued");
+            PumpQueue();
+        }
+
+        // ---- 子进程调度 / child dispatch ----
+        private static void PumpQueue()
+        {
+            for (int i = 0; i < s_queue.Count; i++)
+            {
+                string drive = s_queue[i];
+                DriveRuntime rt = GetRuntime(drive);
+
+                if (rt.Child != null && !rt.Child.HasExited) continue;
+
+                if (!Directory.Exists(ArgParser.DriveRoot(drive)))
+                {
+                    Log.Warn("[queue] " + drive + " 已不存在，出队 / no longer present, dropped");
+                    s_queue.RemoveAt(i);
+                    i--;
+                    continue;
+                }
+
+                // 别的进程正在扫同一卷？看状态文件的更新时间 / is another process scanning this volume?
+                ScanStateFile st = LoadState(drive);
+                if (st != null && st.ScanState == "running")
+                {
+                    DateTime updated;
+                    if (DateTime.TryParse(st.UpdatedAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out updated)
+                        && (DateTime.Now - updated).TotalSeconds < 300)
+                    {
+                        Log.Info("[queue] " + drive + " 有其它进程在扫（state=running, " +
+                                 (int)(DateTime.Now - updated).TotalSeconds + " 秒前更新），本轮跳过 / another process is scanning");
+                        s_queue.RemoveAt(i);
+                        i--;
+                        continue;
+                    }
+                }
+
+                if (TrySpawnChild(drive, rt, st))
+                {
+                    s_queue.RemoveAt(i);
+                    i--;
+                }
+            }
+        }
+
+        private static bool TrySpawnChild(string drive, DriveRuntime rt, ScanStateFile st)
+        {
+            try
+            {
+                string exe = System.Reflection.Assembly.GetEntryAssembly().Location;
+                var args = new List<string>();
+                args.Add("--once");
+                args.Add(drive);
+                args.Add("--child");
+                args.Add("--out");
+                args.Add(s_opt.OutRoot);
+                if (!string.IsNullOrEmpty(s_opt.RulesPath))
+                {
+                    args.Add("--rules");
+                    args.Add(s_opt.RulesPath);
+                }
+                args.Add("--fingerprint");
+                args.Add(Fingerprint(drive));
+                // 上次没扫完且是直枚举 → 续跑 / resume a previous unfinished direct scan
+                if (st != null && st.Engine == "direct" &&
+                    (st.ScanState == "partial" || st.ScanState == "interrupted" || st.ScanState == "running"))
+                {
+                    args.Add("--resume");
+                }
+
+                var psi = new ProcessStartInfo();
+                psi.FileName = exe;
+                psi.Arguments = JoinArgs(args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                psi.WorkingDirectory = Path.GetDirectoryName(exe);
+
+                rt.ChildStartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                rt.LastScanStartUtc = DateTime.UtcNow;
+                rt.LastHandledUtc = DateTime.UtcNow;
+                rt.Child = Process.Start(psi);
+
+                s_heartbeat.LastScanDrive = drive;
+                s_heartbeat.LastScanState = "running";
+                s_heartbeat.LastScanStartedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+                s_heartbeat.LastScanFinishedAt = string.Empty;
+                Heartbeat.Write(s_stateDir, s_heartbeat);
+
+                Log.Info("[spawn] " + drive + " 子进程已启动 pid=" + rt.Child.Id + " args=" + psi.Arguments);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[spawn] " + drive + " 子进程启动失败 / cannot start child: " + ex.GetType().Name + ": " + ex.Message);
+                rt.LastHandledUtc = DateTime.UtcNow;
+                return false;
+            }
+        }
+
+        private static void ReapChildren()
+        {
+            foreach (var pair in s_runtime)
+            {
+                DriveRuntime rt = pair.Value;
+                if (rt.Child == null || !rt.Child.HasExited) continue;
+
+                int code = 0;
+                try { code = rt.Child.ExitCode; } catch { }
+                rt.LastScanEndUtc = DateTime.UtcNow;
+                ScanStateFile st = LoadState(pair.Key);
+                rt.LastResult = (st != null ? st.ScanState : "unknown") + " exit=" + code;
+
+                s_heartbeat.LastScanDrive = pair.Key;
+                s_heartbeat.LastScanState = st != null ? st.ScanState : "unknown";
+                s_heartbeat.LastScanFinishedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+                s_heartbeat.LastScanImage = string.Format(CultureInfo.InvariantCulture,
+                    "files={0} folders={1} bytes={2}", st != null ? st.Counters.Files : 0,
+                    st != null ? st.Counters.Folders : 0, st != null ? st.Counters.Bytes : 0);
+                Heartbeat.Write(s_stateDir, s_heartbeat);
+
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "[reap] {0} 子进程结束 exit={1} state={2} files={3} folders={4}",
+                    pair.Key, code, st != null ? st.ScanState : "unknown",
+                    st != null ? st.Counters.Files : 0, st != null ? st.Counters.Folders : 0));
+
+                try { rt.Child.Dispose(); } catch { }
+                rt.Child = null;
+            }
+        }
+
+        // ---- 辅助 / helpers ----
+        private static string JoinArgs(List<string> args)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (string a in args)
+            {
+                if (sb.Length > 0) sb.Append(' ');
+                if (a.IndexOf(' ') >= 0) sb.Append('"').Append(a).Append('"');
+                else sb.Append(a);
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsIncluded(string drive)
+        {
+            if (s_opt.Include == null || s_opt.Include.Count == 0) return true;
+            foreach (string inc in s_opt.Include)
+            {
+                if (string.Equals(inc, drive, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static List<string> ManagedDrives()
+        {
+            var list = new List<string>();
+            try
+            {
+                foreach (DriveInfo di in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (!di.IsReady) continue;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    string letter = di.Name.Substring(0, 1).ToUpperInvariant() + ":";
+                    if (!IsIncluded(letter)) continue;
+                    list.Add(letter);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[daemon] 枚举盘符失败 / cannot enumerate drives: " + ex.Message);
+            }
+            return list;
+        }
+
+        private static DriveRuntime GetRuntime(string drive)
+        {
+            DriveRuntime rt;
+            if (!s_runtime.TryGetValue(drive, out rt))
+            {
+                rt = new DriveRuntime();
+                rt.Drive = drive;
+                s_runtime[drive] = rt;
+            }
+            return rt;
+        }
+
+        private static ScanStateFile LoadState(string drive)
+        {
+            string volumeId = drive.Substring(0, 1).ToUpperInvariant();
+            return ScanStateFile.Load(ScanStateFile.PathFor(s_stateDir, volumeId));
+        }
+
+        // 卷指纹：类型 + 卷标 + 文件系统 + 容量（换盘/扩容都会变）
+        // volume fingerprint: type + label + filesystem + capacity (a swapped or resized volume changes it)
+        internal static string Fingerprint(string drive)
+        {
+            try
+            {
+                var di = new DriveInfo(drive.Substring(0, 1));
+                return string.Format(CultureInfo.InvariantCulture, "v1|{0}|{1}|{2}|{3}",
+                    di.DriveType, di.VolumeLabel, di.DriveFormat, di.TotalSize);
+            }
+            catch (Exception ex)
+            {
+                return "v1|unknown|" + ex.GetType().Name;
+            }
+        }
+    }
+}

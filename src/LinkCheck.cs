@@ -1,0 +1,136 @@
+// LinkCheck.cs - Obsidian 双链机械校验 / mechanical wiki-link verification
+// 用途 / purpose:
+//   抽出所有 [[目标]]，检查每一个目标都能解析到真实存在的笔记文件；悬空链接必须为 0 才算通过。
+//   extract every [[target]] and check that each target resolves to a real note file. Any dangling link fails.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace FastDiskInfo
+{
+    internal sealed class LinkCheckResult
+    {
+        internal int FilesScanned;
+        internal int LinksTotal;
+        internal int LinksResolved;
+        internal readonly List<string> Dangling = new List<string>();
+        internal readonly List<string> BackLinkMissing = new List<string>();
+        internal int BackLinkChecks;
+        internal int BackLinkOk;
+
+        internal bool Ok { get { return Dangling.Count == 0; } }
+    }
+
+    internal static class LinkCheck
+    {
+        internal static LinkCheckResult Run(string outRoot)
+        {
+            var result = new LinkCheckResult();
+            if (!Directory.Exists(outRoot))
+            {
+                result.Dangling.Add("输出目录不存在 / output directory missing: " + outRoot);
+                return result;
+            }
+
+            // 收集所有笔记文件，建立「文件名 -> 路径」索引 / index every note file by file name
+            var byName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var allFiles = new List<string>();
+            foreach (string f in Directory.GetFiles(outRoot, "*.md", SearchOption.AllDirectories))
+            {
+                allFiles.Add(f);
+                string name = Path.GetFileNameWithoutExtension(f);
+                if (!byName.ContainsKey(name)) byName.Add(name, f);
+            }
+
+            foreach (string file in allFiles)
+            {
+                result.FilesScanned++;
+                string text = File.ReadAllText(file, Encoding.UTF8);
+                foreach (string raw in ExtractLinks(text))
+                {
+                    result.LinksTotal++;
+                    string target = NormalizeTarget(raw);
+                    if (target.Length == 0) continue;
+
+                    bool resolved = byName.ContainsKey(target);
+                    if (!resolved)
+                    {
+                        // 允许带相对路径的写法：[[目录/笔记]] / allow path-qualified targets
+                        string baseName = Path.GetFileNameWithoutExtension(target.Replace('/', '\\'));
+                        if (!string.IsNullOrEmpty(baseName) && byName.ContainsKey(baseName)) resolved = true;
+                    }
+
+                    if (resolved) result.LinksResolved++;
+                    else result.Dangling.Add(Path.GetFileName(file) + " -> [[" + raw + "]]");
+                }
+
+                // 反向链接检查：除总索引外，每篇笔记都应有「上级：[[...]]」指回父笔记
+                // back link check: every note except the master index must point back to its parent
+                string fileName = Path.GetFileNameWithoutExtension(file);
+                if (fileName.EndsWith("_index", StringComparison.OrdinalIgnoreCase)) continue;
+                if (fileName.StartsWith("_", StringComparison.Ordinal)) continue;
+
+                result.BackLinkChecks++;
+                const string BackLinkMarker = "上级：[[";
+                int idx = text.IndexOf(BackLinkMarker, StringComparison.Ordinal);
+                if (idx >= 0)
+                {
+                    int end = text.IndexOf("]]", idx, StringComparison.Ordinal);
+                    if (end > idx)
+                    {
+                        // 注意：中文字符在 UTF-16 里也是 1 个 char，长度必须用常量长度而不是估算
+                        // note: CJK characters are one UTF-16 code unit each, so use the marker length itself
+                        int start = idx + BackLinkMarker.Length;
+                        string parent = text.Substring(start, end - start);
+                        string pn = NormalizeTarget(parent);
+                        if (byName.ContainsKey(pn)) result.BackLinkOk++;
+                        else result.BackLinkMissing.Add(fileName + " -> 上级 [[" + parent + "]]");
+                    }
+                    else
+                    {
+                        result.BackLinkMissing.Add(fileName + " -> 上级链接格式异常");
+                    }
+                }
+                else
+                {
+                    result.BackLinkMissing.Add(fileName + " -> 缺少「上级：[[...]]」行");
+                }
+            }
+
+            return result;
+        }
+
+        // 抽出所有 [[...]] / extract every wiki link target
+        private static List<string> ExtractLinks(string text)
+        {
+            var list = new List<string>();
+            int i = 0;
+            while (true)
+            {
+                int start = text.IndexOf("[[", i, StringComparison.Ordinal);
+                if (start < 0) break;
+                int end = text.IndexOf("]]", start + 2, StringComparison.Ordinal);
+                if (end < 0) break;
+                list.Add(text.Substring(start + 2, end - start - 2));
+                i = end + 2;
+            }
+            return list;
+        }
+
+        // 规范化目标：去掉别名（| 之后）与标题锚点（# 之后）
+        // normalize: drop the alias (after |) and any heading anchor (after #)
+        private static string NormalizeTarget(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            string s = raw.Trim();
+            int pipe = s.IndexOf('|');
+            if (pipe >= 0) s = s.Substring(0, pipe);
+            int hash = s.IndexOf('#');
+            if (hash >= 0) s = s.Substring(0, hash);
+            s = s.Trim();
+            if (s.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) s = s.Substring(0, s.Length - 3);
+            return s;
+        }
+    }
+}

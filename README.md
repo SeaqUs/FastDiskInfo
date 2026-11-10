@@ -1,0 +1,143 @@
+# FastDiskInfo
+
+存储设备快照索引器 / Storage device snapshot indexer
+
+每次有新存储设备接入（含网盘）时，为该设备建立「快照式索引」——只含**文件大小、建立日期、名称、格式**，**不含文件内容**——输出为 Markdown（每盘一篇总索引 + 按目录分层的笔记），并生成 Obsidian 双链，可在 Obsidian 中直接形成关系图。
+
+Every time a storage device is attached (including network drives), FastDiskInfo builds a snapshot index containing only **size / creation date / name / format** — never file contents — and writes it as Markdown (one master index per volume plus per-directory notes) with Obsidian wiki links so the vault forms a graph.
+
+---
+
+## 1. 构建 / Build
+
+本机无 .NET SDK，只用 Framework 自带的 `csc.exe`，零第三方依赖（除框架自带 `System.Management.dll` 用于 WMI）。
+There is no .NET SDK on the machine; the build uses the bundled `csc.exe` with zero third-party dependencies (only the framework's own `System.Management.dll` for WMI).
+
+```powershell
+$src = "C:\deepseekHarness_projects\FastDiskInfo\src"
+& "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" `
+    /nologo /platform:x64 /optimize+ /warn:4 /target:exe /r:System.Management.dll `
+    /out:"C:\deepseekHarness_projects\FastDiskInfo\bin\FastDiskInfo.exe" `
+    "$src\Log.cs" "$src\Args.cs" "$src\EverythingClient.cs" "$src\DirectEnumerator.cs" `
+    "$src\ScanState.cs" "$src\ScanTask.cs" "$src\EngineSelector.cs" "$src\Rules.cs" `
+    "$src\Render.cs" "$src\LinkCheck.cs" "$src\VolumeWatch.cs" "$src\Heartbeat.cs" `
+    "$src\Daemon.cs" "$src\Program.cs"
+```
+
+预期输出：`0 警告 0 错误`，产物 `bin\FastDiskInfo.exe`。
+
+---
+
+## 2. 运行参数 / Command line
+
+| 参数 | 说明 |
+| --- | --- |
+| `--version` | 显示版本 |
+| `--help` | 显示帮助 |
+| `--selftest [--full-count --drive C: --max-pages N]` | 环境自检；`--full-count` 会整卷翻页校验计数 |
+| `--once <盘符>` | 单次扫描后退出（扫描完自动渲染 Markdown） |
+| `--daemon` | 常驻守护：启动扫一次 + 新设备接入扫描 |
+| `--render <盘符>` | 用已有清单重新渲染 Markdown |
+| `--verify-links` | 机械校验所有 Obsidian 双链可解析 |
+| `--out <目录>` | 输出根目录，默认 `C:\FastDiskInfo` |
+| `--engine auto\|everything\|direct` | 引擎策略；`auto` 会先探测 Everything 能否索引该卷 |
+| `--page <N>` | Everything 每页条数，默认 8000（实测安全区间 4000-16000） |
+| `--timeout <毫秒>` | 单次 Everything 查询超时，默认 15000 |
+| `--subtree <相对路径>` | 只扫盘内某棵子树 |
+| `--resume` | 续跑上次未完成的直枚举扫描 |
+| `--flush-dirs <N>` / `--flush-secs <N>` | 断点落盘策略，默认 500 目录 / 10 秒 |
+| `--progress-secs <N>` | 进度输出间隔，默认 5 |
+| `--no-inventory` / `--no-render` | 不写清单 / 扫描后不渲染 |
+| `--rules <文件>` | 指定三态规则文件 |
+| `--include <盘符,...>` | 守护只管理指定卷 |
+| `--poll-secs` / `--heartbeat-secs` / `--debounce-secs` | 守护轮询、心跳、去抖，默认 15 / 10 / 60 秒 |
+| `--startup-delay <N>` / `--no-startup-scan` / `--no-wmi` | 守护启动行为 |
+| `--child` | 由守护拉起的子进程（内部使用） |
+| `--fingerprint <值>` | 卷指纹（守护传入） |
+| `--slow-ms <N>` / `--max-entries <N>` | 测试钩子（放慢扫描 / 条目上限） |
+| `--simulate-arrival <盘符> --simulate-delay <N>` | **测试钩子**：向真实的到达处理函数投递伪造事件 |
+
+---
+
+## 3. 输出结构 / Output layout
+
+```
+<out>\
+├── _全部存储设备.md                 全局入口（多卷合并）
+├── _state\                          扫描状态、断点队列、清单、心跳（非笔记）
+│   ├── <卷>.state.json              扫描状态 + 卷指纹
+│   ├── <卷>.queue.jsonl             断点队列（push/done 追加日志）
+│   ├── <卷>.inventory.jsonl         条目清单（渲染输入）
+│   └── fastdiskinfo-heartbeat.json  守护心跳
+├── _logs\                           按天滚动的日志（保留 14 天）
+└── <盘符_卷标>\
+    ├── <盘标识>_index.md            该盘总索引：概要 / 根文件 / 第一层 / 映射表 / 降级清单
+    ├── L1_<slug>.md                 第 1 层目录笔记
+    ├── L2_<slug>.md … L5_<slug>.md  第 2-5 层
+    └── （第 6 层及更深不建笔记，全部收进第 5 层笔记的「深层」段落）
+```
+
+- 五层规则：第 1-5 层各一篇笔记；第 5 层笔记收纳**自身与全部更深子孙**。
+- 双链四向：总索引 → 各层笔记；父笔记 → 子笔记；子笔记顶部 `上级：[[父]]`；每个文件条目 `归属 [[所在笔记]]`。
+- 笔记名清洗：`[ ] # | ^ : * ? " < > \ /` 与控制字符 → `_`，截断 48 字符，重名追加 4 位稳定哈希。
+- 每篇笔记写「原始路径」，总索引给完整映射表，便于对回真实路径。
+
+---
+
+## 4. 三态规则 / Three-state rules
+
+默认 `rules.default.json`（可用 `--rules` 覆盖，或在 exe 同目录放 `rules.json`）：
+
+- `FULL`：逐条列举文件（名称/大小/建立日期/格式）——**默认模式**。
+- `SUMMARY`：只出汇总（文件数、总体积、子目录数），不列文件名。
+- `SKIP`：只记一行「已跳过」。
+
+匹配支持 `prefix`（目录路径前缀，必须在分隔符边界上）与 `dirname`（目录名精确匹配），支持 `except` 例外、`%USERPROFILE%` 占位展开。
+
+**铁律**：黑名单**只匹配目录**，绝不匹配文件名，也绝不用「全路径 contains」判定——`Desktop\tmp.txt` 必须正常列出，只有 `Desktop\tmp\` 目录才会降级。
+
+---
+
+## 5. 扫描引擎 / Scan engines
+
+1. **Everything 引擎**：通过 `WM_COPYDATA + EVERYTHING_IPC_COPYDATA_QUERY2W(=18)` 直接查询本机 Everything 1.5 的索引——**不加载 SDK DLL、不使用命名管道**，零外部依赖。
+2. **直枚举引擎**：`FindFirstFileExW` + `FindExInfoBasic` + `LARGE_FETCH`，只读目录项元数据，从不打开文件。用于未被 Everything 索引的卷（如 CloudDrive 挂载的网盘）。
+3. 降级链：Everything 未运行 / 数据库未加载 / 该卷 `totitems=0` / 查询超时 → 自动落直枚举并在日志标注原因。
+
+实测速率参考：本地 NTFS 约 3500-4200 条/秒；CloudFS 网盘约 140 条/秒（瓶颈是网盘目录往返延迟）。
+
+---
+
+## 6. 已知限制 / Known limitations
+
+详见 `DESIGN.md` 第十八节。要点：
+
+- WMI `Win32_VolumeChangeEvent` 在受限令牌下可能被拒（自动退回 15 秒轮询）。
+- `C:\FastDiskInfo` 需部署身份可写（开发环境用 `--out` 指向其它目录验证）。
+- C 盘首次全量扫描约 29 分钟（Everything 引擎，238 万条实测）。
+- 大卷渲染将整棵清单读入内存，238 万条目内存峰值尚未实测。
+- 无 `--force` 强制重扫（目前删 `_state\<卷>.state.json` 达到同样效果）。
+- 子进程失败无退避、无并发上限。
+- 索引为「快照」：卷内内容变化不会自动触发重扫，需手动重扫。
+
+---
+
+## 7. 仓库结构 / Repository layout
+
+| 路径 | 说明 |
+| --- | --- |
+| `src/` | 源码（14 个 C# 文件，.NET Framework 4.x，C# 5 语法） |
+| `rules.default.json` | 默认三态规则 |
+| `DESIGN.md` | 架构与设计文档（含全部实测数据、踩坑记录、上线前清单） |
+| `CHANGELOG.md` | 变更记录（每步含时间/动作/文件/字节变化） |
+| `docs/` | 接入片段、自查报告等文档 |
+| `probe/` | 一次性的环境探针源码（Everything IPC 协议取证），非交付代码 |
+| `DSH_README.md` | 本机 agent 用的工作区说明（与本文不同） |
+
+测试数据、编译产物、日志一律不进仓库（见 `.gitignore`）。
+
+---
+
+## 8. 版本 / Version
+
+`v0.1.0` —— Everything/direct 双引擎 + 五层 Obsidian 索引 + 常驻守护。

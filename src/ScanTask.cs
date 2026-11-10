@@ -1,0 +1,416 @@
+// ScanTask.cs - 直枚举扫描任务（遍历 + 断点续跑 + 进度 + 清单输出）
+// Direct enumeration scan task (walk + resume + progress + inventory output)
+// 设计要点 / design notes:
+//   1) 队列日志（push/done）与状态文件以 journalBytes 对齐，续跑既不漏也不重复计数
+//   2) flush 策略可调（--flush-dirs / --flush-secs），并在日志里可见
+//   3) 遇重解析点（junction/symlink）不进入，只计数，避免目录环
+//   1) the push/done journal and the state file are aligned by journalBytes, so a resume neither loses nor double counts
+//   2) the flush policy is tunable (--flush-dirs / --flush-secs) and visible in the log
+//   3) reparse points (junctions/symlinks) are never entered, only counted, so directory cycles cannot happen
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace FastDiskInfo
+{
+    internal sealed class ScanOptions
+    {
+        internal string OutRoot = @"C:\FastDiskInfo";
+        internal string Drive = "E:";          // 盘符 / drive letter
+        internal string Subtree = null;        // 可选：只扫某个子树（相对盘根）/ optional subtree relative to the drive root
+        internal bool Resume = false;
+        internal int FlushDirs = 500;
+        internal int FlushSecs = 10;
+        internal int ProgressSecs = 5;
+        internal bool WriteInventory = true;
+        internal long MaxEntries = 0;          // 0 = 不限 / unlimited
+        internal int SlowMs = 0;               // 每目录延迟毫秒，仅测试用 / per-directory delay, test only
+        internal string Fingerprint = null;    // 卷指纹（守护传入）/ volume fingerprint passed in by the daemon
+    }
+
+    internal sealed class ScanResult
+    {
+        internal string VolumeId = string.Empty;
+        internal ScanCounters Counters = new ScanCounters();
+        internal string ScanState = "failed";
+        internal long ElapsedMs;
+        internal long ResumedPendingDirs;
+        internal long ResumedDoneDirs;
+        internal long DirsScannedThisRun;
+        internal string Root = string.Empty;
+        internal int ExitCode;
+    }
+
+    internal static class ScanTask
+    {
+        // 卷标识：盘符字母，例如 E / 盘符字母，用于状态文件命名
+        // volume id: the drive letter, used to name the state files
+        internal static string VolumeId(string drive)
+        {
+            if (string.IsNullOrEmpty(drive)) return "unknown";
+            return drive.Substring(0, 1).ToUpperInvariant();
+        }
+
+        internal static ScanResult Run(ScanOptions opt)
+        {
+            var result = new ScanResult();
+            result.VolumeId = VolumeId(opt.Drive);
+
+            string root = ArgParser.DriveRoot(opt.Drive);
+            result.Root = root;
+
+            string scanRoot = root;
+            if (!string.IsNullOrEmpty(opt.Subtree))
+            {
+                scanRoot = Path.Combine(root, opt.Subtree);
+                if (!Directory.Exists(scanRoot))
+                {
+                    Log.Error("子树不存在 / subtree does not exist: " + scanRoot);
+                    result.ScanState = "failed";
+                    result.ExitCode = 6;
+                    return result;
+                }
+            }
+
+            string stateDir = Path.Combine(opt.OutRoot, "_state");
+            if (!Directory.Exists(stateDir)) Directory.CreateDirectory(stateDir);
+            string statePath = ScanStateFile.PathFor(stateDir, result.VolumeId);
+            string journalPath = ScanStateFile.JournalPathFor(stateDir, result.VolumeId);
+            string inventoryPath = Path.Combine(stateDir, result.VolumeId + ".inventory.jsonl");
+
+            // ---- 状态与队列：新建或续跑 / state and journal: fresh or resumed ----
+            ScanStateFile state;
+            var stack = new List<string>();
+            var doneSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            ScanJournal journal;
+            StreamWriter inventory = null;
+            long inventoryLines = 0;
+
+            bool resuming = false;
+            if (opt.Resume)
+            {
+                ScanStateFile loaded = ScanStateFile.Load(statePath);
+                if (loaded != null && File.Exists(journalPath))
+                {
+                    resuming = true;
+                    state = loaded;
+                    if (string.IsNullOrEmpty(state.StartedAt))
+                        state.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                    state.Engine = "direct";
+                    state.ScanState = "running";
+                    state.FlushDirs = opt.FlushDirs;
+                    state.FlushSecs = opt.FlushSecs;
+
+                    List<JournalRecord> records = ScanJournal.ReadCommitted(journalPath, state.JournalBytes);
+                    // 回放：push 顺序保留，done 的从待处理里去掉
+                    // replay: keep push order and drop finished directories from the pending list
+                    foreach (JournalRecord r in records)
+                    {
+                        if (r.Op == "push") stack.Add(r.Dir);
+                        else if (r.Op == "done") doneSet.Add(r.Dir);
+                    }
+                    int before = stack.Count;
+                    var pending = new List<string>(stack.Count);
+                    foreach (string d in stack)
+                    {
+                        if (!doneSet.Contains(d)) pending.Add(d);
+                    }
+                    stack = pending;
+
+                    result.ResumedDoneDirs = doneSet.Count;
+                    result.ResumedPendingDirs = stack.Count;
+                    Log.Info(string.Format(CultureInfo.InvariantCulture,
+                        "[resume] volume={0} journal_bytes={1} records={2} done_dirs={3} pushed={4} pending_dirs={5} counters(files={6} folders={7} bytes={8})",
+                        result.VolumeId, state.JournalBytes, records.Count, doneSet.Count, before, stack.Count,
+                        state.Counters.Files, state.Counters.Folders, state.Counters.Bytes));
+                    if (stack.Count == 0)
+                    {
+                        Log.Warn("[resume] 无待处理目录，直接收尾 / nothing pending, finishing right away");
+                    }
+                }
+                else
+                {
+                    Log.Warn("[resume] 没有可续跑的状态，按新扫描开始 / no resumable state found, starting fresh");
+                    state = NewState(result.VolumeId, scanRoot, opt);
+                    stack.Add(scanRoot);
+                }
+            }
+            else
+            {
+                state = NewState(result.VolumeId, scanRoot, opt);
+                stack.Add(scanRoot);
+            }
+
+            if (!resuming)
+            {
+                // 新扫描：清空旧队列与清单 / fresh scan: truncate the old journal and inventory
+                try
+                {
+                    if (File.Exists(journalPath)) File.Delete(journalPath);
+                    if (File.Exists(inventoryPath)) File.Delete(inventoryPath);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("清理旧状态失败 / cannot clear old state: " + ex.Message);
+                }
+                state.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            }
+
+            journal = new ScanJournal(journalPath, resuming ? state.JournalBytes : 0);
+
+            if (opt.WriteInventory)
+            {
+                try
+                {
+                    inventory = new StreamWriter(new FileStream(inventoryPath, FileMode.Append, FileAccess.Write, FileShare.Read),
+                        new UTF8Encoding(false));
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("清单文件不可写，改为不落清单 / inventory not writable: " + ex.Message);
+                    inventory = null;
+                }
+            }
+
+            if (!resuming)
+            {
+                journal.Append("push", scanRoot);
+            }
+
+            var counters = state.Counters;
+            var buffer = new List<FoundEntry>(512);
+            var sw = Stopwatch.StartNew();
+            int dirsSinceFlush = 0;
+            DateTime lastFlush = DateTime.Now;
+            DateTime lastProgress = DateTime.Now;
+            bool stopRequested = false;
+            long entriesSeen = 0;
+            long dirsDone = 0;   // 本轮已完成目录数（用于量化续跑重复量）/ directories finished this run, used to quantify resume duplication
+            long duplicateDirsSkipped = 0; // 被去重跳过的重复 push 数 / duplicate pushes skipped by the dedupe guard
+
+            ConsoleCancelEventHandler handler = delegate(object sender, ConsoleCancelEventArgs e)
+            {
+                e.Cancel = true;
+                stopRequested = true;
+                Log.Warn("[scan] 收到中断信号，收尾中 / interrupted, finishing up");
+            };
+            Console.CancelKeyPress += handler;
+
+            int rootLen = scanRoot.EndsWith(@"\", StringComparison.Ordinal) ? scanRoot.Length : scanRoot.Length + 1;
+
+            try
+            {
+                while (stack.Count > 0)
+                {
+                    if (stopRequested) break;
+
+                    // 取栈顶（DFS）/ take the top of the stack (depth first)
+                    string dir = stack[stack.Count - 1];
+                    stack.RemoveAt(stack.Count - 1);
+
+                    // 防御性去重：已提交完成的目录不再重复遍历（并发写盘/改名可能造成二次 push）
+                    // defensive dedupe: never walk a directory that is already committed as done
+                    if (doneSet.Contains(dir))
+                    {
+                        duplicateDirsSkipped++;
+                        continue;
+                    }
+
+                    int err;
+                    DirectEnumerator.EnumerateChildren(dir, buffer, out err);
+                    if (err != 0)
+                    {
+                        counters.ErrorDirs++;
+                        if (counters.ErrorDirs <= 20 || counters.ErrorDirs % 100 == 0)
+                        {
+                            Log.Warn(string.Format(CultureInfo.InvariantCulture,
+                                "[scan] 目录枚举失败 dir='{0}' err={1} ({2}) 累计={3}",
+                                dir, err, DirectEnumerator.DescribeError(err), counters.ErrorDirs));
+                        }
+                    }
+
+                    string relDir = dir.Length >= rootLen ? dir.Substring(rootLen) : string.Empty;
+
+                    foreach (FoundEntry e in buffer)
+                    {
+                        entriesSeen++;
+                        if (e.IsDir)
+                        {
+                            counters.Folders++;
+                            if (inventory != null)
+                            {
+                                inventory.Write("{\"p\":");
+                                inventory.Write(Json.Quote(Combine(relDir, e.Name)));
+                                inventory.Write(",\"d\":1}");
+                                inventory.Write('\n');
+                                inventoryLines++;
+                            }
+
+                            // 重解析点不进 / never enter a reparse point
+                            if (e.IsReparsePoint)
+                            {
+                                counters.JunctionDirs++;
+                            }
+                            else
+                            {
+                                string child = Path.Combine(dir, e.Name);
+                                stack.Add(child);
+                                journal.Append("push", child);
+                            }
+                        }
+                        else
+                        {
+                            counters.Files++;
+                            counters.Bytes += e.Size;
+                            if (inventory != null)
+                            {
+                                inventory.Write("{\"p\":");
+                                inventory.Write(Json.Quote(Combine(relDir, e.Name)));
+                                inventory.Write(",\"d\":0,\"s\":");
+                                inventory.Write(e.Size.ToString(CultureInfo.InvariantCulture));
+                                inventory.Write(",\"c\":");
+                                DateTime? created = DirectEnumerator.FileTimeToLocal(e.CreationFileTime);
+                                inventory.Write(Json.Quote(created.HasValue
+                                    ? created.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                                    : string.Empty));
+                                inventory.Write(",\"e\":");
+                                inventory.Write(Json.Quote(GetExtension(e.Name)));
+                                inventory.Write("}\n");
+                                inventoryLines++;
+                            }
+                        }
+                    }
+
+                    journal.Append("done", dir);
+                    dirsSinceFlush++;
+                    result.DirsScannedThisRun++;
+                    dirsDone++;
+
+                    // 测试专用：放慢扫描，便于在确定时机杀进程验证续跑
+                    // test only: slow the walk down so a kill can be timed precisely
+                    if (opt.SlowMs > 0) System.Threading.Thread.Sleep(opt.SlowMs);
+
+                    if (opt.MaxEntries > 0 && entriesSeen >= opt.MaxEntries)
+                    {
+                        Log.Warn("[scan] 达到 --max-entries 上限 / reached --max-entries");
+                        break;
+                    }
+
+                    // ---- flush 判定 / flush decision ----
+                    double secsSinceFlush = (DateTime.Now - lastFlush).TotalSeconds;
+                    if (dirsSinceFlush >= opt.FlushDirs || secsSinceFlush >= opt.FlushSecs)
+                    {
+                        long offset = journal.Flush();
+                        state.JournalBytes = offset;
+                        state.FlushCount++;
+                        state.ScanState = "running";
+                        state.Save(statePath);
+                        Log.Info(string.Format(CultureInfo.InvariantCulture,
+                            "[flush] dirs={0} secs={1:F1} journal_bytes={2} files={3} folders={4} errors={5}",
+                            dirsSinceFlush, secsSinceFlush, offset, counters.Files, counters.Folders, counters.ErrorDirs));
+                        dirsSinceFlush = 0;
+                        lastFlush = DateTime.Now;
+                    }
+
+                    // ---- 进度输出 / progress output ----
+                    if ((DateTime.Now - lastProgress).TotalSeconds >= opt.ProgressSecs)
+                    {
+                        lastProgress = DateTime.Now;
+                        double rate = counters.Files + counters.Folders;
+                        rate = rate / Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                        string current = dir.Length > 90 ? dir.Substring(0, 90) + "..." : dir;
+                        Log.Progress(string.Format(CultureInfo.InvariantCulture,
+                            "[scan] entries={0} files={1} folders={2} bytes={3} errors={4} junctions={5} dirs_done={6} pending={7} elapsed={8:F1}s rate={9:F0}/s current='{10}'",
+                            counters.Files + counters.Folders, counters.Files, counters.Folders, counters.Bytes,
+                            counters.ErrorDirs, counters.JunctionDirs, dirsDone, stack.Count, sw.Elapsed.TotalSeconds, rate, current));
+                    }
+                }
+
+                sw.Stop();
+
+                // 收尾：提交剩余队列、写终态 / finalize: commit the remaining journal and write the final state
+                long finalOffset = journal.Flush();
+                state.JournalBytes = finalOffset;
+                state.ScanState = stopRequested || stack.Count > 0 ? "partial" : "complete";
+                state.Save(statePath);
+
+                result.Counters = counters;
+                result.ScanState = state.ScanState;
+                result.ElapsedMs = sw.ElapsedMilliseconds;
+                result.ExitCode = state.ScanState == "complete" ? 0 : 1;
+
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "[scan] 结束 state={0} files={1} folders={2} bytes={3} errors={4} junctions={5} pending={6} elapsed={7:F1}s inventory_lines={8} dirs_done={9} dup_skipped={10}",
+                    state.ScanState, counters.Files, counters.Folders, counters.Bytes, counters.ErrorDirs,
+                    counters.JunctionDirs, stack.Count, sw.Elapsed.TotalSeconds, inventoryLines, dirsDone, duplicateDirsSkipped));
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                result.ScanState = "interrupted";
+                result.ElapsedMs = sw.ElapsedMilliseconds;
+                result.ExitCode = 7;
+                result.Counters = counters;
+                try
+                {
+                    state.LastError = ex.GetType().Name + ": " + ex.Message;
+                    state.ScanState = "interrupted";
+                    state.Save(statePath);
+                }
+                catch
+                {
+                    // 连状态都写不了就只能记日志 / if even the state cannot be written, fall back to the log
+                }
+                Log.Error("[scan] 异常终止 / aborted: " + ex.GetType().Name + ": " + ex.Message);
+                // 不向上抛：已经落盘的部分才算真结果，抛出去会让整轮白跑
+                // do not rethrow: the part already persisted is the real result, rethrowing would waste the whole run
+                return result;
+            }
+            finally
+            {
+                Console.CancelKeyPress -= handler;
+                journal.Dispose();
+                if (inventory != null)
+                {
+                    try { inventory.Flush(); inventory.Dispose(); } catch { }
+                }
+            }
+
+            return result;
+        }
+
+        private static ScanStateFile NewState(string volumeId, string scanRoot, ScanOptions opt)
+        {
+            var s = new ScanStateFile();
+            s.VolumeId = volumeId;
+            s.Root = scanRoot;
+            s.Engine = "direct";
+            s.Subtree = opt.Subtree ?? string.Empty;
+            s.ScanState = "running";
+            s.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            s.Counters.Reset();
+            s.JournalBytes = 0;
+            s.FlushDirs = opt.FlushDirs;
+            s.FlushSecs = opt.FlushSecs;
+            s.FlushCount = 0;
+            s.Fingerprint = opt.Fingerprint ?? string.Empty;
+            return s;
+        }
+
+        private static string Combine(string relDir, string name)
+        {
+            if (string.IsNullOrEmpty(relDir)) return name;
+            return relDir + @"\" + name;
+        }
+
+        private static string GetExtension(string name)
+        {
+            int dot = name.LastIndexOf('.');
+            if (dot <= 0 || dot == name.Length - 1) return string.Empty;
+            return name.Substring(dot + 1).ToLowerInvariant();
+        }
+    }
+}

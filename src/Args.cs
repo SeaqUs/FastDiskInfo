@@ -1,0 +1,472 @@
+// Args.cs - 命令行参数解析 / command line parsing
+// 说明：刻意手写解析，不引入第三方库 / hand written on purpose, no third party library
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace FastDiskInfo
+{
+    internal enum RunMode
+    {
+        Help = 0,
+        Version = 1,
+        SelfTest = 2,
+        OnceScan = 3,
+        Daemon = 4,
+        Render = 5,
+        VerifyLinks = 6
+    }
+
+    internal sealed class Options
+    {
+        internal RunMode Mode = RunMode.Help;
+
+        // 输出根目录；默认 C:\FastDiskInfo / output root, defaults to C:\FastDiskInfo
+        internal string OutRoot = @"C:\FastDiskInfo";
+
+        // --once 的目标盘符（形如 C: 或 C:\），null 表示未指定 / target drive for --once, null when not given
+        internal string OnceDrive = null;
+
+        // 引擎选择：auto / everything / direct / auto 为默认 / engine choice
+        internal string Engine = "auto";
+
+        // 每页条数（Everything 分页）/ page size for Everything paging
+        // 实测（2026-11-10）：4000 约 2.4 秒/页、16000 约 9 秒/页、32768 起会超时；默认取 8000
+        // measured: 4000 ≈ 2.4 s/page, 16000 ≈ 9 s/page, 32768 and above time out; default 8000
+        internal int PageSize = 8000;
+
+        // 查询超时毫秒 / per query timeout in milliseconds
+        internal int QueryTimeoutMs = 15000;
+
+        // --selftest 时是否跑全量分页计数校验 / whether --selftest runs the full paging count check
+        internal bool SelfTestFullCount = false;
+
+        // --selftest 全量校验的盘符 / drive used by the full count check
+        internal string SelfTestDrive = "C:";
+
+        // 全量校验最多拉多少页（0 = 不限）/ maximum pages for the full count check (0 = unlimited)
+        internal int MaxPages = 0;
+
+        // ---- 批次 2：直枚举与续跑 / batch 2: direct enumeration and resume ----
+        internal bool Resume = false;          // --resume 续跑 / resume an interrupted scan
+        internal string Subtree = null;        // --subtree <相对路径> 只扫子树 / scan a subtree only
+        internal int FlushDirs = 500;          // --flush-dirs 每 N 个目录落盘一次 / persist every N directories
+        internal int FlushSecs = 10;           // --flush-secs 每 N 秒落盘一次 / persist every N seconds
+        internal int ProgressSecs = 5;         // --progress-secs 进度输出间隔 / progress interval
+        internal bool WriteInventory = true;   // --no-inventory 关闭清单 / disable the inventory file
+        internal long MaxEntries = 0;          // --max-entries 上限（测试用）/ entry cap for tests
+        internal int SlowMs = 0;               // --slow-ms 每目录延迟（仅测试用，便于在确定时机杀进程）/ per-directory delay, test only
+
+        // ---- 批次 3：渲染与规则 / batch 3: rendering and rules ----
+        internal string RulesPath = null;      // --rules 显式规则文件 / explicit rules file
+        internal bool RenderAfterScan = true;  // --no-render 关闭扫描后自动渲染 / disable rendering after a scan
+
+        // ---- 批次 4：守护 / batch 4: daemon ----
+        internal bool ChildMode = false;       // --child 由守护拉起的子进程 / spawned by the daemon
+        internal List<string> Include = new List<string>();
+        internal int PollSecs = 15;
+        internal int HeartbeatSecs = 10;
+        internal int DebounceSecs = 60;
+        internal int StartupDelaySecs = 20;
+        internal bool StartupScan = true;
+        internal bool EnableWmi = true;
+        internal string Fingerprint = null;
+
+        // 测试钩子：伪造一次设备到达事件，走真实的 OnArrival 处理链（不 mock）
+        // test hook: fabricate one arrival event that flows through the real OnArrival handler (no mocking)
+        internal string SimulateArrival = null;
+        internal int SimulateDelaySecs = 15;
+
+        // 预留：只跑谷时窗口（本轮不实现语义，仅记录）/ reserved: off-peak only flag, logged but not enforced
+        internal bool OffPeakOnly = false;
+
+        internal string ParseError = null;
+    }
+
+    internal static class ArgParser
+    {
+        // 帮助文本 / usage text
+        internal static string Usage()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("FastDiskInfo 0.1.0 - 存储设备快照索引 / storage snapshot indexer");
+            sb.AppendLine();
+            sb.AppendLine("用法 / usage:");
+            sb.AppendLine("  FastDiskInfo.exe --help                 显示帮助 / show this help");
+            sb.AppendLine("  FastDiskInfo.exe --version              显示版本 / show version");
+            sb.AppendLine("  FastDiskInfo.exe --selftest [--full-count [--drive C:]]");
+            sb.AppendLine("                                          环境自检 / environment self test");
+            sb.AppendLine("  FastDiskInfo.exe --once <盘符> [--engine auto|everything|direct] [--out <目录>]");
+            sb.AppendLine("                                          单次扫描后退出 / scan once then exit");
+            sb.AppendLine("  FastDiskInfo.exe --daemon [--out <目录>]  常驻守护（批次 1 尚未实现）");
+            sb.AppendLine("                                          resident daemon (not implemented in batch 1)");
+            sb.AppendLine();
+            sb.AppendLine("通用参数 / common options:");
+            sb.AppendLine("  --out <目录>        输出根目录，默认 C:\\FastDiskInfo");
+            sb.AppendLine("  --page <条数>       每页条数，默认 8000 / page size, default 8000");
+            sb.AppendLine("  --timeout <毫秒>    单次查询超时，默认 15000 / query timeout, default 15000");
+            sb.AppendLine("  --resume            续跑上一次未完成的直枚举 / resume the last unfinished direct scan");
+            sb.AppendLine("  --subtree <相对路径> 只扫盘内某个子树 / scan one subtree under the drive root");
+            sb.AppendLine("  --flush-dirs <N>    每 N 个目录落盘一次，默认 500 / persist every N directories");
+            sb.AppendLine("  --flush-secs <N>    每 N 秒落盘一次，默认 10 / persist every N seconds");
+            sb.AppendLine("  --progress-secs <N> 进度输出间隔，默认 5 / progress interval, default 5");
+            sb.AppendLine("  --no-inventory      不写清单文件 / do not write the inventory file");
+            sb.AppendLine("  --max-entries <N>   条目上限（测试用，0=不限）/ entry cap for tests");
+            sb.AppendLine("  --render <盘符>     用已有清单渲染 Markdown / render markdown from the existing inventory");
+            sb.AppendLine("  --verify-links      机械校验所有 Obsidian 双链 / mechanically verify every wiki link");
+            sb.AppendLine("  --rules <文件>      指定规则文件 / use a specific rules file");
+            sb.AppendLine("  --no-render         扫描后不做渲染 / skip rendering after a scan");
+            sb.AppendLine("  --offpeak-only      预留开关（本轮不改变行为）/ reserved flag, no behaviour change yet");
+            return sb.ToString();
+        }
+
+        internal static Options Parse(string[] args)
+        {
+            var o = new Options();
+            if (args == null || args.Length == 0) { o.Mode = RunMode.Help; return o; }
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (a == null) continue;
+                string key = a.Trim();
+
+                if (string.Equals(key, "--help", StringComparison.OrdinalIgnoreCase) || key == "-h" || key == "/?")
+                {
+                    o.Mode = RunMode.Help;
+                    return o;
+                }
+                if (string.Equals(key, "--version", StringComparison.OrdinalIgnoreCase) || key == "-v")
+                {
+                    o.Mode = RunMode.Version;
+                    continue;
+                }
+                if (string.Equals(key, "--selftest", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.Mode = RunMode.SelfTest;
+                    continue;
+                }
+                if (string.Equals(key, "--full-count", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.SelfTestFullCount = true;
+                    continue;
+                }
+                if (string.Equals(key, "--offpeak-only", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.OffPeakOnly = true;
+                    continue;
+                }
+                if (string.Equals(key, "--daemon", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.Mode = RunMode.Daemon;
+                    continue;
+                }
+                if (string.Equals(key, "--once", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--once 需要一个盘符参数 / --once requires a drive argument"; return o; }
+                    o.OnceDrive = NormalizeDrive(v);
+                    o.Mode = RunMode.OnceScan;
+                    continue;
+                }
+                if (string.Equals(key, "--drive", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--drive 需要一个盘符参数 / --drive requires a drive argument"; return o; }
+                    o.SelfTestDrive = NormalizeDrive(v);
+                    continue;
+                }
+                if (string.Equals(key, "--out", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--out 需要一个目录参数 / --out requires a directory argument"; return o; }
+                    o.OutRoot = v;
+                    continue;
+                }
+                if (string.Equals(key, "--engine", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--engine 需要一个取值 / --engine requires a value"; return o; }
+                    string e = v.Trim().ToLowerInvariant();
+                    if (e != "auto" && e != "everything" && e != "direct")
+                    {
+                        o.ParseError = "--engine 只能是 auto / everything / direct，收到: " + v;
+                        return o;
+                    }
+                    o.Engine = e;
+                    continue;
+                }
+                if (string.Equals(key, "--page", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n <= 0 || n > 1048576)
+                    {
+                        o.ParseError = "--page 需要 1..1048576 的整数 / --page needs an integer in 1..1048576";
+                        return o;
+                    }
+                    o.PageSize = n;
+                    continue;
+                }
+                if (string.Equals(key, "--resume", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.Resume = true;
+                    continue;
+                }
+                if (string.Equals(key, "--no-inventory", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.WriteInventory = false;
+                    continue;
+                }
+                if (string.Equals(key, "--subtree", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--subtree 需要一个相对路径 / --subtree requires a relative path"; return o; }
+                    o.Subtree = v.Trim().TrimStart('\\', '/');
+                    continue;
+                }
+                if (string.Equals(key, "--flush-dirs", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 1 || n > 1000000)
+                    {
+                        o.ParseError = "--flush-dirs 需要 1..1000000 的整数 / --flush-dirs needs an integer in 1..1000000";
+                        return o;
+                    }
+                    o.FlushDirs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--flush-secs", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 1 || n > 3600)
+                    {
+                        o.ParseError = "--flush-secs 需要 1..3600 的整数 / --flush-secs needs an integer in 1..3600";
+                        return o;
+                    }
+                    o.FlushSecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--progress-secs", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 1 || n > 3600)
+                    {
+                        o.ParseError = "--progress-secs 需要 1..3600 的整数 / --progress-secs needs an integer in 1..3600";
+                        return o;
+                    }
+                    o.ProgressSecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--simulate-arrival", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    string d = NormalizeDrive(v);
+                    if (d == null) { o.ParseError = "--simulate-arrival 需要盘符 / requires a drive letter"; return o; }
+                    o.SimulateArrival = d;
+                    continue;
+                }
+                if (string.Equals(key, "--simulate-delay", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 0 || n > 3600)
+                    {
+                        o.ParseError = "--simulate-delay 需要 0..3600 的整数"; return o;
+                    }
+                    o.SimulateDelaySecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--child", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.ChildMode = true;
+                    continue;
+                }
+                if (string.Equals(key, "--no-startup-scan", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.StartupScan = false;
+                    continue;
+                }
+                if (string.Equals(key, "--no-wmi", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.EnableWmi = false;
+                    continue;
+                }
+                if (string.Equals(key, "--include", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--include 需要盘符列表 / --include requires a drive list"; return o; }
+                    foreach (string part in v.Split(','))
+                    {
+                        string d = NormalizeDrive(part);
+                        if (d == null) { o.ParseError = "--include 里有无法识别的盘符: " + part; return o; }
+                        o.Include.Add(d);
+                    }
+                    continue;
+                }
+                if (string.Equals(key, "--fingerprint", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--fingerprint 需要一个值 / --fingerprint requires a value"; return o; }
+                    o.Fingerprint = v;
+                    continue;
+                }
+                if (string.Equals(key, "--poll-secs", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 1 || n > 3600)
+                    {
+                        o.ParseError = "--poll-secs 需要 1..3600 的整数"; return o;
+                    }
+                    o.PollSecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--heartbeat-secs", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 1 || n > 3600)
+                    {
+                        o.ParseError = "--heartbeat-secs 需要 1..3600 的整数"; return o;
+                    }
+                    o.HeartbeatSecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--debounce-secs", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 0 || n > 86400)
+                    {
+                        o.ParseError = "--debounce-secs 需要 0..86400 的整数"; return o;
+                    }
+                    o.DebounceSecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--startup-delay", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 0 || n > 3600)
+                    {
+                        o.ParseError = "--startup-delay 需要 0..3600 的整数"; return o;
+                    }
+                    o.StartupDelaySecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--render", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--render 需要一个盘符 / --render requires a drive letter"; return o; }
+                    o.OnceDrive = NormalizeDrive(v);
+                    if (o.OnceDrive == null) { o.ParseError = "--render 的盘符无法识别: " + v; return o; }
+                    o.Mode = RunMode.Render;
+                    continue;
+                }
+                if (string.Equals(key, "--verify-links", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.Mode = RunMode.VerifyLinks;
+                    continue;
+                }
+                if (string.Equals(key, "--rules", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--rules 需要一个文件路径 / --rules requires a file path"; return o; }
+                    o.RulesPath = v;
+                    continue;
+                }
+                if (string.Equals(key, "--no-render", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.RenderAfterScan = false;
+                    continue;
+                }
+                if (string.Equals(key, "--slow-ms", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 0 || n > 10000)
+                    {
+                        o.ParseError = "--slow-ms 需要 0..10000 的整数 / --slow-ms needs an integer in 0..10000";
+                        return o;
+                    }
+                    o.SlowMs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--max-entries", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    long n;
+                    if (v == null || !long.TryParse(v, out n) || n < 0)
+                    {
+                        o.ParseError = "--max-entries 需要 >=0 的整数 / --max-entries needs an integer >= 0";
+                        return o;
+                    }
+                    o.MaxEntries = n;
+                    continue;
+                }
+                if (string.Equals(key, "--max-pages", StringComparison.OrdinalIgnoreCase))
+                {                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 0)
+                    {
+                        o.ParseError = "--max-pages 需要 >=0 的整数 / --max-pages needs an integer >= 0";
+                        return o;
+                    }
+                    o.MaxPages = n;
+                    continue;
+                }
+                if (string.Equals(key, "--timeout", StringComparison.OrdinalIgnoreCase))
+                {                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 100 || n > 600000)
+                    {
+                        o.ParseError = "--timeout 需要 100..600000 的整数 / --timeout needs an integer in 100..600000";
+                        return o;
+                    }
+                    o.QueryTimeoutMs = n;
+                    continue;
+                }
+
+                // 未识别参数：明确报错而不是静默忽略 / unknown option: fail loudly instead of silently ignoring
+                o.ParseError = "无法识别的参数 / unknown option: " + a;
+                return o;
+            }
+
+            return o;
+        }
+
+        private static string NextValue(string[] args, ref int i)
+        {
+            if (i + 1 >= args.Length) return null;
+            i++;
+            return args[i];
+        }
+
+        // 把 "c" / "c:" / "c:\" 统一成 "C:" / normalize a drive argument to "X:"
+        internal static string NormalizeDrive(string raw)
+        {
+            if (raw == null) return null;
+            string s = raw.Trim();
+            if (s.Length == 0) return null;
+            // 只取盘符部分 / take the drive letter part only
+            char letter = char.ToUpperInvariant(s[0]);
+            if (letter >= 'A' && letter <= 'Z')
+            {
+                if (s.Length == 1 || s[1] == ':' || s[1] == '\\' || s[1] == '/') return letter + ":";
+            }
+            return null;
+        }
+
+        // 盘符 -> 根路径 "C:\" / drive letter to root path
+        internal static string DriveRoot(string drive)
+        {
+            if (string.IsNullOrEmpty(drive)) return null;
+            return drive.Substring(0, 1).ToUpperInvariant() + @":\";
+        }
+    }
+}
