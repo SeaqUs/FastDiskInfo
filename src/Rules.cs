@@ -121,6 +121,9 @@ namespace FastDiskInfo
             if (!string.IsNullOrEmpty(exeDirectory))
             {
                 candidates.Add(Path.Combine(exeDirectory, "rules.json"));
+                // 兼容仓库里的规则模板：构建时把它复制到 exe 同目录即可自动生效
+                // also accept the repository template so copying it next to the exe is enough
+                candidates.Add(Path.Combine(exeDirectory, "rules.default.json"));
             }
             string fromEnv = Environment.GetEnvironmentVariable("FASTDISKINFO_RULES");
             if (!string.IsNullOrEmpty(fromEnv)) candidates.Add(fromEnv);
@@ -145,6 +148,13 @@ namespace FastDiskInfo
 
             RuleSet builtin = BuildBuiltIn();
             builtin.LoadedFrom = "(built-in defaults)";
+            // 内置默认是「最后兜底」：它与 rules.default.json 的两处差别是 AppData 下的 Cache/Caches/Code Cache
+            // 例外（内置不支持「前缀 + 目录名」的与组合），因此必须显式提醒，避免误以为是同一套规则。
+            // the built-in defaults are a last resort: they differ from rules.default.json in the AppData
+            // Cache/Caches/Code Cache exceptions (compound prefix+dirname matching is not modelled), so warn explicitly.
+            builtin.Warnings.Add("使用内置默认规则，未加载 rules.default.json（AppData 下的 Cache/Caches/Code Cache 例外不生效）/ " +
+                                 "built-in defaults in use, rules.default.json was not loaded (AppData cache exceptions do not apply)");
+            Log.Warn("[rules] 未找到外部规则文件，回退内置默认 / no external rules file found, using built-in defaults");
             return builtin;
         }
 

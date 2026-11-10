@@ -45,6 +45,12 @@ namespace FastDiskInfo
 
             foreach (string file in allFiles)
             {
+                string fileNameOnly = Path.GetFileNameWithoutExtension(file);
+                // 只检查本项目生成的笔记（L<数字>_ 前缀或 *_index），避免把用户自己的 md 当成笔记误判
+                // only check notes this project generated (L<digit>_ prefix or *_index) so foreign md files are not misjudged
+                bool generated = IsGeneratedNoteName(fileNameOnly);
+                if (!generated) continue;
+
                 result.FilesScanned++;
                 string text = File.ReadAllText(file, Encoding.UTF8);
                 foreach (string raw in ExtractLinks(text))
@@ -99,6 +105,15 @@ namespace FastDiskInfo
             }
 
             return result;
+        }
+
+        // 命名约定：L<层>_<slug> 或 <卷标识>_index / naming convention used to recognise generated notes
+        internal static bool IsGeneratedNoteName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            if (name.EndsWith("_index", StringComparison.OrdinalIgnoreCase)) return true;
+            if (name.Length > 3 && name[0] == 'L' && char.IsDigit(name[1]) && name[2] == '_') return true;
+            return false;
         }
 
         // 抽出所有 [[...]] / extract every wiki link target

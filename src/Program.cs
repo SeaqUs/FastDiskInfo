@@ -36,6 +36,20 @@ namespace FastDiskInfo
                 return 64;
             }
 
+            // 路径归一化：--out 一律解析成绝对路径，避免守护与子进程工作目录不同导致状态文件分裂
+            // normalize paths: --out is always resolved to an absolute path so the daemon and its children
+            // (which run with the exe directory as the working directory) never disagree about the state location
+            try
+            {
+                if (!string.IsNullOrEmpty(s_options.OutRoot)) s_options.OutRoot = Path.GetFullPath(s_options.OutRoot);
+                if (!string.IsNullOrEmpty(s_options.RulesPath)) s_options.RulesPath = Path.GetFullPath(s_options.RulesPath);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("参数路径无法解析 / cannot resolve a path: " + ex.Message);
+                return 64;
+            }
+
             try
             {
                 switch (s_options.Mode)
@@ -422,6 +436,24 @@ namespace FastDiskInfo
                 }
                 client.QueryTimeoutMs = s_options.QueryTimeoutMs;
 
+                // 每卷互斥（与直枚举分支同一把锁）/ the same per-volume mutex used by the direct engine branch
+                string lockError;
+                using (ScanLock scanLock = ScanLock.TryAcquire(drive, out lockError))
+                {
+                    if (scanLock == null)
+                    {
+                        Console.Error.WriteLine("[ONCE] " + drive + " " + lockError);
+                        return 15;
+                    }
+                    return RunOnceEverything(client, drive);
+                }
+            }
+        }
+
+        // Everything 引擎的单卷扫描主体 / the Everything-engine scan body
+        private static int RunOnceEverything(EverythingClient client, string drive)
+        {
+            {
                 uint reqFlags = EverythingClient.REQ_NAME | EverythingClient.REQ_FULL_PATH |
                                 EverythingClient.REQ_SIZE | EverythingClient.REQ_EXTENSION |
                                 EverythingClient.REQ_DATE_CREATED;
@@ -630,6 +662,12 @@ namespace FastDiskInfo
             }
 
             foreach (string line in degradationLog) Log.Info(line);
+
+            if (stats.InventoryMissing)
+            {
+                Console.Error.WriteLine("[RENDER] 清单缺失，未生成笔记 / inventory missing, nothing rendered: " + s_options.OnceDrive);
+                return 9;
+            }
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
