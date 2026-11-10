@@ -1,0 +1,18 @@
+# 二进制与编译产物 / binaries and build output
+bin/
+obj/
+*.exe
+*.pdb
+*.ilk
+
+# 日志与备份 / logs and backups
+*.log
+backup/
+*.bak-*
+
+# 运行产物与测试输出（不参与源码回退快照）/ runtime output and test data (kept out of the rewind snapshot)
+out-test/
+tmp/
+
+# 索引输出目录（正式输出不在本仓库）/ index output (the real output does not live in this repo)
+index-out/

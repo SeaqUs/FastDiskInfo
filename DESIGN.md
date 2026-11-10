@@ -1,0 +1,499 @@
+# FastDiskInfo 设计文档 / Design Document
+
+版本 0.1（第一阶段产物，待管理员 review）
+日期 2026-11-10
+作者 FastDiskInfo 执行会话 session-27c6f586-3824-4b6b-9a51-aea779288490
+状态 设计待评审，未开始实现
+
+---
+
+## 一、需求与硬约束
+
+管理员原话目标：开发一个随系统常驻的程序，每次有新存储设备接入（含网盘）时，对该设备建立「快照式索引」，包含盘内所有文件的大小、建立日期、名称、格式等信息；系统启动时扫描一次，之后常驻静默，只在新设备接入时扫描该设备。索引不含文件内容，只含概览。索引以 Markdown 形式存在 `C:\FastDiskInfo\` 下，每个盘一个文件。
+
+已拍板的三项决策（不作二次讨论）：
+1. 扫描引擎内嵌 Everything 1.5 SDK（以实测为准）。
+2. 网盘要全量枚举，必须支持进度输出、可中断续跑、失败重试，不阻塞主守护。
+3. 输出结构：每盘一个总索引 md；按目录分文件夹存明细 md，深度不超过 5 层；第 6 层及更深全部写入第 5 层 md；必须生成 Obsidian 双链；处理双链名冲突与非法字符；总索引给出映射表。
+
+不可违反的本机铁律（来自 AGENTS.md 与派发要求）：
+- 进程由 `<local-root>\<guardian-script>` 托管常驻；不注册 Windows 服务、不建计划任务、不进启动文件夹。
+- 代码注释中英双语、换行不空行；全部文件不得包含 emoji；文本一律 UTF-8。
+- 现有文档、配置、他人文件一律先备份再改。
+
+---
+
+## 二、环境实测事实（2026-11-10 09:00-10:30 全部实测，非记忆）
+
+| 项目 | 实测结果 | 影响 |
+| --- | --- | --- |
+| Everything 版本 | `1.5.0.1424b` x64，进程 pid 34620（会话 1），另 pid 29216 为服务（会话 0） | 与派发描述一致 |
+| Everything 目录内容 | `C:\Program Files\Everything` 下只有 `Everything.exe` / `Everything.ini` / `Everything.lng`，**没有任何 DLL** | 「内嵌 SDK」前置条件原本不成立 |
+| SDK 来源 | 官方 `https://www.voidtools.com/Everything-SDK.zip`（238231 字节）可下载，内含 `Everything64.dll`、`Everything.h`、`ipc\everything_ipc.h` | 已下载到项目 `tmp/sdk` 并取出权威头文件 |
+| 命名管道 IPC | `\\.\pipe\Everything IPC`、`...\Everything IPC Session 1`、`\\.\pipe\Everything Service` 三条全部 `Access denied` | 本会话沙箱禁命名管道；DLL 方案在会话内无法验证（部署环境另说） |
+| 窗口消息 IPC | 类名 `EVERYTHING_TASKBAR_NOTIFICATION` 可 `FindWindow` 到（hwnd 0x280FC2）；`SendMessage(WM_COPYDATA, dwData=18)` 返回 1 且收到完整回复 | **不走 DLL、不走管道也能查**（关键发现） |
+| QUERY2W 协议 | 按 `everything_ipc.h`：`EVERYTHING_IPC_COPYDATA_QUERY2W=18`，请求 7 个 DWORD + 宽字符搜索串；回复 `LIST2` 头 20 字节 + 每项 8 字节（flags、data_offset），数据区逐字段为「DWORD 长度 + 文本 + 2 字节 0」/ LARGE_INTEGER / FILETIME | 可一次拿到 名称、全路径、大小、建立日期、扩展名 |
+| Everything 索引规模 | `C:` MATCHPATH 得 totitems = **2382736**；`ext:cs` 得 210 条；`IS_DB_LOADED=1`；`IS_NTFS_DRIVE_INDEXED(C:)=1` | C 盘走 Everything 引擎可行 |
+| 网盘是否被索引 | `U:` 与 `U:\` 的 QUERY2W 得 totitems = **0** | **网盘未被 Everything 索引，必须直枚举兜底** |
+| 驱动器具状 | `C:` Fixed / NTFS / 455.3GB；`E:` Removable / exFAT / 119.1GB；`U:` **Network / CloudFS / 卷标 P123 / 24480GB 容量、23097GB 可用**（CloudDrive+WinFsp 挂载）；`D:`、`Y:`、`Z:` 均不存在 | 派发文书里的 Y: 已不存在，网盘现为 U:；盘符不可写死 |
+| .NET 工具链 | `dotnet --version` 失败（未装 .NET SDK）；`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 可用，已实测编译 4 个探针程序与运行 | 走 csc + .NET Framework 4.x，零第三方依赖 |
+| 沙箱写入边界 | 写 `C:\FastDiskInfo\` 与 `<local-root>\WorkLog\` 均 `Access denied`；写项目工作区正常 | 本轮无法产出索引样例与 WorkLog 留痕；实现阶段须在部署环境验证 |
+| 工作区初始化 | 目录原本不存在，已创建；`init-rewind-workspace.ps1` 报「已在 Git 仓库内（父仓库 <projects-root>）」，快照 4 文件 / 0.02MB，未提权 | 回退可用 |
+
+---
+
+## 三、联网调研结论（管理员要求先搜）
+
+检索关键词与命中：
+- `Everything SDK file index markdown export` / `Everything 1.5 network drive index API`
+- `disk inventory markdown snapshot tool`
+- `Win32_VolumeChangeEvent C# new volume detect`
+
+命中与结论：
+
+1. **Everything 官方 SDK**（[SDK 页](https://www.voidtools.com/support/everything/sdk/)、[IPC 页](https://www.voidtools.com/support/everything/sdk/ipc/)）：SDK 本质是 IPC 包装，提供 DLL/lib 接口，也明确支持用 WM_COPYDATA 做 IPC。官方另有 [C# 示例](https://www.voidtools.com/support/everything/sdk/csharp/)、[C 示例](https://www.voidtools.com/support/everything/sdk/ipc_c_example/)、第三方 CLI [dipique/everythingio](https://github.com/dipique/everythingio)。
+   - 能直接用：协议规范与结构体定义（已取得 `Everything.h` / `everything_ipc.h`）。
+   - 不能直接用：SDK DLL 依赖命名管道 IPC，在本机被沙箱禁用；且 Everything 官方未提供「导出 Markdown 索引」的任何接口。
+2. **Everything Server / ETP / HTTP Server**（[Everything Server](https://www.voidtools.com/en-us/support/everything/everything_server/)、[HTTP Server](https://www.voidtools.com/support/everything/http/)）：可作为网络访问通道，但需要改 Everything 配置并重启 Everything，属于改动用户既有软件状态，且仍然只覆盖 Everything 已索引的卷（网盘照样索引不到）。结论：**不作为主路径**，仅在窗口消息通道不可用时作为备选。
+3. **磁盘清单类现成工具**：检索到的同类多为「系统信息 Markdown 报告」类小工具（如 ls-system-info 一类技能/脚本），产出的是 CPU/内存/磁盘容量等汇总，不含逐文件快照；商业/开源磁盘清单工具（TreeSize、WizTree、du 类）导出的是 CSV/HTML/TXT，且无 Obsidian 双链、无 5 层目录笔记拆分、无网盘全量兜底。
+   - 能借鉴设计：目录聚合策略（按目录汇总条目数与体积）、体积单位与摘要表结构。
+4. **卷接入检测**：`Win32_VolumeChangeEvent`（WMI 事件，EventType 2=Arrival、3=Removal）是标准做法（[StackOverflow 讨论](https://stackoverflow.com/feeds/question/8188876)）；另有 `RegisterDeviceNotification`（WM_DEVICECHANGE，DBT_DEVICEARRIVAL）可用。两者都不覆盖「网络盘映射新建」，需轮询 `DriveInfo.GetDrives()` 兜底。
+
+**为什么仍需自研**：管理员的四条硬要求在现成方案里没有交集——① 常驻静默、只在设备接入时扫；② 输出到固定目录 `C:\FastDiskInfo\` 且为 Markdown；③ 每盘一个总索引 + 按目录 5 层拆分 + 第 6 层并入第 5 层；④ Obsidian 双链关系图。任何现成工具都不产出这套结构与语义，改造别人的导出器比自己实现（约 3000-4000 行 C#）风险更高。
+
+---
+
+## 四、进程形态与部署
+
+- 单一可执行文件 `FastDiskInfo.exe`（C# / .NET Framework 4.x / `csc.exe` 编译 / 零第三方依赖）。
+- 两种运行模式，同一 exe：
+  - `FastDiskInfo.exe`（无参）：常驻守护（device watcher + 任务调度 + 落盘），无窗口、无托盘。
+  - `FastDiskInfo.exe --scan-volume <卷标识>`：单卷扫描子进程（可被中断、可续跑）。
+- 守护只负责：检测设备变化 → 排队 → 拉起扫描子进程 → 监控进度 → 汇总写总索引。**重活全部在子进程**，守护被杀死或重启不影响已完成的扫描结果。
+- 部署与托管：由 `<local-root>\<guardian-script>` 增加 `Start-FastDiskInfo` 段落拉起（掉线重拉）；**不注册服务、不建计划任务、不写启动文件夹**。
+- 日志：`C:\FastDiskInfo\_logs\`（UTF-8，按天滚动，保留 14 天）。
+- 单实例：命名互斥体（`Global\FastDiskInfo.Daemon`）；子进程用每个卷各自的互斥体防并发重复扫描。
+
+---
+
+## 五、设备检测
+
+1. 主通道：WMI `ManagementEventWatcher`，`SELECT * FROM Win32_VolumeChangeEvent`，EventType 2（接入）/ 3（移除）。
+2. 兜底通道：30 秒间隔轮询 `DriveInfo.GetDrives()` 与内存集合求差（覆盖网络映射盘新建/断开，以及 WMI 不可用的情况，例如权限不足）。
+3. 启动时：等待 60 秒（等 CloudDrive 等虚拟盘完成挂载）→ 枚举当前全部可用卷 → 与状态目录 `_state\volumes.json` 比对，发现新卷或卷序列号变化即排队扫描。
+4. 卷标识（volume id）：固定盘用「盘符 + 卷序列号」，网络盘用「盘符 + 卷标 + 文件系统」；卷标识用于索引目录名与状态文件命名，保证同一物理盘换盘符后仍能对应上。
+
+---
+
+## 六、扫描引擎决策树
+
+对每个待扫卷，按顺序判定：
+
+1. **Everything 试查询**：`FindWindow("EVERYTHING_TASKBAR_NOTIFICATION")` 成功 → 发 `QUERY2W`（`<盘符>:` + `MATCHPATH`，`max_results=1`）。
+   - `totitems > 0` 且返回条目的全路径确实以 `<盘符>:\` 开头 → 判定「该卷被 Everything 索引」，使用 **Everything 引擎**。
+   - `totitems == 0` 或没有回复 → 判定「未被索引」，跳到 3。
+2. **Everything 引擎**：按 `SORT_NAME_ASCENDING`（官方说明此排序零性能损耗）分页拉取，每页 `max_results=65536`，`offset` 递增，直到取满 `totitems`；请求字段 `NAME|FULL_PATH|SIZE|DATE_CREATED|EXTENSION|ATTRIBUTES`。
+3. **直枚举引擎**（兜底，用于网盘 / 未索引卷）：`FindFirstFileExW` 包装（`Directory.EnumerateFileSystemEntries` 为等价托管实现，内部走同一 API），DFS 遍历，只取 `WIN32_FIND_DATA` 里的 `nFileSizeHigh/Low`、`ftCreationTime`、`cFileName`、`dwFileAttributes`，不打开任何文件句柄读取内容。
+4. **会话内不可验证项（如实标注）**：SDK DLL 路径（`Everything64.dll` + 命名管道）在本会话沙箱被禁，无法在本轮实测；如管理员坚持走 DLL，需在部署环境验证。
+
+引擎选择结果记录进状态文件（`engine: everything | enum`），供总索引展示与排障。
+
+---
+
+## 七、网盘全量枚举（可恢复任务）
+
+设计要点（对应管理员「不能卡死主守护」的要求）：
+
+- **任务化**：单卷扫描是一个持久化任务，状态文件 `_state\<volumeId>.json`：
+  `{volumeId, root, engine, scanState: running|complete|partial|interrupted|failed, startedAt, updatedAt, scannedFiles, scannedDirs, scannedBytes, cursor, errorCount}`。
+- **断点续跑**：遍历栈持久化到 `_state\<volumeId>.queue.jsonl`（追加写，每 5000 个目录或每 10 秒 flush 一次，含已出栈目录的 `done` 标记）；子进程被杀死后，下次启动读回栈并从断点继续，`scanState=interrupted` 只在「进程非正常退出」时出现。
+- **进度输出**：子进程每 10 秒向守护输出一行进度（已扫条目数、已扫目录数、当前路径、耗时、速率），守护写入日志并在索引文件的 `scanState` 段落里更新；同时每 5 分钟原子替换一次总索引（先写 `.tmp` 再 `File.Replace`），保证即使中断也有可用快照。
+- **失败重试**：单个目录枚举异常（`ERROR_ACCESS_DENIED` / `ERROR_NO_MORE_FILES` / 网络超时）不计为致命，累计到 `errorCount` 并记入 `_logs`，继续遍历其余目录；连续 50 次异常或 5 分钟内零进展 → 判定该卷本轮 `partial` 并退出，等待下一轮。
+- **限速与让路**：可配置 `maxEntriesPerSecond`（默认 0=不限）与 `niceDelayMs`（默认 0）；网盘建议 20000/s 上限，避免把 CloudDrive 打到超时。
+- **并发**：同一时间只允许 1 个卷在扫（`maxConcurrentScans=1`），其余排队；守护本身只做轻量循环，扫描期间 CPU 占用应接近 0。
+- **实测数据**：U: 直接枚举速率实测见第八节末尾（后台任务结果）。
+
+---
+
+## 八、Markdown 输出布局与双链规则
+
+### 8.1 目录结构
+
+```
+C:\FastDiskInfo\
+├── _全部存储设备.md                     所有卷的总入口（总索引的索引）
+├── C_OS\                                盘目录：<盘符>_<卷标>
+│   ├── C_OS_index.md                    该盘总索引
+│   ├── L1_Users.md                      第 1 层目录笔记
+│   ├── L2_Users_<user>.md                第 2 层
+│   ├── L3_...md
+│   └── ...
+├── U_P123\
+│   ├── U_P123_index.md
+│   └── L1_....md
+├── _state\                              扫描状态与断点（非笔记）
+└── _logs\                               运行日志
+```
+
+- 卷标为空或含非法字符时，用盘符 + 简短文件系统名（如 `E_exFAT`）。
+- 笔记文件名 = `<层级前缀>_<目录 slug>`；层级前缀 `L1`..`L5` 保证全库唯一，同时天然表达深度。
+
+### 8.2 五层规则
+
+- 第 1 层 = 盘根下的直接子目录；第 5 层 = 第 5 级目录。
+- 第 1-4 层笔记：写「本目录直接包含的文件条目 + 子目录双链」。
+- 第 5 层笔记：写「本目录直接包含的文件条目 + 所有更深层（第 6 层及以下）子孙目录的二级标题段落，其下逐层列出文件条目」。深层段落的标题形如 `## 深层：docs/api/v2/`。
+- 盘根直接包含的文件写在总索引的「根目录文件」段落（不单独建 L0 笔记）。
+
+### 8.3 双链
+
+- 总索引 → 该盘所有层级笔记：`[[L1_Users]]`、`[[L2_Users_<user>]]`……（同时给出映射表，见 8.4）
+- 父笔记 → 子笔记：子目录段落用 `[[L2_Users_<user>]]`。
+- 子笔记 → 父笔记：笔记顶部固定一行 `上级：[[L1_Users]]`（盘根层写 `上级：[[C_OS_index]]`），保证 backlinks 双向成立。
+- 文件条目 → 所属文件夹笔记：每条文件行尾带 `· 归属 [[L3_Users_<user>_Docs]]`；对于深层文件，归属即第 5 层笔记自身。
+- 全部使用 Obsidian 简洁格式 `[[笔记名]]`（不带路径、不带 `.md`），因为笔记名在库里唯一（层级前缀保证）。
+- 需要禁用「文件名含 # 或 | 导致解析成标题/别名」的情况：见 8.4 字符清洗。
+
+### 8.4 命名、非法字符与冲突
+
+- 非法字符集：`[ ] # | ^ : * ? " < > \ /` 以及控制字符 → 统一替换为 `_`。
+- 其他规则：连续 `_` 折叠为一个；首尾 `_` 去掉；名字长度截断到 48 字符；保留原始名映射。
+- 冲突处理：即使清洗后同名（不同目录、同层级同名的兄弟），追加 4 位稳定哈希（对「卷标识 + 完整相对路径」做 FNV-1a 32 位，取十六进制），形如 `L3_Users_<user>_1a2b`。
+- 每个笔记正文固定头部：
+  - `原始路径：U:\Users\<user>（含特殊字符时原样保留）`
+  - 这样即使文件名被清洗也能对回真实路径。
+- 总索引必须给出**映射表**：`笔记名 → 原始路径`（表格形式，按层级分组）。
+
+### 8.5 笔记内容格式（示例）
+
+```markdown
+# Users
+上级：[[C_OS_index]]
+
+原始路径：`C:\Users`
+扫描引擎：everything
+本目录：文件 12 个 / 子目录 6 个
+
+## 子目录
+
+- [[L2_Users_Public]]  （文件 120 个，合计 1.2 GB）
+- [[L2_Users_<user>]]  （文件 48000 个，合计 210 GB）
+
+## 文件
+
+| 名称 | 大小 | 建立日期 | 格式 | 归属 |
+| --- | --- | --- | --- | --- |
+| desktop.ini | 402 B | 2025-03-01 12:31:09 | ini | [[L1_Users]] |
+```
+
+- 大小：人类可读（B/KB/MB/GB/TB，1 位小数）+ 精确字节数写在括号里，便于检索。
+- 建立日期：本地时间 `yyyy-MM-dd HH:mm:ss`；取不到时写 `未知`。
+- 格式：扩展名（小写，无扩展名写 `无`）。
+- 表格行数超过 2000 行的笔记，改为「分段表格 + 每段 2000 行」并在笔记顶部生成段落目录（Obsidian 可折叠）。
+
+---
+
+## 九、增量与续跑策略
+
+- 每次扫描都是**全量快照**（管理员要求「快照式索引」），但落盘是增量的：每完成一个目录笔记就写一次；总索引最后统一重写。
+- 卷未变化（同 volumeId 且 `lastScanEnd` 之后的卷事件未触发）时不重复扫描；手动触发参数 `--force`。
+- 中断恢复：`--scan-volume <id> --resume` 读队列文件续跑；若队列文件与卷根不一致（卷换了盘）则丢弃队列重来。
+- 保留历史：每卷保留最近 3 次快照的摘要（条目数/总体积/耗时）在总索引的「历史」段落，明细不保留。
+
+---
+
+## 十、错误与降级
+
+| 场景 | 处理 |
+| --- | --- |
+| Everything 未运行 | 全部卷走直枚举；日志记一条 `everything-unavailable` |
+| Everything DB 未加载完 | 等待最多 120 秒，仍不可用则直枚举 |
+| QUERY2W 无回复 / 返回错误 | 该卷降级直枚举，并记录 `engine-fallback` |
+| 卷在扫描中断开 | 子进程捕获 IO 异常，`scanState=partial`，索引保留已扫部分并标注 |
+| 单目录拒绝访问 | 记 `errorCount`，跳过该目录，笔记里标注 `（无法枚举：拒绝访问）` |
+| 磁盘满 / 写入失败 | 守护写 `_logs` 并停止写新笔记，保留旧索引；不删除任何既有索引 |
+| 索引目录不存在 | 启动时自动创建 `C:\FastDiskInfo\`、`_state`、`_logs` |
+
+---
+
+## 十一、需要管理员拍板的三个岔路（阻塞项）
+
+**A. Everything 引擎走哪条通道**
+实测：SDK DLL 未安装，且命名管道在本会话沙箱被禁；但**窗口消息通道（WM_COPYDATA QUERY2W）可用**，已实测拿到名称/全路径/大小/建立日期。
+建议：**不引入 SDK DLL**，自实现 QUERY2W 客户端（零依赖、无管道、部署零风险）。
+备选：把 SDK 的 `Everything64.dll` 随程序分发，走 DLL 接口（需要 IPC 管道，只能在部署环境验证）。
+
+**B. C 盘 238 万条目如何在 Markdown 里落地**
+严格全量会产生极大文本（2.38M 行表格，粗估 400-600MB）。需要一个边界：
+- 方案 1（建议）：文件条目全量保留，但每个笔记超过 20000 行时分段；总量不设上限，接受体积。
+- 方案 2：单卷总体上限（例如 200 万条），超出部分只统计不列明细，索引里标注 `partial(limit)`。
+- 方案 3：只对「非系统盘 + 网盘」全量，C 盘按目录聚合（不含逐文件明细）。
+这是需求边界问题，必须由管理员定，不自行降级。
+
+**C. 网盘 U: 全量枚举的现实代价**
+U: 容量 24TB（已用约 1.4TB），CloudFS 虚拟文件系统。实测枚举速率见下（若单盘超过 2 小时），需要确认：
+- 是否接受「首次全量跑几个小时、期间索引标 `partial` 逐渐补全」；
+- 是否需要限速（默认不限速）；
+- 扫描窗口是否限定在谷时（12:00-14:00 / 18:00 后）执行。
+
+**实测数据（U: 直枚举速率）**：从 `U:\` 起深度优先枚举，30000 条上限，实测 **31169 条 / 3858 个目录 / 0 错误 / 286.8 秒 = 109 条每秒**（单线程 `Directory.EnumerateFileSystemEntries`）。
+
+由此推算：若 U: 全盘 30 万条 → 约 46 分钟；100 万条 → 约 2.5 小时；速率瓶颈来自 CloudDrive 每次目录枚举的往返延迟，而非本地 CPU。阶段二可评估两种提速：① 多线程并行枚举顶层子树（预估 2-4 倍，但可能被 CloudDrive 串行化）；② 改用 `FindFirstFileExW` + `FindExInfoBasic`（跳过 8.3 短名解析，通常有可观提升）。无论用哪种，`109 条/秒` 这个量级已经足以证明「必须可中断续跑 + 进度输出」不是过度设计。
+
+---
+
+## 十二、阶段二实现拆分与估算（12:00 后谷时执行）
+
+| 步骤 | 内容 | 预估 | 验收标准 |
+| --- | --- | --- | --- |
+| 1 | 骨架：单实例互斥、日志、配置加载、状态目录 | 30 分钟 | `--version`/`--selftest` 可跑，日志落盘 |
+| 2 | Everything 客户端（QUERY2W + LIST2 解析 + 分页） | 60 分钟 | 对 C: 拉满 238 万条目计数一致 |
+| 3 | 直枚举引擎（FindFirstFileExW + 队列持久化 + 断点） | 90 分钟 | 杀进程后 `--resume` 续跑，计数不重不漏 |
+| 4 | 卷探测决策树 + 双引擎切换 | 45 分钟 | U: 自动判定 enum，C: 自动判定 everything |
+| 5 | Markdown 渲染（命名清洗、5 层规则、双链、映射表） | 90 分钟 | 抽样 3 个目录，Obsidian 打开 backlinks 成立 |
+| 6 | 守护：WMI 事件 + 轮询兜底 + 子进程监控 | 60 分钟 | 插拔 U 盘触发扫描；杀子进程守护继续运行 |
+| 7 | 自测与验收（含 embed 到 <guardian-script>） | 60 分钟 | 全流程跑通 + 修改清单留痕 |
+
+合计约 7 小时，拆成 7 个可独立验收的小任务，按谷时窗口分批执行。
+
+---
+
+## 十三、本轮已产出与未完成
+
+已产出：
+- 环境实测结论（第二节，全部为本轮实测）。
+- 联网调研结论（第三节）。
+- 本设计文档。
+- 探针程序：`probe/EverythingProbe.cs`（窗口/管道/DLL 可达性）、`probe/WmProbe.cs`（首版查询，布局错误已废弃）、`probe/Query2Probe.cs`（QUERY2W 可行性 + 盘规模）、`probe/HexProbe.cs`（回复布局精确判定）。
+
+未能完成（受沙箱限制，如实记录）：
+- 无法写 `C:\FastDiskInfo\`：无法产出真实索引样例。
+- 无法写 `<local-root>\WorkLog\`：规则 12 的留痕本轮无法执行。
+- 无法验证 SDK DLL 路径（命名管道被禁）。
+
+---
+
+## 十四、实现期修正记录（批次 1 实测，2026-11-10 11:50 起）
+
+管理员对三条岔路的拍板：**A = 走 QUERY2W 窗口消息（不引入 SDK DLL）**；**B = 三态模式 FULL / SUMMARY / SKIP，默认 FULL，只有黑名单降级，且黑名单只匹配目录名、绝不匹配文件名**；**C = 网盘不限速、先写 partial 再补成 complete、大扫描窗口不写死在工具里**。另加工程要求：`--out`、`--once`、项目内 `CHANGELOG.md`。
+
+### 14.1 QUERY2W 回复字段顺序（重要，与官方头文件注释不一致）
+
+官方 `everything_ipc.h` 的注释顺序是 NAME → PATH → FULL_PATH → **SIZE** → **EXTENSION** → TYPE_NAME → DATE_CREATED...
+**Everything 1.5.0.1424 的实际实现是 EXTENSION 在 SIZE 之前**，实测三种请求位组合（0x09 / 0x3D / 0x1FD）后确认：
+
+```
+NAME → PATH → FULL_PATH → EXTENSION → SIZE → DATE_CREATED → DATE_MODIFIED → DATE_ACCESSED → ATTRIBUTES
+```
+
+- 每个字符串字段编码为：`DWORD 字符数` + `UTF-16 文本` + `2 字节 0`。
+- SIZE 为 LARGE_INTEGER（8 字节，小端）；日期为 FILETIME（8 字节）。
+- 一次单条请求 `0x1FD` 的回复块大小 318 字节，逐字节核对通过（SIZE=11936、ATTRIBUTES=0x20 ARCHIVE）。
+- 教训：**以实测为准，不能照抄头文件注释**；解析器必须做边界校验，否则一个字段错位会读成天文数字长度。
+
+### 14.2 分页参数的安全区间
+
+| 每页条数 | 单页耗时 | 状态 |
+| --- | --- | --- |
+| 4000 | ≈2.4 s | 正常 |
+| 8000 | ≈4-5 s | 正常（**已定为默认**） |
+| 16000 | ≈9 s | 正常但偏慢 |
+| 32768 | 14-18 s | 第 3 页起超时，不可靠 |
+| 65536 | — | 首屏即超时（回复块约 3 MB） |
+
+结论：`max_results` 的安全区间是 **4000-16000**，默认 8000。
+
+### 14.3 吞吐与瓶颈判定
+
+- 全量拉 C:（约 238 万条）实测吞吐在 **2100 条/秒（前 12 万条）逐步衰减到约 1400 条/秒**，整卷预计 **25-30 分钟**。
+- 页大小从 4000 加到 16000，吞吐几乎不变（1669 → 1791 条/秒）→ **瓶颈不是数据传输量，而是 Everything 每次查询都重做一次检索+排序**（每个 offset 都是一次全新 query）。
+- 因此后续优化方向（批次 2/3 评估）：① 用多个回复窗口并发查询不同 offset（Everything 每个窗口一次查询，窗口之间互不阻塞）；② 用更窄的搜索条件（如按目录前缀分片）替代整卷 offset 翻页；③ 直枚举引擎本来就不受此限。
+
+### 14.4 已实现的命令行（批次 1）
+
+`--help` / `--version` / `--selftest`（可加 `--full-count --drive C: --max-pages N`）/ `--once <盘符>` / `--daemon`（未实现，返回 3）/ 通用 `--out <目录>` / `--engine auto|everything|direct` / `--page <条数>` / `--timeout <毫秒>` / `--offpeak-only`（预留，不改行为）。
+
+`--once` 在批次 1 只做「引擎判定 + 分页拉取 + 计数/体积统计」，Markdown 渲染在批次 3 接入。
+
+### 14.5 B 条规则铁律（写进代码时的硬约束）
+
+> **黑名单只匹配「目录名」，不匹配「文件名」。**
+
+- 判定只发生在**目录节点**上；**文件节点永不因黑名单降级**。示例：`C:\Users\X\Desktop\tmp.txt` 必须正常列举，即使文件名含 `tmp`。
+- 命中方式：**目录名精确匹配** 或 **已知路径前缀**；**禁止**用「全路径 contains」或「文件名 contains」判定。
+- 默认 FULL，只有命中黑名单才降级；未命中一律 FULL（宁可多列，不可误伤）。
+- 每条降级都要在日志留一行：`[rules] SUMMARY C:\Windows\... (rule: prefix C:\Windows)`。
+
+---
+
+## 十五、批次 2 实现记录（直枚举 + 续跑 + 决策树）
+
+### 15.1 断点续跑的机制与正确性证明
+
+机制：`_state\<卷>.queue.jsonl` 追加写 `push/done` 两类记录，`_state\<卷>.state.json` 记录计数与 `journalBytes`。**每次 flush 先写日志再原子替换状态**，两者以 `journalBytes` 对齐；续跑时把日志截断到该偏移，只回放已提交部分。
+由此得到的性质：**「已提交完成」与「未提交」两个集合互斥**，未提交的目录既没进计数也没进 done 集合，续跑会且只会重走它们 —— 所以既不漏也不重复计数。
+
+实测证明（三棵树，clean 与 kill+resume 对比）：
+
+| 测试树 | clean | kill + resume | 结论 |
+| --- | --- | --- | --- |
+| 受控静态树 240 目录 / 20000 文件 | 20000 / 240 / 241 目录 | 20000 / 240 / 161+80 | 完全一致 |
+| `C:\Windows\WinSxS` | 183439 / 124303 / 26607657102 B | 183439 / 124303 / 26607657102 B | 逐字节一致 |
+| `C:\Windows`（活树） | 263622 / 134467 | 263622 / 134467（字节 +224） | 条目一致，字节差为期间真实变动 |
+
+**重复量**：`C:\Windows` 样本中已提交目录 85800 + 续跑遍历 48668 = 134468 = 全树目录数，说明续跑遍历集合与「未提交」集合完全重合，**重复计数 0**；重复做功的上界就是一个 flush 窗口（默认 200 目录 / 5 秒）。
+
+### 15.2 flush 策略（可调参数，日志可见）
+
+`--flush-dirs`（默认 500）/ `--flush-secs`（默认 10）。每次落盘都打一行：
+`[flush] dirs=200 secs=0.2 journal_bytes=... files=... folders=... errors=...`
+杀进程测试即用 `--flush-dirs 200 --flush-secs 5`。
+
+### 15.3 直枚举速率实测
+
+| 目标 | 条目数 | 耗时 | 速率 |
+| --- | --- | --- | --- |
+| `C:\Windows`（NTFS，50 个拒绝访问目录） | 398089 | 93.8 s | 4244 条/秒 |
+| `C:\Windows\WinSxS`（冷） | 307742 | 86.5 s | 3558 条/秒 |
+| 受控树（2 万文件，冷） | 20240 | 8.9 s | 2274 条/秒 |
+| `U:` 子树（CloudFS） | 11096 | 79.5 s | **140 条/秒** |
+| U: 旧法基线（批次 1，PowerShell） | 31169 | 286.8 s | 109 条/秒 |
+
+结论：`FindFirstFileExW` + `FindExInfoBasic` + `LARGE_FETCH` 相比旧法在网盘上提升约 28%，量级不变——**网盘瓶颈是 CloudDrive 的目录往返延迟**，换 API 无法数量级改善。本地盘 3500-4200 条/秒，全量 C: 直枚举约 10 分钟，可接受的兜底路径。
+
+### 15.4 两个实现期 bug（已修，记录以备后人）
+
+1. `File.Replace` 在本机沙箱 ACL 下抛 `UnauthorizedAccessException`（首轮扫描第二次 flush 即炸）→ 改为三级降级：`Replace` → `Copy(overwrite)` → 直接覆盖写。
+2. 扫描异常后向上 `throw` 会让整轮已扫结果白跑 → 改为标记 `interrupted` 并返回已落盘结果。
+
+### 15.5 测试钩子
+
+`--slow-ms N`：每处理完一个目录 sleep N 毫秒，仅用于在确定时机强杀进程验证续跑（生产默认 0，不改变行为）。
+`--max-entries N`：条目上限，便于小样本验证。
+`--subtree <相对路径>`：只扫盘内某棵子树，测试与大目录抽查都用它。
+
+---
+
+## 十六、批次 3 实现记录（Markdown 渲染 + 三态规则 + 双链）
+
+### 16.1 输出布局（已实现）
+
+```
+<out>\
+├── _全部存储设备.md                       全局入口（多卷合并更新，不覆盖其它卷）
+├── _state\                               清单与断点（非笔记）
+└── <盘符_卷标>\
+    ├── <盘标识>_index.md                  该盘总索引：概要 / 根文件 / 第一层 / 映射表 / 降级清单
+    ├── L1_<slug>.md                       第 1 层目录笔记
+    ├── L2_<slug>.md ... L5_<slug>.md      第 2-5 层
+    └── （第 6 层及更深不建笔记，全部收进第 5 层笔记的「深层」段落）
+```
+
+### 16.2 五层与蓝图的差异（以实测为准）
+
+- 第 5 层笔记同时包含：自身文件表 + `## 深层（第 6 层及更深，全部收在本笔记）` 段落，段落内按深层目录分 `### 深层：<相对路径>` 小节。
+- 深层小节同样遵守三态：SUMMARY 深层目录只给一行汇总，SKIP 深层目录只写「已跳过」。
+- 盘根文件写在总索引的「根目录文件」表里（不单独建 L0 笔记）。
+
+### 16.3 三态规则（`rules.default.json` schema）
+
+```json
+{
+  "version": 1,
+  "defaultMode": "full",
+  "rules": [
+    {
+      "match": "prefix",                       // prefix | dirname
+      "value": "C:\\Windows",                  // 单值；或 "values": ["...", "..."]
+      "mode": "summary",                       // full | summary | skip
+      "except": [                              // 例外：命中后覆盖本条（更具体的模式优先）
+        { "match": "prefix", "value": "C:\\Windows\\WinSxS", "mode": "skip" }
+      ]
+    },
+    { "match": "dirname", "values": ["node_modules", "tmp", "cache"], "mode": "summary" }
+  ]
+}
+```
+
+- 载入顺序：`--rules <文件>` → exe 同目录 `rules.json` → 环境变量 `FASTDISKINFO_RULES` → 内置默认。
+- 值里支持 `%USERPROFILE%` / `${USERPROFILE}` 占位展开。
+- **匹配语义（铁律）**：`prefix` 是**目录路径前缀且必须在分隔符边界上**（`C:\Windows` 命中 `C:\Windows\X`，不命中 `C:\WindowsXYZ`）；`dirname` 是**目录名精确匹配**（大小写不敏感）。**两者都只作用于目录节点，文件节点永不降级；绝不使用全路径 contains，也绝不匹配文件名。**
+- 特异性：`dirname` 高于任何 `prefix`；`prefix` 越长越具体；`except` 条目作为独立匹配器参与同一比较。
+- SUMMARY 与 SKIP 会**向下继承**：命中后整棵子树不再逐条判定、不再建子笔记（SUMMARY 只给汇总，SKIP 只写一行）。
+- 每条降级都写日志一行：`[rules] SUMMARY <完整路径> (rule: dirname tmp)`，并汇总进总索引的「规则降级清单」（最多 500 条）。
+
+### 16.4 双链与笔记命名
+
+- 双链形式：`[[笔记名]]`（不带路径、不带 `.md`），笔记名在同一个输出根内唯一。
+- 命名：`L<层>_<清洗后的目录名>`；清洗规则把 `[ ] # | ^ : * ? " < > \ /` 与控制字符替换为 `_`，折叠连续下划线、去首尾 `_`，截断 48 字符；重名时追加 `_<4 位 FNV-1a 哈希>`（哈希基于完整路径，稳定）。
+- 四类双链：总索引→各层笔记；父笔记→子笔记；子笔记顶部 `上级：[[父]]`（保证 backlinks 双向）；每个文件条目尾部 `归属 [[所在笔记]]`。
+- 每篇笔记都写「原始路径：`<绝对路径>`」，即使笔记名被清洗也能对回真实路径；总索引给完整「笔记映射表」。
+
+### 16.5 双链机械校验（`--verify-links`）
+
+- 抽取输出根下所有 `.md` 里的 `[[目标]]`（自动剥离 `|别名` 与 `#锚点`），逐个检查目标笔记文件真实存在。
+- 同时校验每篇非索引笔记都有 `上级：[[父]]` 且父笔记存在。
+- 输出：`files / links_total / links_resolved / dangling / backlink_checks / backlink_ok`；悬空数或反链缺失数非 0 即退出码 1。
+
+### 16.6 批次 3 修复的三个 bug（记录备查）
+
+1. C# 5 下 `sb.Append("上级：[[".Append(x))` 括号错位 → 编译 CS1026。
+2. 双链校验把「上级：[[」当 4 个字符（实际 5 个，中文字符在 UTF-16 里也是 1 个 char）→ 反链全部误判为失败。
+3. `_全部存储设备.md` 每次只写当前卷，多卷渲染互相覆盖 → 改为按卷合并更新。
+
+---
+
+## 十七、批次 4 实现记录（守护 + 接入）
+
+### 17.1 守护结构
+
+```
+FastDiskInfo.exe --daemon
+  ├─ 单实例：Local\FastDiskInfo.Daemon 互斥
+  ├─ 设备检测：WmiVolumeWatcher（Win32_VolumeChangeEvent）+ PollVolumeWatcher（DriveInfo 差分，15 s）
+  ├─ 启动扫描：遍历可用卷 → 读 _state\<卷>.state.json → 比对卷指纹 → 决定扫/跳过
+  ├─ 调度：队列 + 去抖（60 s）+ 每卷一个子进程（FastDiskInfo.exe --once <盘> --child）
+  ├─ 心跳：_state\fastdiskinfo-heartbeat.json（每 10 s + 每次事件）
+  └─ 子进程回收：读取状态文件更新心跳与日志
+```
+
+### 17.2 关键决策
+
+- **启动不无条件重扫**：状态 `scanState == complete` 且 `fingerprint == 当前卷指纹` → 跳过。指纹 = `v1|<DriveType>|<VolumeLabel>|<DriveFormat>|<TotalSize>`，换盘/改卷标/扩容都会变。
+- **去抖**：同一卷 60 s 内重复到达只处理一次，日志 `[debounce] E: arrival ignored (scanned 5s ago, debounce 60s)`；正在扫的卷不再起第二个子进程。
+- **孤儿策略（选「继续跑」）**：主守护被杀时，正在执行的扫描子进程继续跑完。理由：扫描幂等且可续跑，杀掉会浪费已扫结果；子进程自身结束即退出，不会残留循环。守护重启后靠「状态 + 指纹」识别已完成，不会重复扫描。实测：杀守护前 2 个进程（守护 + 子进程），杀后剩 1 个（子进程存活）。
+- **状态写入覆盖双引擎**：Everything 引擎原先只有直枚举写状态，导致守护每次启动都重扫整卷 —— 批次 4 补上 `WriteEverythingState`（含指纹；被 `--max-pages` 截断时记 `partial` 而不是 `complete`）。
+
+### 17.3 WMI 在本机的实测结论
+
+`new ManagementEventWatcher("SELECT * FROM Win32_VolumeChangeEvent")` 在本会话沙箱内 **`ManagementException: 拒绝访问`**，守护自动退回轮询并把原因写进心跳的 `watchMode`。→ **真实热插拔事件未在本机验证**；部署环境（普通用户令牌、非沙箱）需复核一次。
+
+### 17.4 测试钩子（生产默认关闭）
+
+- `--simulate-arrival <盘符> --simulate-delay <秒>`：在指定延迟后向**同一个 `OnArrival` 处理函数**投递两个伪造到达事件（第二个用于验证去抖）。它只替代「OS 事件源」，其余链路（去抖/排队/子进程/扫描/渲染/心跳）全部是真实代码。
+- `--include <盘符,...>`：限制守护管理的卷（测试时避免扫 C 盘 238 万条）。
+- `--no-startup-scan` / `--no-wmi` / `--poll-secs` / `--heartbeat-secs` / `--debounce-secs` / `--startup-delay`。
+
+---
+
+## 十八、上线前还缺什么（如实清单，不粉饰）
+
+| # | 项目 | 现状 | 必须上线前处理？ |
+| --- | --- | --- | --- |
+| 1 | **WMI 事件在本机被拒**（`ManagementException: 拒绝访问`） | 只有轮询兜底（15 s 精度） | 需要：在部署环境（非沙箱、普通用户令牌）复核一次；若仍不可用，15 s 轮询亦可接受但要接受延迟 |
+| 2 | **`C:\FastDiskInfo` 写入权限** | 本会话沙箱不可写（Access denied），仅在 `--out` 指向工作区时验证通过 | 必须：部署前手工创建该目录并用部署身份写一次探针，确认 ACL 允许 |
+| 3 | **C 盘首次全量扫描耗时** | Everything 引擎实测 2382859 条 / 1720.8 s（约 29 分钟） | 必须知情：首次上线要留这段时间；期间索引为 `partial`，守护下次启动会重扫（因状态非 complete） |
+| 4 | **大卷渲染内存** | 渲染把整棵清单读进内存；E:（219 条）与测试树没问题，C 盘 238 万条**未实测** | 必须测一次：建议上线前跑 `--once C:` 完整一次，观察内存峰值（估数百 MB） |
+| 5 | **缺少 `--force` 强制重扫** | 现在只能删 `_state\<卷>.state.json` 达到目的 | 建议补：一个开关，避免教管理员删文件 |
+| 6 | **网盘全量耗时未知** | U: 实测 140 条/秒；若 30 万条 ≈ 36 分钟、100 万条 ≈ 2 小时 | 需知情：首次接入网盘要规划时间窗；可中断续跑已有（`--resume`） |
+| 7 | **失败退避缺失** | 子进程反复失败会持续重排（无失败计数与退避） | 建议补：连续失败 N 次后冷却 M 分钟 |
+| 8 | **无并发上限** | 多个卷可同时扫描（各自子进程） | 视需要：机械盘多卷并发会互相拖慢，可加 `maxConcurrentScans` |
+| 9 | **`rules.default.json` 里用户名硬编码**（`<home>\...`） | 代码支持 `%USERPROFILE%` 占位，但配置里写的是字面量 | 换机前需改配置（或改用 `%USERPROFILE%`） |
+| 10 | **索引不检测盘内内容变化** | 只按卷指纹判断是否重扫；卷内文件增删不会触发重扫 | 设计如此（管理员要求「快照式」），但需明确告知：想更新快照要手动重扫 |
+| 11 | 托盘/通知 | 无 GUI，纯后台 | 非必须 |
+| 12 | 日志轮转 | 已有：按天滚动、保留 14 天 | 已完成 |
+
+
+
+
+

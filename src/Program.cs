@@ -1,0 +1,679 @@
+// Program.cs - 入口与运行模式 / entry point and run modes
+// 批次 1 范围：骨架（参数、日志、状态目录、--version/--selftest/--out/--once）+ Everything QUERY2W 客户端
+// batch 1 scope: skeleton (args, log, state dir, --version/--selftest/--out/--once) + the Everything QUERY2W client
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace FastDiskInfo
+{
+    internal static class Program
+    {
+        internal const string AppName = "FastDiskInfo";
+        internal const string AppVersion = "0.1.0";
+        internal const string BatchMarker = "batch1";
+
+        private static Options s_options;
+
+        private static int Main(string[] args)
+        {
+            // 抑制 WER 弹窗，异常时进程不会挂住 / suppress the WER dialog so the process never hangs on an exception
+            try { NativeMethods.SetErrorMode(0x0001 | 0x0002 | 0x8000); }
+            catch { }
+
+            Console.OutputEncoding = Encoding.UTF8;
+
+            s_options = ArgParser.Parse(args);
+
+            if (s_options.ParseError != null)
+            {
+                Console.Error.WriteLine("参数错误 / argument error: " + s_options.ParseError);
+                Console.Error.WriteLine();
+                Console.Error.Write(ArgParser.Usage());
+                return 64;
+            }
+
+            try
+            {
+                switch (s_options.Mode)
+                {
+                    case RunMode.Help:
+                        Console.Write(ArgParser.Usage());
+                        return 0;
+                    case RunMode.Version:
+                        Console.WriteLine(AppName + " " + AppVersion + " (" + BatchMarker + ")");
+                        return 0;
+                    case RunMode.SelfTest:
+                        return RunSelfTest();
+                    case RunMode.OnceScan:
+                        return RunOnceScan();
+                    case RunMode.Daemon:
+                        return RunDaemon();
+                    case RunMode.Render:
+                        return RunRender();
+                    case RunMode.VerifyLinks:
+                        return RunVerifyLinks();
+                    default:
+                        Console.Write(ArgParser.Usage());
+                        return 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("FATAL: " + ex.GetType().Name + ": " + ex.Message);
+                Log.Error("FATAL: " + ex.GetType().Name + ": " + ex.Message);
+                Log.Error(ex.StackTrace);
+                return 2;
+            }
+        }
+
+        // ---- 公共辅助 / shared helpers ----
+        private static void InitLogging()
+        {
+            string logDir = Path.Combine(s_options.OutRoot, "_logs");
+            Log.Init(logDir, true);
+            Log.Info(AppName + " " + AppVersion + " (" + BatchMarker + ") 启动 / starting");
+            Log.Info("输出根目录 / output root: " + s_options.OutRoot);
+        }
+
+        // 确保输出根与状态目录存在并可写 / make sure the output root and state directory exist and are writable
+        private static bool EnsureOutputWritable(out string detail)
+        {
+            detail = null;
+            try
+            {
+                string root = s_options.OutRoot;
+                if (!Directory.Exists(root)) Directory.CreateDirectory(root);
+                string stateDir = Path.Combine(root, "_state");
+                if (!Directory.Exists(stateDir)) Directory.CreateDirectory(stateDir);
+
+                string probe = Path.Combine(root, ".write-probe-" + DateTime.Now.Ticks.ToString(CultureInfo.InvariantCulture));
+                File.WriteAllText(probe, "ok", new UTF8Encoding(false));
+                File.Delete(probe);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                detail = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        // 机器可读的环境字符串 / a machine readable environment line
+        private static string EnvironmentLine()
+        {
+            return string.Format(CultureInfo.InvariantCulture,
+                "os={0} clr={1} x64={2} exe={3}",
+                Environment.OSVersion.VersionString,
+                Environment.Version,
+                Environment.Is64BitProcess,
+                System.Reflection.Assembly.GetEntryAssembly().Location);
+        }
+
+        // ---- --selftest ----
+        private static int RunSelfTest()
+        {
+            InitLogging();
+            int problems = 0;
+
+            Console.WriteLine("=== FastDiskInfo 自检 / self test ===");
+            Console.WriteLine("[ENV] " + EnvironmentLine());
+
+            string detail;
+            bool writable = EnsureOutputWritable(out detail);
+            Console.WriteLine("[OUT] " + s_options.OutRoot + " writable=" + writable + (detail == null ? string.Empty : " detail=" + detail));
+            if (!writable) problems++;
+
+            Console.WriteLine("[LOG] " + (Log.LogDirectory ?? "(console only)"));
+
+            Console.WriteLine("[DRIVES]");
+            foreach (DriveInfo di in SafeGetDrives())
+            {
+                string fmt;
+                double totalGb, freeGb;
+                try { fmt = di.DriveFormat; totalGb = di.TotalSize / 1073741824.0; freeGb = di.AvailableFreeSpace / 1073741824.0; }
+                catch { fmt = "?"; totalGb = 0; freeGb = 0; }
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                    "  {0} type={1} format={2} label='{3}' totalGB={4:F1} freeGB={5:F1}",
+                    di.Name, di.DriveType, fmt, SafeLabel(di), totalGb, freeGb));
+            }
+
+            // Everything 可用性与索引规模 / Everything availability and index scale
+            Console.WriteLine("[EVERYTHING]");
+            if (!EverythingClient.IsAvailable())
+            {
+                Console.WriteLine("  available=false reason=" + EverythingClient.LastCreateError);
+                Console.WriteLine("  影响：全部卷将走直枚举 / impact: every volume would fall back to direct enumeration");
+                problems++;
+            }
+            else
+            {
+                using (EverythingClient client = EverythingClient.TryCreate())
+                {
+                    if (client == null)
+                    {
+                        Console.WriteLine("  available=false reason=" + EverythingClient.LastCreateError);
+                        problems++;
+                    }
+                    else
+                    {
+                        client.QueryTimeoutMs = s_options.QueryTimeoutMs;
+                        Console.WriteLine("  available=true version=" + client.GetVersionString());
+                        bool dbLoaded = client.IsDbLoaded();
+                        Console.WriteLine("  db_loaded=" + dbLoaded);
+                        if (!dbLoaded) problems++;
+
+                        foreach (DriveInfo di in SafeGetDrives())
+                        {
+                            char letter = char.ToUpperInvariant(di.Name[0]);
+                            string drive = letter + ":";
+                            bool indexed = client.IsNtfsDriveIndexed(letter - 'A');
+                            uint total = 0;
+                            string note = string.Empty;
+                            try
+                            {
+                                total = client.QueryTotal(drive, EverythingClient.MATCHPATH, EverythingClient.REQ_NAME, s_options.QueryTimeoutMs);
+                            }
+                            catch (Exception ex)
+                            {
+                                note = " query_error=" + ex.GetType().Name;
+                            }
+                            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                                "  drive={0} ntfs_indexed={1} totitems={2}{3}", drive, indexed, total, note));
+                        }
+
+                        // 解析器冒烟测试：带扩展名与建立日期的五条结果 / parser smoke test with extension and created date
+                        uint reqFlags = EverythingClient.REQ_NAME | EverythingClient.REQ_FULL_PATH |
+                                        EverythingClient.REQ_SIZE | EverythingClient.REQ_EXTENSION |
+                                        EverythingClient.REQ_DATE_CREATED;
+                        Console.WriteLine("[SMOKE] query='ext:cs' max=5");
+                        try
+                        {
+                            EverythingPage page = client.Query("ext:cs", 0, 0, 5, reqFlags,
+                                EverythingClient.SORT_NAME_ASCENDING, s_options.QueryTimeoutMs);
+                            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                                "  totitems={0} numitems={1} request_flags=0x{2:X}", page.TotalItems, page.NumItems, page.RequestFlags));
+                            int shown = 0;
+                            foreach (EverythingItem it in page.Items)
+                            {
+                                Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                                    "  [{0}] folder={1} name='{2}' size={3} created={4} ext='{5}' path='{6}'",
+                                    shown, it.IsFolder, it.Name, it.Size,
+                                    it.DateCreated.HasValue ? it.DateCreated.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) : "n/a",
+                                    it.Extension, it.FullPath));
+                                shown++;
+                            }
+                            if (page.NumItems != 5) { Console.WriteLine("  WARN 期望 5 条 / expected 5 items"); problems++; }
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine("  SMOKE FAILED: " + ex.GetType().Name + ": " + ex.Message);
+                            problems++;
+                        }
+
+                        // 全量分页计数校验 / full paging count check
+                        if (s_options.SelfTestFullCount)
+                        {
+                            string drive = s_options.SelfTestDrive;
+                            Console.WriteLine("[FULLCOUNT] drive=" + drive + " page=" + s_options.PageSize);
+                            int rc = FullCountCheck(client, drive);
+                            if (rc != 0) problems++;
+                        }
+                    }
+                }
+            }
+
+            Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
+                                            : "[RESULT] FAILED 问题数 / problems=" + problems);
+            Log.Info("selftest finished problems=" + problems);
+            return problems == 0 ? 0 : 1;
+        }
+
+        // 用分页把整卷拉一遍，只做计数与速率统计，不保留条目 / page the whole volume counting only
+        private static int FullCountCheck(EverythingClient client, string drive)
+        {
+            uint reqFlags = EverythingClient.REQ_NAME | EverythingClient.REQ_SIZE | EverythingClient.REQ_DATE_CREATED;
+            uint total;
+            try
+            {
+                total = client.QueryTotal(drive, EverythingClient.MATCHPATH, EverythingClient.REQ_NAME, s_options.QueryTimeoutMs);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  无法取得总数 / cannot read total: " + ex.Message);
+                return 1;
+            }
+
+            Console.WriteLine("  totitems(reported)=" + total);
+
+            var sw = Stopwatch.StartNew();
+            long seen = 0;
+            long files = 0;
+            long folders = 0;
+            long bytes = 0;
+            uint offset = 0;
+            int pages = 0;
+            DateTime lastReport = DateTime.Now;
+
+            while (true)
+            {
+                var pageSw = Stopwatch.StartNew();
+                EverythingPage page;
+                try
+                {
+                    page = client.Query(drive, EverythingClient.MATCHPATH, offset, (uint)s_options.PageSize,
+                        reqFlags, EverythingClient.SORT_NAME_ASCENDING, s_options.QueryTimeoutMs);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("  分页查询失败 / page query failed at offset " + offset + ": " + ex.Message);
+                    return 1;
+                }
+                pageSw.Stop();
+
+                if (page.NumItems == 0) break;
+
+                // 前 3 页打印耗时，用于确定安全的页大小 / print timing for the first 3 pages to pick a safe page size
+                if (pages < 3)
+                {
+                    Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                        "  page[{0}] offset={1} numitems={2} ms={3:F0}", pages, offset, page.NumItems, pageSw.Elapsed.TotalMilliseconds));
+                }
+
+                foreach (EverythingItem it in page.Items)
+                {
+                    seen++;
+                    if (it.IsFolder) folders++; else { files++; bytes += it.Size; }
+                }
+
+                pages++;
+                offset += page.NumItems;
+
+                if ((DateTime.Now - lastReport).TotalSeconds >= 5)
+                {
+                    lastReport = DateTime.Now;
+                    Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                        "  progress entries={0} pages={1} elapsed={2:F1}s rate={3:F0}/s",
+                        seen, pages, sw.Elapsed.TotalSeconds, seen / Math.Max(0.001, sw.Elapsed.TotalSeconds)));
+                }
+
+                if (offset >= total) break;
+                if (seen > total + 100000L) break; // 防御死循环 / guard against an endless loop
+                if (s_options.MaxPages > 0 && pages >= s_options.MaxPages)
+                {
+                    Console.WriteLine("  达到 --max-pages 上限，提前结束 / stopping early at --max-pages limit");
+                    break;
+                }
+            }
+
+            sw.Stop();
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "  result entries={0} reported={1} match={2} folders={3} files={4} bytes={5} pages={6} elapsed={7:F1}s rate={8:F0}/s",
+                seen, total, seen == total, folders, files, bytes, pages, sw.Elapsed.TotalSeconds,
+                seen / Math.Max(0.001, sw.Elapsed.TotalSeconds)));
+
+            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                "fullcount drive={0} entries={1} reported={2} match={3} elapsed={4:F1}s",
+                drive, seen, total, seen == total, sw.Elapsed.TotalSeconds));
+
+            return seen == total ? 0 : (s_options.MaxPages > 0 ? 0 : 1);
+        }
+
+        // ---- --once ----
+        private static int RunOnceScan()
+        {
+            InitLogging();
+            if (s_options.OnceDrive == null)
+            {
+                Console.Error.WriteLine("--once 需要盘符，例如 --once C: / --once needs a drive letter, e.g. --once C:");
+                return 64;
+            }
+
+            string drive = s_options.OnceDrive;
+            string root = ArgParser.DriveRoot(drive);
+            Console.WriteLine("[ONCE] drive=" + drive + " root=" + root + " engine_policy=" + s_options.Engine);
+
+            string detail;
+            if (!EnsureOutputWritable(out detail))
+            {
+                Console.Error.WriteLine("[ONCE] 输出目录不可写 / output directory not writable: " + detail);
+                Log.Error("once: output not writable: " + detail);
+                return 5;
+            }
+
+            if (!Directory.Exists(root))
+            {
+                Console.Error.WriteLine("[ONCE] 盘符不存在 / drive does not exist: " + root);
+                return 6;
+            }
+
+            // 引擎决策（批次 2 起由 EngineSelector 统一判定）/ engine decision, handled by EngineSelector since batch 2
+            EngineDecision decision = EngineSelector.Decide(drive, s_options.Engine, s_options.QueryTimeoutMs);
+            string engine = decision.Engine;
+            Log.Info("[engine] drive=" + drive + " " + decision.Describe());
+            Console.WriteLine("[ONCE] engine=" + engine + " reason='" + decision.Reason + "'");
+
+            if (engine == "direct")
+            {
+                // 直枚举：可中断续跑任务 / direct enumeration: a resumable task
+                var scanOptions = new ScanOptions();
+                scanOptions.OutRoot = s_options.OutRoot;
+                scanOptions.Drive = drive;
+                scanOptions.Subtree = s_options.Subtree;
+                scanOptions.Resume = s_options.Resume;
+                scanOptions.FlushDirs = s_options.FlushDirs;
+                scanOptions.FlushSecs = s_options.FlushSecs;
+                scanOptions.ProgressSecs = s_options.ProgressSecs;
+                scanOptions.WriteInventory = s_options.WriteInventory;
+                scanOptions.MaxEntries = s_options.MaxEntries;
+                scanOptions.SlowMs = s_options.SlowMs;
+                scanOptions.Fingerprint = s_options.Fingerprint;
+
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "[once] direct engine start drive={0} subtree='{1}' resume={2} flush_dirs={3} flush_secs={4} inventory={5} max_entries={6}",
+                    drive, scanOptions.Subtree ?? string.Empty, scanOptions.Resume, scanOptions.FlushDirs,
+                    scanOptions.FlushSecs, scanOptions.WriteInventory, scanOptions.MaxEntries));
+
+                ScanResult sr = ScanTask.Run(scanOptions);
+
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                    "[ONCE] direct done state={0} files={1} folders={2} bytes={3} errors={4} junctions={5} elapsed={6:F1}s dirs_this_run={7} resumed_done_dirs={8} resumed_pending_dirs={9}",
+                    sr.ScanState, sr.Counters.Files, sr.Counters.Folders, sr.Counters.Bytes, sr.Counters.ErrorDirs,
+                    sr.Counters.JunctionDirs, sr.ElapsedMs / 1000.0, sr.DirsScannedThisRun,
+                    sr.ResumedDoneDirs, sr.ResumedPendingDirs));
+
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "[once] direct done drive={0} state={1} files={2} folders={3} bytes={4} errors={5} junctions={6} elapsed_ms={7} dirs_this_run={8}",
+                    drive, sr.ScanState, sr.Counters.Files, sr.Counters.Folders, sr.Counters.Bytes,
+                    sr.Counters.ErrorDirs, sr.Counters.JunctionDirs, sr.ElapsedMs, sr.DirsScannedThisRun));
+
+                // 扫描完成后渲染 Markdown（批次 3 起默认开启）/ render markdown after the scan (on by default since batch 3)
+                if (s_options.RenderAfterScan && s_options.WriteInventory)
+                {
+                    RuleSet rules = LoadRules();
+                    Log.Info("[rules] loaded from " + rules.LoadedFrom + " matchers=" + rules.Matchers.Count);
+                    var degradationLog = new List<string>();
+                    RenderStats stats = Renderer.Render(s_options.OutRoot, drive, rules, degradationLog);
+                    foreach (string line in degradationLog) Log.Info(line);
+                    Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                        "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
+                        stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
+                    Log.Info(string.Format(CultureInfo.InvariantCulture,
+                        "[render] volume={0} notes={1} links={2} degraded={3} skipped={4}",
+                        stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs));
+                }
+                else if (!s_options.WriteInventory)
+                {
+                    Log.Warn("[once] 清单未写盘，跳过渲染 / inventory was not written, skipping rendering");
+                }
+
+                return sr.ExitCode;
+            }
+
+            using (EverythingClient client = EverythingClient.TryCreate())
+            {
+                if (client == null)
+                {
+                    Console.Error.WriteLine("[ONCE] Everything 客户端创建失败 / cannot create client: " + EverythingClient.LastCreateError);
+                    return 11;
+                }
+                client.QueryTimeoutMs = s_options.QueryTimeoutMs;
+
+                uint reqFlags = EverythingClient.REQ_NAME | EverythingClient.REQ_FULL_PATH |
+                                EverythingClient.REQ_SIZE | EverythingClient.REQ_EXTENSION |
+                                EverythingClient.REQ_DATE_CREATED;
+
+                uint total;
+                try
+                {
+                    total = client.QueryTotal(drive, EverythingClient.MATCHPATH, EverythingClient.REQ_NAME, s_options.QueryTimeoutMs);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("[ONCE] 取总数失败 / cannot read total: " + ex.Message);
+                    return 12;
+                }
+
+                Console.WriteLine("[ONCE] totitems=" + total);
+                Log.Info("once: drive=" + drive + " engine=everything totitems=" + total);
+
+                // 批次 1 只做分页拉取与统计，不写 Markdown（渲染在批次 3）
+                // batch 1 only pages through and aggregates; markdown rendering lands in batch 3
+                var sw = Stopwatch.StartNew();
+                long seen = 0, files = 0, folders = 0, bytes = 0, emptyNames = 0;
+                uint offset = 0;
+                DateTime lastReport = DateTime.Now;
+                double worstPageMs = 0;
+
+                while (true)
+                {
+                    var pageSw = Stopwatch.StartNew();
+                    EverythingPage page;
+                    try
+                    {
+                        page = client.Query(drive, EverythingClient.MATCHPATH, offset, (uint)s_options.PageSize,
+                            reqFlags, EverythingClient.SORT_NAME_ASCENDING, s_options.QueryTimeoutMs);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine("[ONCE] 分页失败 offset=" + offset + ": " + ex.Message);
+                        return 13;
+                    }
+                    pageSw.Stop();
+                    if (pageSw.Elapsed.TotalMilliseconds > worstPageMs) worstPageMs = pageSw.Elapsed.TotalMilliseconds;
+
+                    if (page.NumItems == 0) break;
+
+                    foreach (EverythingItem it in page.Items)
+                    {
+                        seen++;
+                        if (string.IsNullOrEmpty(it.Name)) emptyNames++;
+                        if (it.IsFolder) folders++; else { files++; bytes += it.Size; }
+                    }
+
+                    offset += page.NumItems;
+
+                    if ((DateTime.Now - lastReport).TotalSeconds >= 5)
+                    {
+                        lastReport = DateTime.Now;
+                        Log.Progress(string.Format(CultureInfo.InvariantCulture,
+                            "once drive={0} entries={1}/{2} folders={3} files={4} elapsed={5:F1}s rate={6:F0}/s",
+                            drive, seen, total, folders, files, sw.Elapsed.TotalSeconds, seen / Math.Max(0.001, sw.Elapsed.TotalSeconds)));
+                    }
+
+                    if (offset >= total) break;
+                    if (seen > total + 100000L) break;
+                    // 诊断用页数上限，便于小样本端到端验证 / page cap for small end-to-end checks
+                    if (s_options.MaxPages > 0 && (offset / (long)Math.Max(1, page.NumItems)) >= s_options.MaxPages)
+                    {
+                        Console.WriteLine("[ONCE] 达到 --max-pages 上限，提前结束 / stopping early at --max-pages limit");
+                        break;
+                    }
+                }
+
+                sw.Stop();
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                    "[ONCE] done entries={0} reported={1} match={2} folders={3} files={4} bytes={5} elapsed={6:F1}s rate={7:F0}/s worst_page={8:F0}ms empty_names={9}",
+                    seen, total, seen == total, folders, files, bytes, sw.Elapsed.TotalSeconds,
+                    seen / Math.Max(0.001, sw.Elapsed.TotalSeconds), worstPageMs, emptyNames));
+
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "once done drive={0} entries={1} reported={2} match={3} elapsed={4:F1}s worst_page={5:F0}ms",
+                    drive, seen, total, seen == total, sw.Elapsed.TotalSeconds, worstPageMs));
+
+                // Everything 引擎也要写状态文件，否则守护每次启动都会重扫整卷
+                // the Everything engine must persist a state file too, otherwise every daemon start rescans the whole volume
+                try
+                {
+                    WriteEverythingState(drive, total, seen, folders, files, bytes, seen == total);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("[once] 状态写入失败 / cannot write state: " + ex.GetType().Name + ": " + ex.Message);
+                }
+
+                return seen == total ? 0 : 1;
+            }
+        }
+
+        // ---- 规则加载 / rules loading ----
+        private static RuleSet LoadRules()
+        {
+            if (!string.IsNullOrEmpty(s_options.RulesPath))
+            {
+                try
+                {
+                    if (File.Exists(s_options.RulesPath))
+                    {
+                        RuleSet rs = RuleSet.Parse(File.ReadAllText(s_options.RulesPath, Encoding.UTF8));
+                        rs.LoadedFrom = s_options.RulesPath;
+                        return rs;
+                    }
+                    Console.Error.WriteLine("WARN 指定的规则文件不存在，回退默认搜索 / rules file not found, falling back: " + s_options.RulesPath);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("WARN 规则文件解析失败，回退默认搜索 / cannot parse rules: " + ex.Message);
+                }
+            }
+
+            string exeDir = null;
+            try
+            {
+                var asm = System.Reflection.Assembly.GetEntryAssembly();
+                if (asm != null) exeDir = Path.GetDirectoryName(asm.Location);
+            }
+            catch
+            {
+                // 取不到 exe 目录时交给 RuleSet 用环境变量和内置默认 / fall back to the env var and the built-in defaults
+            }
+            return RuleSet.Load(exeDir);
+        }
+
+        // ---- Everything 引擎的状态落盘 / persist state for the Everything engine ----
+        // 目的：让守护能靠「扫描状态 + 卷指纹」判断是否要重扫，避免每次开机全量重扫
+        // purpose: let the daemon decide with "state + fingerprint" whether a rescan is needed
+        private static void WriteEverythingState(string drive, uint reported, long seen, long folders, long files, long bytes, bool complete)
+        {
+            string stateDir = Path.Combine(s_options.OutRoot, "_state");
+            if (!Directory.Exists(stateDir)) Directory.CreateDirectory(stateDir);
+            string volumeId = drive.Substring(0, 1).ToUpperInvariant();
+            string path = ScanStateFile.PathFor(stateDir, volumeId);
+
+            ScanStateFile st = ScanStateFile.Load(path);
+            if (st == null) st = new ScanStateFile();
+            st.VolumeId = volumeId;
+            st.Root = ArgParser.DriveRoot(drive);
+            st.Engine = "everything";
+            st.Subtree = string.Empty;
+            st.ScanState = complete ? "complete" : "partial";
+            if (string.IsNullOrEmpty(st.StartedAt)) st.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            st.Counters.Folders = folders;
+            st.Counters.Files = files;
+            st.Counters.Bytes = bytes;
+            st.LastError = complete ? string.Empty : "truncated at " + seen + " of " + reported;
+            if (!string.IsNullOrEmpty(s_options.Fingerprint)) st.Fingerprint = s_options.Fingerprint;
+            st.Save(path);
+
+            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                "[state] drive={0} engine=everything state={1} files={2} folders={3} bytes={4} fingerprint='{5}'",
+                drive, st.ScanState, files, folders, bytes, st.Fingerprint));
+        }
+
+        // ---- --daemon ----
+        private static int RunDaemon()
+        {
+            InitLogging();
+            var opt = new DaemonOptions();
+            opt.OutRoot = s_options.OutRoot;
+            opt.RulesPath = s_options.RulesPath;
+            opt.Include = s_options.Include;
+            opt.PollSecs = s_options.PollSecs;
+            opt.HeartbeatSecs = s_options.HeartbeatSecs;
+            opt.DebounceSecs = s_options.DebounceSecs;
+            opt.StartupScan = s_options.StartupScan;
+            opt.StartupDelaySecs = s_options.StartupDelaySecs;
+            opt.EnableWmi = s_options.EnableWmi;
+            opt.SimulateArrival = s_options.SimulateArrival;
+            opt.SimulateDelaySecs = s_options.SimulateDelaySecs;
+            return Daemon.Run(opt);
+        }
+
+        // ---- --render ----
+        private static int RunRender()
+        {
+            InitLogging();
+            if (s_options.OnceDrive == null)
+            {
+                Console.Error.WriteLine("--render 需要盘符，例如 --render E: / --render needs a drive letter");
+                return 64;
+            }
+
+            RuleSet rules = LoadRules();
+            Log.Info("[rules] loaded from " + rules.LoadedFrom + " matchers=" + rules.Matchers.Count);
+            foreach (string w in rules.Warnings) Log.Warn("[rules] " + w);
+
+            var degradationLog = new List<string>();
+            RenderStats stats;
+            try
+            {
+                stats = Renderer.Render(s_options.OutRoot, s_options.OnceDrive, rules, degradationLog);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[RENDER] 失败 / failed: " + ex.GetType().Name + ": " + ex.Message);
+                Log.Error("[render] failed: " + ex.GetType().Name + ": " + ex.Message);
+                return 8;
+            }
+
+            foreach (string line in degradationLog) Log.Info(line);
+
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
+                stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
+            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                "[render] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
+                stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
+            return 0;
+        }
+
+        // ---- --verify-links ----
+        private static int RunVerifyLinks()
+        {
+            InitLogging();
+            LinkCheckResult r = LinkCheck.Run(s_options.OutRoot);
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "[LINKS] files={0} links_total={1} links_resolved={2} dangling={3} backlink_checks={4} backlink_ok={5} backlink_missing={6}",
+                r.FilesScanned, r.LinksTotal, r.LinksResolved, r.Dangling.Count, r.BackLinkChecks, r.BackLinkOk, r.BackLinkMissing.Count));
+            foreach (string d in r.Dangling) Console.WriteLine("  DANGLING " + d);
+            foreach (string b in r.BackLinkMissing) Console.WriteLine("  BACKLINK " + b);
+            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                "[links] files={0} total={1} resolved={2} dangling={3} backlink_ok={4}/{5}",
+                r.FilesScanned, r.LinksTotal, r.LinksResolved, r.Dangling.Count, r.BackLinkOk, r.BackLinkChecks));
+
+            bool ok = r.Ok && r.BackLinkMissing.Count == 0;
+            Console.WriteLine(ok ? "[LINKS] OK 双链全部可解析 / every link resolves" : "[LINKS] FAILED");
+            return ok ? 0 : 1;
+        }
+
+        private static DriveInfo[] SafeGetDrives()        {
+            try { return DriveInfo.GetDrives(); }
+            catch { return new DriveInfo[0]; }
+        }
+
+        private static string SafeLabel(DriveInfo di)
+        {
+            try { return di.VolumeLabel; }
+            catch { return "?"; }
+        }
+    }
+
+    internal static class NativeMethods
+    {
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        internal static extern uint SetErrorMode(uint uMode);
+    }
+}

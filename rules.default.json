@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "_comment": "FastDiskInfo 三态降级规则 / three-state degradation rules。铁律：只匹配目录（prefix 路径前缀 / dirname 目录名精确匹配），绝不匹配文件名，绝不使用全路径 contains 判定。",
+  "defaultMode": "full",
+  "rules": [
+    {
+      "match": "prefix",
+      "value": "C:\\Windows",
+      "mode": "summary",
+      "_why": "系统目录只出汇总，不列文件名",
+      "except": [
+        { "match": "prefix", "value": "C:\\Windows\\WinSxS", "mode": "skip" },
+        { "match": "prefix", "value": "C:\\Windows\\Installer", "mode": "skip" }
+      ]
+    },
+    {
+      "match": "prefix",
+      "values": ["C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData"],
+      "mode": "summary"
+    },
+    {
+      "match": "prefix",
+      "values": [
+        "C:\\$Recycle.Bin",
+        "C:\\System Volume Information",
+        "C:\\Recovery"
+      ],
+      "mode": "skip"
+    },
+    {
+      "match": "prefix",
+      "value": "C:\\Users\\<user>\\AppData",
+      "mode": "summary",
+      "except": [
+        { "match": "prefix", "value": "C:\\Users\\<user>\\AppData\\Local\\Temp", "mode": "skip" },
+        { "match": "dirname", "value": "Cache", "mode": "skip" },
+        { "match": "dirname", "value": "Caches", "mode": "skip" },
+        { "match": "dirname", "value": "Code Cache", "mode": "skip" }
+      ]
+    },
+    {
+      "match": "prefix",
+      "values": [
+        "C:\\Users\\<user>\\Documents",
+        "C:\\Users\\<user>\\Desktop",
+        "C:\\Users\\<user>\\Downloads",
+        "C:\\Users\\<user>\\Pictures",
+        "C:\\Users\\<user>\\Videos",
+        "C:\\Users\\<user>\\Music"
+      ],
+      "mode": "full"
+    },
+    {
+      "match": "dirname",
+      "values": ["Cache", "Caches", "cache", "temp", "tmp", "logs"],
+      "mode": "summary",
+      "_why": "跨盘统一的目录名黑名单：只匹配目录名，文件名里的同样字样不受影响"
+    },
+    {
+      "match": "dirname",
+      "values": ["node_modules", "__pycache__", ".venv", "bin", "obj", ".git"],
+      "mode": "summary"
+    }
+  ]
+}

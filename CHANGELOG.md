@@ -1,0 +1,185 @@
+# CHANGELOG
+
+项目 FastDiskInfo 变更记录。格式：时间 / 做了什么 / 涉及文件 / 大小变化。
+（本文件代替 `<local-root>\WorkLog`：本会话沙箱无法写该目录，改由项目内留痕，之后由有权限的会话转录。）
+
+---
+
+## 2026-11-10 09:06-09:26 第一阶段（设计）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 09:08 | 发现工作目录不存在，用 write 工具创建（连带 `.gitignore`） | `<projects-root>\FastDiskInfo\` | 新建目录 |
+| 09:10 | 派发的一次性会话完成 git init / `.gitignore` / `DSH_README.md` | `.git/`、`.gitignore`、`DSH_README.md` | `.gitignore` 36 B、`DSH_README.md` 627 B |
+| 09:19 | 探针 1：Everything 窗口类/命名管道/DLL 存在性 | `probe/EverythingProbe.cs` / `.exe` | 5314 / 7680 B |
+| 09:19 | 探针 2：首版 WM_COPYDATA 查询（布局假设错误，被探针 4 取代） | `probe/WmProbe.cs` / `.exe` | 10406 / 9216 B |
+| 09:20 | 探针 3：QUERY2W 可行性 + 各盘索引规模 | `probe/Query2Probe.cs` / `.exe` | 14567 / 10752 B |
+| 09:22 | 探针 4：hexdump 精确锁定 LIST2 布局 | `probe/HexProbe.cs` / `.exe` | 7381 / 7168 B |
+| 09:15 | 下载官方 Everything-SDK.zip 取权威头文件 | `tmp/Everything-SDK.zip`、`tmp/sdk/` | 238231 B（zip） |
+| 09:24 | 写架构与设计文档 | `DESIGN.md` | 新建 21750 B |
+| 09:20-09:25 | 更新项目说明（原文件已备份） | `DSH_README.md`、`DSH_README.md.bak-20261110-preexec` | 627 → 1765 B（+1138） |
+| 09:25 | U: 网盘直枚举速率实测（后台任务） | 无文件产出 | 31169 条 / 286.8 s = 109 条/秒 |
+| 09:26 | 广播 FD-PROGRESS-01、FD-DESIGN-READY | 无文件产出 | — |
+
+## 2026-11-10 11:50-12:xx 批次 1（骨架 + Everything 客户端）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 11:52 | 日志模块（UTF-8 按天滚动、14 天清理、控制台双写） | `src/Log.cs` | 新建 4097 B |
+| 11:53 | 命令行解析（`--help/--version/--selftest/--once/--daemon/--out/--engine/--page/--timeout/--max-pages/--drive/--full-count/--offpeak-only`） | `src/Args.cs` | 新建 8036 B |
+| 11:54 | Everything QUERY2W 客户端（窗口消息，无 DLL 无管道；LIST2 解析；分页） | `src/EverythingClient.cs` | 新建 15536 B |
+| 11:55 | 入口与三种模式（版本 / 自检 / 单次扫描） | `src/Program.cs` | 新建 19594 B |
+| 11:56 | 首次编译 + 自检：暴露解析器字段顺序错误（EXTENSION 在 SIZE 之前） | `bin/FastDiskInfo.exe` | 31744 B |
+| 11:57 | 探针 4 扩展为可传请求位，实测 0x09 / 0x3D / 0x1FD 三种组合锁定字段顺序 | `probe/HexProbe.cs`、`probe/HexProbe2.exe` | 7381 → 8357 B（+976）、7168 B |
+| 11:57 | 修正解析器顺序后自检通过（真实名称/大小/建立日期/扩展名/全路径全部正确） | `src/EverythingClient.cs` | 15536 → 15644 B（+108） |
+| 11:58 | 实测页大小：4000≈2.4 s/页、16000≈9 s/页、32768 起超时；吞吐稳定 ~1700 条/秒 | 无文件产出 | — |
+| 11:59 | 默认页大小 65536 → 8000（附实测依据注释）；新增 `--max-pages` 诊断开关与逐页耗时输出 | `src/Args.cs`、`src/Program.cs` | Args +731 B、Program +674 B |
+| 12:0x | 建立本 CHANGELOG | `CHANGELOG.md` | 新建 |
+| 12:11-12:39 | **C: 全量分页校验**（后台跑满 298 页）：2382859 条、414009 目录、1968850 文件、1461485713971 字节、1720.8 秒、均速 1385 条/秒 | 无文件产出 | — |
+| 12:39 | 依据实测给 DESIGN.md 追加第十四节（字段顺序/页大小/吞吐/规则铁律） | `DESIGN.md` | 21750 → 25175 B（+3425） |
+| 12:40 | `--once` 增加 `--max-pages` 支持并验证分支：U: 正确判定 direct（退出 10），C: 正确判定 everything 并分页 | `src/Program.cs` | +555 B |
+
+### 批次 1 关键实测数据
+- Everything 1.5.0.1424：`db_loaded=True`，`C:` totitems ≈ 2382770（实时微增）。
+- QUERY2W 回复真实字段顺序（**与官方头文件注释不一致，以实测为准**）：
+  `NAME → PATH → FULL_PATH → EXTENSION → SIZE → DATE_CREATED → DATE_MODIFIED → DATE_ACCESSED → ATTRIBUTES`
+  每条字符串为「DWORD 字符数 + UTF-16 文本 + 2 字节 0」；SIZE 为 LARGE_INTEGER；日期为 FILETIME。
+- 分页上限：`max_results` ≥ 32768 时回复不可靠（超时），安全区间 4000-16000。
+- 吞吐瓶颈是 Everything 每页重做一次检索/排序（约 1700 条/秒），不是数据传输量。
+
+## 2026-11-10 13:00-13:40 批次 2（直枚举 + 队列持久化 + 续跑 + 决策树）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 13:01 | 直枚举引擎：`FindFirstFileExW` + `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`，跳过 `.`/`..`，不进入重解析点，超长路径 `\\?\` 重试 | `src\DirectEnumerator.cs` | 新建 6542 B |
+| 13:03 | 状态与断点队列：状态文件原子写（三级降级）+ 追加式 `push/done` 队列日志，以 `journalBytes` 对齐 | `src\ScanState.cs` | 新建 16291 B |
+| 13:05 | 扫描任务：DFS 栈、flush 策略（目录数/秒数可调）、进度输出、清单落盘、中断收尾 | `src\ScanTask.cs` | 新建 17070 B |
+| 13:06 | 引擎决策树：everything 不可用/DB 未加载/该卷 totitems=0 一律降级 direct 而不是报错退出 | `src\EngineSelector.cs` | 新建 3566 B |
+| 13:07 | 新增参数：`--resume` `--subtree` `--flush-dirs` `--flush-secs` `--progress-secs` `--no-inventory` `--max-entries` `--slow-ms` | `src\Args.cs` | 10363 → 14311 B（+3948） |
+| 13:08 | `--once` 接入直枚举分支，`--once X:` 现在真的能扫 | `src\Program.cs` | 23504 → 25402 B（+1898） |
+| 13:11 | 修复 bug 1：`File.Replace` 在沙箱 ACL 下抛 `UnauthorizedAccessException` → 改为三级降级（Replace → Copy → 直写） | `src\ScanState.cs` | +1266 B |
+| 13:11 | 修复 bug 2：扫描异常后 `throw` 导致整轮失败 → 改为标记 interrupted 并返回已落盘结果 | `src\ScanTask.cs` | +215 B |
+| 13:20 | 增加 `dirs_done` 进度字段与 `dup_skipped`、终局统计，用于量化续跑重复量 | `src\ScanTask.cs` | +430 B |
+| 13:24 | 增加测试钩子 `--slow-ms`（每目录延迟，仅测试用），使杀进程时机可控 | `src\Args.cs`、`src\ScanTask.cs`、`src\Program.cs` | 合计 +402 B |
+| 13:29 | 增加防御性去重：已提交完成的目录再次出栈时跳过 | `src\ScanTask.cs` | +222 B |
+| 13:41 | `.gitignore` 扩充（排除 `out-test/`、`tmp/`、`*.bak-*` 等），避免 2 万测试文件撑爆回退快照；原文件备份为 `.gitignore.bak-20261110-pre-out-test` | `.gitignore` | 36 → 465 B（+429） |
+
+### 批次 2 关键实测数据（续跑一致性 / 速率）
+
+**续跑一致性（clean 与 kill+resume 对比，共三棵树）**
+
+| 测试树 | 一次跑完（clean） | 强杀后续跑（resume） | 结论 |
+| --- | --- | --- | --- |
+| 受控静态树（工作区内 240 目录 / 20000 文件） | files=20000 folders=240 dirs=241 | files=20000 folders=240 dirs=161（另 80 已提交跳过） | **完全一致** |
+| `C:\Windows\WinSxS`（静态真实树） | files=183439 folders=124303 bytes=26607657102 | files=183439 folders=124303 bytes=26607657102 | **逐字节一致** |
+| `C:\Windows`（含系统变动） | files=263622 folders=134467 bytes=53316851210 | files=263622 folders=134467 bytes=53316851434 | 条目数一致，字节 +224 = 期间真实文件变动 |
+
+**重复量（可量化）**：`C:\Windows` 杀进程样本中，已提交完成目录 85800 个，续跑遍历 48668 个，两者之和 134468 恰好等于全树目录数 → **续跑遍历的目录与「未提交」集合完全重合，重复计数为 0**；「重复做工」上界由 flush 窗口决定（默认 200 目录 / 5 秒，实测该样本 ~0-200 个目录）。
+
+**直枚举速率对比**
+
+| 目标 | 条目数 | 耗时 | 速率 | 备注 |
+| --- | --- | --- | --- | --- |
+| `C:\Windows`（NTFS，含 50 个拒绝访问目录） | 398089 | 93.8 s | **4244 条/秒** | 文件系统已预热 |
+| `C:\Windows\WinSxS`（冷启动） | 307742 | 86.5 s | **3558 条/秒** | 124303 目录 |
+| 受控树（2 万文件，冷） | 20240 | 8.9 s | **2274 条/秒** | 小样本 |
+| `U:\MAA-v5.11.1-win-x64`（CloudFS 网盘） | 11096 | 79.5 s | **140 条/秒** | 见下 |
+| U: 基线（批次 1 用 PowerShell 递归，31169 条样本） | 31169 | 286.8 s | **109 条/秒** | 参照值 |
+
+网盘：`FindFirstFileExW` 实测 **140 条/秒** vs 旧法 **109 条/秒**，提升约 **28%**（子树不同、同盘同介质，如实标注）。结论：直枚举在网盘的瓶颈是 CloudDrive 的目录往返延迟，换 API 只有小幅收益，不能指望数量级改善。
+
+## 2026-11-10 14:12-14:30 批次 3（Markdown 渲染 + 三态规则 + 双链）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 14:14 | 三态规则引擎：`prefix`（路径前缀，边界感知）/`dirname`（目录名精确匹配）+ `except` 例外 + 特异性排序（dirname > 前缀，长前缀优先）；支持 `%USERPROFILE%` 展开 | `src\Rules.cs` | 新建 13424 B |
+| 14:18 | Markdown 渲染：五层笔记、第 6 层及更深收进第 5 层、双链（总索引↔层/父↔子/子→父「上级：」/文件条目→归属笔记）、笔记名清洗与哈希去重、映射表、降级清单 | `src\Render.cs` | 新建 31481 B |
+| 14:21 | 双链机械校验：抽取全部 `[[目标]]` 检查可解析、并校验每篇笔记的「上级」反链 | `src\LinkCheck.cs` | 新建 6032 B |
+| 14:22 | 新增参数 `--render` / `--verify-links` / `--rules` / `--no-render`；`--once` 扫描后自动渲染 | `src\Args.cs`、`src\Program.cs` | Args 15795→17944（+2149）、Program 24172→30177（+6005） |
+| 14:15 | 规则文件落盘（prefix + dirname + except 示例） | `rules.default.json` | 新建 2121 B |
+| 14:24 | 修复 bug 3：C# 5 下 `sb.Append("...".Append(x))` 写错（漏了 `)` 位置），编译报 CS1026 | `src\Render.cs` | 同文件 |
+| 14:25 | 修复 bug 4：双链校验里「上级：[[」长度按 4 算（中文字符在 UTF-16 里也是 1 char，实际为 5）导致反链全误判 | `src\LinkCheck.cs` | +340 B |
+| 14:27 | 修复 bug 5：`_全部存储设备.md` 每次只写当前卷、会覆盖其它卷 → 改为按卷合并更新 | `src\Render.cs` | +1010 B |
+| 14:27 | 去掉两个未使用字段（`FilesListed`/`DirsListed`）消除 CS0649 警告，最终 **0 警告** | `src\Render.cs` | −110 B |
+
+### 批次 3 关键验收数据
+
+**验收 1：文件名不被黑名单误伤（正反两例）**
+测试树：`out-test\_rt\Desktop\` 下放 `tmp.txt` `cache.log` `logs.docx` `node_modules.txt` 四个文件 + 一个 `tmp\` 目录（内含 `inside_tmp_dir.txt`）。
+渲染结果（`L1_Desktop.md` 实际内容）：
+```
+# Desktop
+上级：[[C_OS_index]]
+
+原始路径：`...\out-test\_rt\Desktop`
+模式：FULL（规则：prefix ...\out-test\_rt\Desktop）
+本目录：文件 4 个 / 子目录 1 个 / 合计文件 5 个，5 B（5 B）
+
+## 子目录
+
+- [[L2_tmp]]  （文件 1 个，1 B（1 B）） · SUMMARY
+
+## 文件
+
+| 名称 | 大小 | 建立日期 | 格式 | 归属 |
+| cache.log | 1 B（1 B） | ... | log | [[L1_Desktop]] |
+| logs.docx | 1 B（1 B） | ... | docx | [[L1_Desktop]] |
+| node_modules.txt | 1 B（1 B） | ... | txt | [[L1_Desktop]] |
+| tmp.txt | 1 B（1 B） | ... | txt | [[L1_Desktop]] |
+```
+反例（`L2_tmp.md`，目录名命中 `tmp`）：
+```
+# tmp
+上级：[[L1_Desktop]]
+模式：SUMMARY（规则：dirname tmp）
+汇总：文件 1 个 / 目录 0 个 / 1 B（1 B）
+
+只出汇总，不列文件名。
+```
+日志：`[rules] SUMMARY ...\_rt\Desktop\tmp (rule: dirname tmp)`。
+
+**验收 2：五层边界（深度 7 链）**
+目录链 `_rt\chain\a\b\c\d\e\f`，每层一个文件。结果：L1_chain / L2_a / L3_b / L4_c / L5_d 各自成note，`e`(第 6 层) 与 `f`(第 7 层) **全部出现在 `L5_d.md`**：
+```
+## 深层（第 6 层及更深，全部收在本笔记）
+
+### 深层：chain\a\b\c\d\e
+| Efile.txt | 1 B（1 B） | ... | [[L5_d]] |
+
+### 深层：chain\a\b\c\d\e\f
+| Ffile.txt | 1 B（1 B） | ... | [[L5_d]] |
+```
+第 5 层笔记同时含自身文件 `Dfile.txt`（"本目录：文件 1 个 … 合计文件 3 个"），符合「收纳自身及全部更深子孙」。
+
+**验收 3：双链可解析性（机械校验）**
+`--verify-links` 实跑：`files=52 links_total=349 links_resolved=349 dangling=0 backlink_checks=49 backlink_ok=49 backlink_missing=0` → **悬空 0，反链 49/49 成立**。
+
+**E: 真实样例**：43 篇笔记、262 条双链、降级 6 个目录（其中跳过 5 个）、总容量 73.2 GB、索引 `out-test\E_exFAT\E_exFAT_index.md`。
+
+## 2026-11-10 18:12-18:35 批次 4（守护 + 接入片段）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 18:16 | 心跳写入（字段对齐 daemon-heartbeat.json：pid / at ISO-8601 UTC / 业务字段），原子替换 + 沙箱降级 | `src\Heartbeat.cs` | 新建 4628 B |
+| 18:18 | 设备检测：WMI `Win32_VolumeChangeEvent`（EventType 2/3/4）+ DriveInfo 轮询兜底，二者可并行 | `src\VolumeWatch.cs` | 新建 7259 B |
+| 18:22 | 守护主体：单实例互斥、启动扫描判定（状态+卷指纹）、60 秒去抖、排队与子进程调度、子进程回收、心跳 | `src\Daemon.cs` | 新建 14.9 KB |
+| 18:24 | 状态文件增加 `fingerprint` 字段；`ScanOptions` 增加 `Fingerprint` 并由守护传给子进程 | `src\ScanState.cs`、`src\ScanTask.cs` | ScanState +412 B、ScanTask +206 B |
+| 18:25 | 新增参数 `--child` `--include` `--fingerprint` `--poll-secs` `--heartbeat-secs` `--debounce-secs` `--startup-delay` `--no-startup-scan` `--no-wmi` `--simulate-arrival` `--simulate-delay` | `src\Args.cs` | 17944 → 25142 B（+7198） |
+| 18:26 | `--daemon` 接入；编译需引用 `System.Management.dll` | `src\Program.cs` | 30177 → 34180 B（+4003） |
+| 18:28 | **端到端实测 1**：启动扫描（E: 无状态→扫→complete 176 文件 44 目录）+ 伪造到达触发二次扫描 + 去抖日志 + 心跳落盘 | 无代码改动 | — |
+| 18:30 | **端到端实测 2**：重启守护 → `[startup] E: 已完成且卷指纹未变，跳过`（不重扫） | 无代码改动 | — |
+| 18:31 | **端到端实测 3（孤儿策略）**：守护带 C: 子进程 → 强杀守护 → **子进程仍存活并继续跑** | 无代码改动 | — |
+| 18:32 | 修复 bug 6：Everything 引擎分支不写状态文件 → 守护每次启动都会重扫整卷。新增 `WriteEverythingState`（含指纹、截断时记 partial） | `src\Program.cs` | +1596 B |
+| 18:34 | 接入片段文本落盘（未改脚本） | `docs\integration-guide.md` | 新建 5.0 KB |
+
+### 批次 4 关键实测数据
+
+- **WMI 在本机沙箱不可用**：`ManagementException: 拒绝访问` → 自动退回轮询（`watchMode: "poll (wmi failed: ...)"` 写进心跳）。**真实热插拔未验证**（`subst`/新建盘符在本沙箱被整体拒绝，也无物理 U 盘）。
+- 子进程调度：`[spawn] E: 子进程已启动 pid=484364 args=--once E: --child --out ... --fingerprint v1|Removable||exFAT|127831900160`。
+- 去抖：`[debounce] E: arrival ignored (scanned 5s ago, debounce 60s)`。
+- 重启跳过：`[startup] E: 已完成且卷指纹未变，跳过 / already complete with unchanged fingerprint, skip (fingerprint=v1|Removable||exFAT|127831900160)`。
+- 孤儿：杀守护前后 `Get-Process FastDiskInfo` 由 2 个变 1 个（子进程存活）。
+- 心跳样例：`{"pid":483300,"at":"2026-11-10T10:29:51.925Z","version":"0.1.0","watchMode":"poll (wmi failed: ...)","drivesManaged":1,"pendingScans":0,"lastScan":{"drive":"E:","state":"complete","summary":"files=176 folders=44 bytes=78642714278"}}`。
+- 编译：`csc /platform:x64 /optimize+ /warn:4 /r:System.Management.dll` → **0 警告 0 错误**，产物 90624 B。
+
+

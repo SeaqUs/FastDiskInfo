@@ -1,0 +1,456 @@
+// ScanState.cs - 扫描状态与断点队列 / scan state and resume journal
+// 说明：状态文件原子替换（temp + replace），队列日志追加写；两者以 journalBytes 对齐，保证续跑不重不漏
+// Note: the state file is replaced atomically (temp + replace) and the journal is append-only;
+//       both are aligned by journalBytes so a resume neither loses nor double counts entries
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace FastDiskInfo
+{
+    // 扫描计数 / scan counters
+    internal sealed class ScanCounters
+    {
+        internal long Files;
+        internal long Folders;
+        internal long Bytes;
+        internal long ErrorDirs;
+        internal long JunctionDirs;
+
+        internal void Reset()
+        {
+            Files = 0; Folders = 0; Bytes = 0; ErrorDirs = 0; JunctionDirs = 0;
+        }
+
+        internal ScanCounters Clone()
+        {
+            var c = new ScanCounters();
+            c.Files = Files; c.Folders = Folders; c.Bytes = Bytes; c.ErrorDirs = ErrorDirs; c.JunctionDirs = JunctionDirs;
+            return c;
+        }
+    }
+
+    // 状态文件 / the state file
+    internal sealed class ScanStateFile
+    {
+        internal string VolumeId = string.Empty;
+        internal string Root = string.Empty;
+        internal string Engine = "direct";
+        internal string Subtree = string.Empty;
+        internal string ScanState = "running";   // running / complete / partial / interrupted / failed
+        internal string StartedAt = string.Empty;
+        internal string UpdatedAt = string.Empty;
+        internal string LastError = string.Empty;
+
+        // 卷指纹：用于判断「卷是否还是原来那块盘」/ volume fingerprint: tells whether the volume is still the same one
+        internal string Fingerprint = string.Empty;
+
+        internal readonly ScanCounters Counters = new ScanCounters();
+
+        // 与队列日志对齐的节点 / the alignment point with the journal
+        internal long JournalBytes;
+
+        // flush 策略快照 / flush policy snapshot
+        internal int FlushDirs = 500;
+        internal int FlushSecs = 10;
+        internal long FlushCount;
+
+        internal static string PathFor(string stateDir, string volumeId)
+        {
+            return Path.Combine(stateDir, volumeId + ".state.json");
+        }
+
+        internal static string JournalPathFor(string stateDir, string volumeId)
+        {
+            return Path.Combine(stateDir, volumeId + ".queue.jsonl");
+        }
+
+        // 读出状态；不存在返回 null / load the state, null when the file does not exist
+        internal static ScanStateFile Load(string path)
+        {
+            if (!File.Exists(path)) return null;
+            string text = File.ReadAllText(path, Encoding.UTF8);
+            var s = new ScanStateFile();
+            s.VolumeId = Json.GetString(text, "volumeId", s.VolumeId);
+            s.Root = Json.GetString(text, "root", s.Root);
+            s.Engine = Json.GetString(text, "engine", s.Engine);
+            s.Subtree = Json.GetString(text, "subtree", s.Subtree);
+            s.ScanState = Json.GetString(text, "scanState", s.ScanState);
+            s.StartedAt = Json.GetString(text, "startedAt", s.StartedAt);
+            s.UpdatedAt = Json.GetString(text, "updatedAt", s.UpdatedAt);
+            s.LastError = Json.GetString(text, "lastError", s.LastError);
+            s.Fingerprint = Json.GetString(text, "fingerprint", s.Fingerprint);
+            s.Counters.Files = Json.GetLong(text, "files", 0);
+            s.Counters.Folders = Json.GetLong(text, "folders", 0);
+            s.Counters.Bytes = Json.GetLong(text, "bytes", 0);
+            s.Counters.ErrorDirs = Json.GetLong(text, "errorDirs", 0);
+            s.Counters.JunctionDirs = Json.GetLong(text, "junctionDirs", 0);
+            s.JournalBytes = Json.GetLong(text, "journalBytes", 0);
+            s.FlushDirs = (int)Json.GetLong(text, "flushDirs", 500);
+            s.FlushSecs = (int)Json.GetLong(text, "flushSecs", 10);
+            s.FlushCount = Json.GetLong(text, "flushCount", 0);
+            return s;
+        }
+
+        // 原子写状态：先写临时文件再替换；沙箱下 File.Replace 可能被 ACL 拒绝，逐级降级
+        // atomic save: write a temp file then replace; File.Replace may be denied by the sandbox ACL, so degrade step by step
+        internal void Save(string path)
+        {
+            UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            var sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append("  \"version\": 1,\n");
+            sb.Append("  \"volumeId\": ").Append(Json.Quote(VolumeId)).Append(",\n");
+            sb.Append("  \"root\": ").Append(Json.Quote(Root)).Append(",\n");
+            sb.Append("  \"engine\": ").Append(Json.Quote(Engine)).Append(",\n");
+            sb.Append("  \"subtree\": ").Append(Json.Quote(Subtree)).Append(",\n");
+            sb.Append("  \"scanState\": ").Append(Json.Quote(ScanState)).Append(",\n");
+            sb.Append("  \"startedAt\": ").Append(Json.Quote(StartedAt)).Append(",\n");
+            sb.Append("  \"updatedAt\": ").Append(Json.Quote(UpdatedAt)).Append(",\n");
+            sb.Append("  \"lastError\": ").Append(Json.Quote(LastError)).Append(",\n");
+            sb.Append("  \"fingerprint\": ").Append(Json.Quote(Fingerprint)).Append(",\n");
+            sb.Append("  \"files\": ").Append(Counters.Files.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"folders\": ").Append(Counters.Folders.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"bytes\": ").Append(Counters.Bytes.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"errorDirs\": ").Append(Counters.ErrorDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"junctionDirs\": ").Append(Counters.JunctionDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"journalBytes\": ").Append(JournalBytes.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"flushDirs\": ").Append(FlushDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"flushSecs\": ").Append(FlushSecs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"flushCount\": ").Append(FlushCount.ToString(CultureInfo.InvariantCulture)).Append("\n");
+            sb.Append("}\n");
+
+            string text = sb.ToString();
+            string temp = path + ".tmp";
+            File.WriteAllText(temp, text, new UTF8Encoding(false));
+
+            // 路径 1：原子替换 / path 1: atomic replace
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Replace(temp, path, null);
+                    return;
+                }
+                File.Move(temp, path);
+                return;
+            }
+            catch (Exception)
+            {
+                // 继续尝试后面的降级路径 / fall through to the degraded paths below
+            }
+
+            // 路径 2：覆盖拷贝 / path 2: overwrite by copy
+            try
+            {
+                File.Copy(temp, path, true);
+                try { File.Delete(temp); } catch { }
+                return;
+            }
+            catch (Exception)
+            {
+                // 继续尝试最后一条路径 / fall through to the last resort
+            }
+
+            // 路径 3：直接覆盖写（非原子，但不至于让整轮扫描失败）
+            // path 3: direct overwrite (not atomic, but it must not abort the whole scan)
+            File.WriteAllText(path, text, new UTF8Encoding(false));
+            try { File.Delete(temp); } catch { }
+        }
+    }
+
+    // 队列日志记录 / one journal record
+    internal struct JournalRecord
+    {
+        internal string Op;    // "push" 待处理 / pending   "done" 已完成 / finished
+        internal string Dir;   // 绝对目录路径 / absolute directory path
+    }
+
+    // 队列日志：追加写 + 按字节对齐读取 / append-only journal read back by byte offset
+    internal sealed class ScanJournal : IDisposable
+    {
+        private readonly string _path;
+        private readonly StringBuilder _buffer = new StringBuilder();
+        private int _bufferedRecords;
+
+        internal long FlushedBytes;
+        private FileStream _stream;
+        private readonly object _sync = new object();
+
+        internal ScanJournal(string path, long existingBytes)
+        {
+            _path = path;
+            FlushedBytes = existingBytes;
+            if (existingBytes > 0 && File.Exists(path))
+            {
+                // 续跑：截断到最后一次已提交的位置，丢弃未提交的尾部
+                // resume: truncate to the last committed offset and drop the uncommitted tail
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    if (fs.Length > existingBytes) fs.SetLength(existingBytes);
+                }
+            }
+        }
+
+        internal int BufferedRecords { get { return _bufferedRecords; } }
+
+        internal void Append(string op, string dir)
+        {
+            lock (_sync)
+            {
+                _buffer.Append("{\"op\":").Append(Json.Quote(op))
+                       .Append(",\"dir\":").Append(Json.Quote(dir)).Append("}\n");
+                _bufferedRecords++;
+            }
+        }
+
+        // 把缓冲区落盘，返回新的已提交字节数 / flush the buffer and return the new committed offset
+        internal long Flush()
+        {
+            lock (_sync)
+            {
+                if (_buffer.Length == 0) return FlushedBytes;
+
+                if (_stream == null)
+                {
+                    _stream = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.Read);
+                }
+                byte[] bytes = new UTF8Encoding(false).GetBytes(_buffer.ToString());
+                _stream.Write(bytes, 0, bytes.Length);
+                _stream.Flush(true); // 真正落盘，防止强杀后丢数据 / push to disk so a hard kill does not lose it
+                FlushedBytes += bytes.Length;
+                _buffer.Length = 0;
+                _bufferedRecords = 0;
+                return FlushedBytes;
+            }
+        }
+
+        // 读取前 limitBytes 字节的记录 / read the records within the first limitBytes
+        internal static List<JournalRecord> ReadCommitted(string path, long limitBytes)
+        {
+            var list = new List<JournalRecord>();
+            if (!File.Exists(path) || limitBytes <= 0) return list;
+
+            byte[] data;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                int take = (int)Math.Min(limitBytes, fs.Length);
+                data = new byte[take];
+                int read = 0;
+                while (read < take)
+                {
+                    int n = fs.Read(data, read, take - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                if (read < take) Array.Resize(ref data, read);
+            }
+
+            string text = Encoding.UTF8.GetString(data);
+            foreach (string line in text.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string trimmed = line.Trim();
+                if (trimmed.Length == 0) continue;
+                var r = new JournalRecord();
+                r.Op = Json.GetString(trimmed, "op", string.Empty);
+                r.Dir = Json.GetString(trimmed, "dir", string.Empty);
+                if (r.Dir.Length > 0) list.Add(r);
+            }
+            return list;
+        }
+
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                try { Flush(); } catch { }
+                if (_stream != null)
+                {
+                    try { _stream.Dispose(); } catch { }
+                    _stream = null;
+                }
+            }
+        }
+    }
+
+    // 极简 JSON 辅助：本项目不引第三方库，只处理自己写的固定键
+    // minimal JSON helper: no third party library, only the fixed keys this project writes
+    internal static class Json
+    {
+        internal static string Quote(string s)
+        {
+            if (s == null) return "null";
+            var sb = new StringBuilder(s.Length + 2);
+            sb.Append('"');
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private static string Unescape(string raw)
+        {
+            if (raw.IndexOf('\\') < 0) return raw;
+            var sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c != '\\' || i + 1 >= raw.Length) { sb.Append(c); continue; }
+                char n = raw[++i];
+                switch (n)
+                {
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case 'u':
+                        if (i + 4 < raw.Length)
+                        {
+                            int code;
+                            if (int.TryParse(raw.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                            {
+                                sb.Append((char)code);
+                                i += 4;
+                            }
+                        }
+                        break;
+                    default: sb.Append(n); break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        // 取出字符串键值 / read a string value
+        internal static string GetString(string json, string key, string fallback)
+        {
+            string marker = "\"" + key + "\"";
+            int i = json.IndexOf(marker, StringComparison.Ordinal);
+            if (i < 0) return fallback;
+            int colon = json.IndexOf(':', i + marker.Length);
+            if (colon < 0) return fallback;
+            int q = json.IndexOf('"', colon + 1);
+            if (q < 0) return fallback;
+
+            var sb = new StringBuilder();
+            for (int p = q + 1; p < json.Length; p++)
+            {
+                char c = json[p];
+                if (c == '\\' && p + 1 < json.Length) { sb.Append(c); sb.Append(json[++p]); continue; }
+                if (c == '"') return Unescape(sb.ToString());
+                sb.Append(c);
+            }
+            return fallback;
+        }
+
+        // 取出字符串数组键值（支持 "key": ["a","b"]）/ read a string array value
+        internal static List<string> GetStringArray(string json, string key)
+        {
+            var list = new List<string>();
+            string marker = "\"" + key + "\"";
+            int i = json.IndexOf(marker, StringComparison.Ordinal);
+            if (i < 0) return list;
+            int lb = json.IndexOf('[', i + marker.Length);
+            if (lb < 0) return list;
+            int rb = json.IndexOf(']', lb);
+            if (rb < 0) return list;
+            string body = json.Substring(lb + 1, rb - lb - 1);
+            int p = 0;
+            while (p < body.Length)
+            {
+                int q1 = body.IndexOf('"', p);
+                if (q1 < 0) break;
+                var sb = new StringBuilder();
+                int k = q1 + 1;
+                for (; k < body.Length; k++)
+                {
+                    char c = body[k];
+                    if (c == '\\' && k + 1 < body.Length) { sb.Append(c); sb.Append(body[++k]); continue; }
+                    if (c == '"') break;
+                    sb.Append(c);
+                }
+                list.Add(Unescape(sb.ToString()));
+                p = k + 1;
+            }
+            return list;
+        }
+
+        // 取出一组对象（如 "except": [ {...}, {...} ]）/ read a list of objects
+        internal static List<string> GetObjects(string json, string key)
+        {
+            var list = new List<string>();
+            string marker = "\"" + key + "\"";
+            int i = json.IndexOf(marker, StringComparison.Ordinal);
+            if (i < 0) return list;
+            int lb = json.IndexOf('[', i + marker.Length);
+            if (lb < 0) return list;
+
+            int depth = 0;
+            int objStart = -1;
+            bool inString = false;
+            for (int p = lb; p < json.Length; p++)
+            {
+                char c = json[p];
+                if (inString)
+                {
+                    if (c == '\\') { p++; continue; }
+                    if (c == '"') inString = false;
+                    continue;
+                }
+                if (c == '"') { inString = true; continue; }
+                if (c == '{')
+                {
+                    if (depth == 0) objStart = p;
+                    depth++;
+                }
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0 && objStart >= 0)
+                    {
+                        list.Add(json.Substring(objStart, p - objStart + 1));
+                        objStart = -1;
+                    }
+                }
+                else if (c == ']' && depth == 0)
+                {
+                    break;
+                }
+            }
+            return list;
+        }
+
+        // 取出长整数键值 / read a long value
+        internal static long GetLong(string json, string key, long fallback)
+        {
+            string marker = "\"" + key + "\"";
+            int i = json.IndexOf(marker, StringComparison.Ordinal);
+            if (i < 0) return fallback;
+            int colon = json.IndexOf(':', i + marker.Length);
+            if (colon < 0) return fallback;
+            int start = colon + 1;
+            while (start < json.Length && (json[start] == ' ' || json[start] == '\t')) start++;
+            int end = start;
+            while (end < json.Length && (char.IsDigit(json[end]) || json[end] == '-' || json[end] == '+')) end++;
+            if (end <= start) return fallback;
+            long v;
+            if (long.TryParse(json.Substring(start, end - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) return v;
+            return fallback;
+        }
+    }
+}
