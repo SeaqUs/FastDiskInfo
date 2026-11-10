@@ -182,4 +182,26 @@
 - 心跳样例：`{"pid":483300,"at":"2026-11-10T10:29:51.925Z","version":"0.1.0","watchMode":"poll (wmi failed: ...)","drivesManaged":1,"pendingScans":0,"lastScan":{"drive":"E:","state":"complete","summary":"files=176 folders=44 bytes=78642714278"}}`。
 - 编译：`csc /platform:x64 /optimize+ /warn:4 /r:System.Management.dll` → **0 警告 0 错误**，产物 90624 B。
 
+## 2026-11-10 20:05-20:40 交 GitHub + 自查修复
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 20:10 | 创建私有仓 `SeaqUs/FastDiskInfo`（API POST /user/repos，201，private=true），推送首个 commit `ce2c876` + annotated tag `v0.1.0` | — | 25 文件 / 301 KB |
+| 20:12 | 补 `README.md`（用途 / csc 编译命令 / 参数表 / 输出结构 / 规则铁律 / 已知限制） | `README.md` | 新建 8025 B |
+| 20:16-20:24 | 自查取证：造边界树（`a[[b]].txt`、200 字符名、430 字符深路径、`hash#tag.txt`）实测 | — | — |
+| 20:20 | 修 H-1：深层段落原先在 L1-L4 也重复输出 → 仅第 5 层输出 | `src\Render.cs` | +4 行 |
+| 20:21 | 修 H-2：`EscapeCell` 未转义方括号 → `[`/`]` 转义（同时转义反斜杠） | `src\Render.cs` | +3 行 |
+| 20:22 | 修 M-4：`--verify-links` 把外部 md 当笔记 → 只校验 `L<数字>_*` 与 `*_index` | `src\LinkCheck.cs` | +15 行 |
+| 20:23 | 修 H-3（重点）：卷指纹加入 `GetVolumeInformationW` 卷序列号，v1→v2 | `src\DirectEnumerator.cs`、`src\Daemon.cs` | +40 行 |
+| 20:23 | 修 M-1：`--out`/`--rules` 启动时 `Path.GetFullPath` 归一化 | `src\Program.cs` | +14 行 |
+| 20:24 | 修 M-2：新增每卷扫描互斥 `ScanLock`（`Local\FastDiskInfo.Scan.<盘>`） | `src\ScanLock.cs` | 新建 73 行 |
+| 20:29 | 修 M-3：清单缺失时 fail-loud（`InventoryMissing` + 退出码 9） | `src\Render.cs`、`src\Program.cs` | +24 行 |
+| 20:36 | 修 M-5：规则搜索加入 `exeDir\rules.default.json`，回退内置时显式告警；构建把该文件复制到 `bin\` | `src\Rules.cs` | +10 行 |
+| 20:37 | 修 L-1：全局索引写入加命名互斥；修 L-2：损坏状态文件显式 WARN | `src\Render.cs`、`src\ScanState.cs` | +30 行 |
+| 20:39 | 自查报告落盘 | `docs\SELF-AUDIT-20261110.md` | 新建 11 KB |
+| 20:41 | 推送第二 commit `e2bbc2b`（10 files changed, 420 insertions） | — | — |
+
+**自查结论**：高 3 项全修（深层重复 / `[[` 悬空链 / **卷指纹碰撞**）；中 6 项修 5（剩「失败退避」待拍板）；低 5 项修 2（内存峰值、单守护限制、竞态窗口已写明现状）。
+**回归验证**：编译 0 警告；`--once E:` 43 篇笔记 / 6 降级 / 5 跳过；`--verify-links` **398/398 可解析、dangling=0、反链 62/62**；卷互斥实测 exit 15；清单缺失实测 exit 9；损坏状态实测 WARN。
+
 

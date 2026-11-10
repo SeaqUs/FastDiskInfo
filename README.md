@@ -86,7 +86,7 @@ $src = "<projects-root>\FastDiskInfo\src"
 
 ## 4. 三态规则 / Three-state rules
 
-默认 `rules.default.json`（可用 `--rules` 覆盖，或在 exe 同目录放 `rules.json`）：
+默认 `rules.default.json`（载入顺序：`--rules <文件>` → exe 同目录 `rules.json` → exe 同目录 `rules.default.json` → 环境变量 `FASTDISKINFO_RULES` → 内置默认）：
 
 - `FULL`：逐条列举文件（名称/大小/建立日期/格式）——**默认模式**。
 - `SUMMARY`：只出汇总（文件数、总体积、子目录数），不列文件名。
