@@ -72,11 +72,21 @@ namespace FastDiskInfo
         {
             if (!File.Exists(path)) return null;
             string text = File.ReadAllText(path, Encoding.UTF8);
-            // 损坏的状态文件必须显式告警（不能静默当成「没扫过」）/ a corrupted state file must be reported, never silently ignored
-            string trimmed = text.TrimStart();
-            if (trimmed.Length == 0 || trimmed[0] != '{')
+
+            // FD-03：结构完整性校验。仅检查「以 { 开头」不够——截断的文件也以 { 开头但缺字段。
+            // 因此要求：以 { 开头、以 } 结尾、且三个关键键都在；否则一律当成「无状态」并显式告警。
+            // FD-03: structural validation. "starts with {" is not enough because a truncated file also starts with {
+            // but has missing fields, so require the leading brace, the trailing brace and the three key fields.
+            string trimmed = text.Trim();
+            bool shaped = trimmed.Length > 2 && trimmed[0] == '{' && trimmed[trimmed.Length - 1] == '}';
+            bool keys = text.IndexOf("\"volumeId\"", StringComparison.Ordinal) >= 0
+                        && text.IndexOf("\"scanState\"", StringComparison.Ordinal) >= 0
+                        && text.IndexOf("\"journalBytes\"", StringComparison.Ordinal) >= 0;
+            if (!shaped || !keys)
             {
-                Log.Warn("[state] 状态文件损坏，按「无状态」处理 / corrupted state file, treating as no state: " + path);
+                Log.Warn("[state] 状态文件损坏或被截断，按「无状态」处理（会重新扫描）/ corrupted or truncated state file, treating as no state: " +
+                         path + " (shaped=" + shaped + ", keys=" + keys + ", bytes=" + text.Length + ")");
+                return null;
             }
             var s = new ScanStateFile();
             s.VolumeId = Json.GetString(text, "volumeId", s.VolumeId);

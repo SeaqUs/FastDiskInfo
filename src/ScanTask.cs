@@ -144,9 +144,33 @@ namespace FastDiskInfo
                         "[resume] volume={0} journal_bytes={1} records={2} done_dirs={3} pushed={4} pending_dirs={5} counters(files={6} folders={7} bytes={8})",
                         result.VolumeId, state.JournalBytes, records.Count, doneSet.Count, before, stack.Count,
                         state.Counters.Files, state.Counters.Folders, state.Counters.Bytes));
+
+                    // FD-05：pending==0 不等于「扫完了」。必须能自证：队列确实推进过（有 done 记录）、
+                    // 计数非零、且队列文件长度不小于已提交偏移；否则判为「续跑无依据」，标 interrupted 让守护重扫。
+                    // FD-05: an empty pending list is not proof of completion. Require evidence: some committed
+                    // done records, non-zero counters, and a journal file at least as long as the committed offset.
                     if (stack.Count == 0)
                     {
-                        Log.Warn("[resume] 无待处理目录，直接收尾 / nothing pending, finishing right away");
+                        long journalLength = 0;
+                        try { journalLength = new FileInfo(journalPath).Length; } catch { }
+                        bool evidence = doneSet.Count > 0
+                                        && (state.Counters.Files + state.Counters.Folders) > 0
+                                        && journalLength >= state.JournalBytes
+                                        && state.JournalBytes > 0;
+                        if (!evidence)
+                        {
+                            Log.Error(string.Format(CultureInfo.InvariantCulture,
+                                "[resume] 无可续跑依据（done_dirs={0} counters={1} journal_len={2} committed={3}），拒绝按成功收尾 / no resume evidence, refusing to finish as success",
+                                doneSet.Count, state.Counters.Files + state.Counters.Folders, journalLength, state.JournalBytes));
+                            state.ScanState = "interrupted";
+                            state.LastError = "resume found no evidence of prior progress (empty pending, zero counters or truncated journal)";
+                            try { state.Save(statePath); } catch { }
+                            result.ScanState = "interrupted";
+                            result.Counters = state.Counters;
+                            result.ExitCode = 16;
+                            return result;
+                        }
+                        Log.Info("[resume] 无待处理目录且有完整推进证据，按完成收尾 / nothing pending and progress evidence exists, finishing");
                     }
                 }
                 else
