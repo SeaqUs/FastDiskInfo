@@ -48,6 +48,10 @@ namespace FastDiskInfo
         internal int LinksWritten;
         internal int DegradedDirs;
         internal int SkippedDirs;
+        internal int DuplicateNoteNames;     // FD-02：出现重名即为失败 / any duplicate note name means failure
+        internal int NoteNameCollisions;     // 命名时发生过撞名（已去重）的次数 / how many names needed deduplication
+        internal int StaleNotesRemoved;      // 清理掉的上一轮遗留笔记数 / notes deleted because a previous run left them
+        internal bool PostCheckFailed;       // 收尾自检失败（磁盘笔记数与统计不符）/ final self check failed
         internal string VolumeDir = string.Empty;
         internal string IndexPath = string.Empty;
         // 清单缺失标记：拿不到清单时不能静默产出空索引 / set when the inventory is missing so we never emit an empty index silently
@@ -225,29 +229,26 @@ namespace FastDiskInfo
         // ---- 规则判定 + 聚合 / rule evaluation and aggregation ----
         internal static void ApplyRulesAndAggregate(DirNode node, RuleSet rules, RenderMode inherited, RenderStats stats, List<string> degradationLog)
         {
-            RenderMode mode;
-            if (inherited != RenderMode.Full)
+            // FD-07：每个节点先按自己的最具体规则判定，只有没命中任何规则时才继承祖先的模式。
+            // 之前的写法是「祖先一降级就短路」，导致 C:\Windows\WinSxS -> skip 这类嵌套 except 永远拿不到。
+            // FD-07: resolve the node's own (most specific) rule first and only inherit when nothing matched.
+            // The old code short-circuited as soon as an ancestor degraded, so nested except rules never applied.
+            RuleSet.Decision d = rules.Evaluate(node.FullPath, node.Name);
+            bool matched = d != null && d.RuleText != null && d.RuleText.Length > 0;
+            RenderMode mode = matched ? d.Mode : inherited;
+            node.Mode = mode;
+            node.RuleText = matched ? d.RuleText : string.Empty;
+
+            if (matched && mode != RenderMode.Full && node.Depth >= 1)
             {
-                // 祖先已降级：整棵子树继承，不再单独判定 / an ancestor already degraded: the subtree inherits it
-                mode = inherited;
-            }
-            else
-            {
-                RuleSet.Decision d = rules.Evaluate(node.FullPath, node.Name);
-                mode = d.Mode;
-                node.RuleText = d.RuleText;
-                if (mode != RenderMode.Full && node.Depth >= 1)
+                stats.DegradedDirs++;
+                if (mode == RenderMode.Skip) stats.SkippedDirs++;
+                if (degradationLog != null && degradationLog.Count < 500)
                 {
-                    stats.DegradedDirs++;
-                    if (mode == RenderMode.Skip) stats.SkippedDirs++;
-                    if (degradationLog != null && degradationLog.Count < 500)
-                    {
-                        degradationLog.Add(string.Format(CultureInfo.InvariantCulture,
-                            "[rules] {0} {1} (rule: {2})", RuleSet.ModeName(mode), node.FullPath, d.RuleText));
-                    }
+                    degradationLog.Add(string.Format(CultureInfo.InvariantCulture,
+                        "[rules] {0} {1} (rule: {2})", RuleSet.ModeName(mode), node.FullPath, d.RuleText));
                 }
             }
-            node.Mode = mode;
 
             long files = node.Files.Count;
             long bytes = 0;
@@ -268,7 +269,10 @@ namespace FastDiskInfo
         }
 
         // ---- 笔记命名 / note naming ----
-        internal static void AssignNoteNames(DirNode node, HashSet<string> used, string volumeTag)
+        // FD-02：4 位哈希只有 16 bit，同层同名目录一多就会撞名并互相覆盖 → 这里循环到「确定性唯一」
+        // FD-02: a 4-hex hash is only 16 bits, so many same-named siblings can collide and overwrite each other;
+        //        loop until the name is deterministically unique
+        internal static void AssignNoteNames(DirNode node, HashSet<string> used, int[] collisions)
         {
             if (node.Depth >= 1 && node.Depth <= MaxNoteDepth)
             {
@@ -276,12 +280,22 @@ namespace FastDiskInfo
                 string candidate = baseName;
                 if (used.Contains(candidate))
                 {
-                    candidate = baseName + "_" + ShortHash(node.FullPath);
+                    if (collisions != null) collisions[0]++;
+                    string hashed = baseName + "_" + ShortHash(node.FullPath);
+                    candidate = hashed;
+                    int bump = 2;
+                    // 冲突就加序号，绝不覆盖 / bump a counter on collision, never overwrite
+                    while (used.Contains(candidate))
+                    {
+                        if (collisions != null) collisions[1]++;
+                        candidate = hashed + "_" + bump.ToString(CultureInfo.InvariantCulture);
+                        bump++;
+                    }
                 }
                 used.Add(candidate);
                 node.NoteName = candidate;
             }
-            foreach (DirNode child in node.Dirs) AssignNoteNames(child, used, volumeTag);
+            foreach (DirNode child in node.Dirs) AssignNoteNames(child, used, collisions);
         }
 
         // ---- 主入口 / main entry ----
@@ -311,7 +325,17 @@ namespace FastDiskInfo
 
             DirNode root = BuildTree(inventoryPath, volumeRoot);
             ApplyRulesAndAggregate(root, rules, RenderMode.Full, stats, degradationLog);
-            AssignNoteNames(root, new HashSet<string>(StringComparer.Ordinal), volumeTag);
+
+            // 0 = 首次撞名次数，1 = 加序号总次数 / [0] first-level collisions, [1] total bumped attempts
+            int[] collisions = new int[2];
+            AssignNoteNames(root, new HashSet<string>(StringComparer.OrdinalIgnoreCase), collisions);
+            stats.NoteNameCollisions = collisions[0];
+            if (collisions[0] > 0)
+            {
+                Log.Warn(string.Format(CultureInfo.InvariantCulture,
+                    "[render] 笔记名冲突 {0} 次，已按序号去重（追加序号 {1} 次）/ note name collisions={0}, bumped {1} times",
+                    collisions[0], collisions[1]));
+            }
 
             string volumeDir = Path.Combine(outRoot, volumeDirName);
             if (!Directory.Exists(volumeDir)) Directory.CreateDirectory(volumeDir);
@@ -330,6 +354,47 @@ namespace FastDiskInfo
             stats.IndexPath = indexPath;
 
             stats.LinksWritten = links.Count;
+
+            // 清理上一轮遗留的生成笔记：名字规则变了（去重/转义）会让旧文件堆积，索引里出现幽灵条目
+            // remove generated notes left over from a previous run: renamed notes would otherwise pile up as ghosts
+            try
+            {
+                foreach (string stale in Directory.GetFiles(volumeDir, "*.md"))
+                {
+                    string name = Path.GetFileName(stale);
+                    if (written.Contains(name)) continue;
+                    if (!LinkCheck.IsGeneratedNoteName(Path.GetFileNameWithoutExtension(stale))) continue;
+                    File.Delete(stale);
+                    stats.StaleNotesRemoved++;
+                }
+                if (stats.StaleNotesRemoved > 0)
+                {
+                    Log.Info("[render] 清理上一轮遗留笔记 / removed stale notes: " + stats.StaleNotesRemoved);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[render] 清理遗留笔记失败 / cannot remove stale notes: " + ex.Message);
+            }
+
+            // 收尾自检：磁盘上的笔记数必须与统计相符（少了就是被覆盖/写失败）
+            // final self check: the note count on disk must match the counters; a shortfall means overwrite or write failure
+            try
+            {
+                int onDisk = Directory.GetFiles(volumeDir, "*.md").Length;
+                int expected = stats.NotesWritten + 1; // + 总索引 / plus the master index
+                if (onDisk != expected)
+                {
+                    stats.PostCheckFailed = true;
+                    Log.Error(string.Format(CultureInfo.InvariantCulture,
+                        "[render] 自检失败：磁盘笔记 {0} 篇，期望 {1} 篇（重名 {2} 次）/ post check failed: on disk {0}, expected {1}, duplicates {2}",
+                        onDisk, expected, stats.DuplicateNoteNames));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[render] 收尾自检无法执行 / post check could not run: " + ex.Message);
+            }
 
             // 全局入口 / the global entry note
             WriteGlobalIndex(outRoot, volumeTag, volumeDirName, root, state, stats);
@@ -350,9 +415,10 @@ namespace FastDiskInfo
 
                 sb.Append("# ").Append(node.Name).Append('\n');
                 sb.Append("上级：[[").Append(parentLink).Append("]]\n\n");
-                sb.Append("原始路径：`").Append(node.FullPath).Append("`\n");
+                sb.Append("原始路径：`").Append(EscapeBrackets(node.FullPath)).Append("`\n");
                 sb.Append("模式：").Append(RuleSet.ModeName(node.Mode));
                 if (node.RuleText.Length > 0) sb.Append("（规则：").Append(node.RuleText).Append("）");
+                else if (node.Mode != RenderMode.Full) sb.Append("（继承上级 / inherited from ancestor）");
                 sb.Append('\n');
 
                 if (node.Mode == RenderMode.Full)
@@ -388,10 +454,20 @@ namespace FastDiskInfo
                     if (node.Depth == MaxNoteDepth) AppendDeepSections(sb, node, node.NoteName, links);
                 }
 
-                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
-                written.Add(node.NoteName + ".md");
-                mapping.Add(node.NoteName + "\t" + node.FullPath);
-                stats.NotesWritten++;
+                // FD-02：写入前先登记名字，重名即视为失败并拒绝覆盖（绝不允许静默丢目录）
+                // FD-02: register the name before writing; a duplicate is a failure and must never overwrite
+                if (!written.Add(node.NoteName + ".md"))
+                {
+                    stats.DuplicateNoteNames++;
+                    Log.Error("[render] 笔记名重复，拒绝覆盖 / duplicate note name, refusing to overwrite: " +
+                              node.NoteName + " <- " + node.FullPath);
+                }
+                else
+                {
+                    File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+                    mapping.Add(node.NoteName + "\t" + node.FullPath);
+                    stats.NotesWritten++;
+                }
             }
 
             foreach (DirNode child in node.Dirs) WriteNotes(child, volumeDir, volumeTag, links, mapping, written, stats);
@@ -448,8 +524,8 @@ namespace FastDiskInfo
             foreach (DirNode d in deepNodes)
             {
                 string section = string.IsNullOrEmpty(d.RelPath) ? d.Name : d.RelPath;
-                sb.Append("\n### 深层：").Append(section).Append("\n");
-                sb.Append("原始路径：`").Append(d.FullPath).Append("`\n");
+                sb.Append("\n### 深层：").Append(EscapeBrackets(section)).Append("\n");
+                sb.Append("原始路径：`").Append(EscapeBrackets(d.FullPath)).Append("`\n");
                 if (d.Mode == RenderMode.Skip)
                 {
                     sb.Append("\n已跳过（规则：").Append(d.RuleText).Append("）。\n");
@@ -501,7 +577,7 @@ namespace FastDiskInfo
         {
             var sb = new StringBuilder();
             sb.Append("# ").Append(volumeTag).Append(" 存储设备索引\n\n");
-            sb.Append("原始路径：`").Append(root.FullPath).Append("`\n");
+            sb.Append("原始路径：`").Append(EscapeBrackets(root.FullPath)).Append("`\n");
             sb.Append("上级：[[_全部存储设备]]\n\n");
 
             sb.Append("## 概要\n\n");
@@ -557,7 +633,7 @@ namespace FastDiskInfo
             // 映射表 / the note to original path mapping table
             sb.Append("\n## 笔记映射表（笔记名 → 原始路径）\n\n");
             sb.Append("| 笔记 | 原始路径 |\n| --- | --- |\n");
-            sb.Append("| [[").Append(volumeTag).Append("_index]] | `").Append(root.FullPath).Append("` |\n");
+            sb.Append("| [[").Append(volumeTag).Append("_index]] | `").Append(EscapeBrackets(root.FullPath)).Append("` |\n");
             links.Add(volumeTag + "_index");
             var sortedMap = new List<string>(mapping);
             sortedMap.Sort(StringComparer.Ordinal);
@@ -567,7 +643,7 @@ namespace FastDiskInfo
                 if (tab < 0) continue;
                 string note = line.Substring(0, tab);
                 string path = line.Substring(tab + 1);
-                sb.Append("| [[").Append(note).Append("]] | `").Append(path).Append("` |\n");
+                sb.Append("| [[").Append(note).Append("]] | `").Append(EscapeBrackets(path)).Append("` |\n");
                 links.Add(note);
             }
 
@@ -669,6 +745,14 @@ namespace FastDiskInfo
             else if (bytes < 1024L * 1024 * 1024 * 1024) human = (b / (1024.0 * 1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture) + " GB";
             else human = (b / (1024.0 * 1024.0 * 1024.0 * 1024.0)).ToString("F2", CultureInfo.InvariantCulture) + " TB";
             return human + "（" + bytes.ToString("N0", CultureInfo.InvariantCulture) + " B）";
+        }
+
+        // 原始路径里可能真的含 [ 或 ]（实测 C: 上就有名为 "[[" 的目录），直接写进正文会被当成双链
+        // a real path may contain [ or ] (a directory literally named "[[" was found on C:), which would become a stray link
+        internal static string EscapeBrackets(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "无";
+            return s.Replace("[", "\\[").Replace("]", "\\]");
         }
 
         // 表格单元格转义：竖线与换行会破坏 Markdown 表格；方括号会形成意外双链或让链接解析失败

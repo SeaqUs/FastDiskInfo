@@ -472,16 +472,40 @@ namespace FastDiskInfo
                 Console.WriteLine("[ONCE] totitems=" + total);
                 Log.Info("once: drive=" + drive + " engine=everything totitems=" + total);
 
-                // 批次 1 只做分页拉取与统计，不写 Markdown（渲染在批次 3）
-                // batch 1 only pages through and aggregates; markdown rendering lands in batch 3
+                // FD-01：Everything 分支必须边拉边写清单，否则渲染出来的索引是空的（且状态会标 complete 永不重扫）
+                // FD-01: the Everything branch must stream an inventory while paging; otherwise the rendered index is empty
+                // (and the state would be marked complete so the volume is never rescanned)
+                string stateDir = Path.Combine(s_options.OutRoot, "_state");
+                if (!Directory.Exists(stateDir)) Directory.CreateDirectory(stateDir);
+                string inventoryPath = Path.Combine(stateDir, drive.Substring(0, 1).ToUpperInvariant() + ".inventory.jsonl");
+                string driveRoot = ArgParser.DriveRoot(drive);
+                long inventoryLines = 0;
+                StreamWriter inventory = null;
+                if (s_options.WriteInventory)
+                {
+                    try
+                    {
+                        if (File.Exists(inventoryPath)) File.Delete(inventoryPath);
+                        inventory = new StreamWriter(new FileStream(inventoryPath, FileMode.Create, FileAccess.Write, FileShare.Read),
+                            new UTF8Encoding(false));
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("[once] 清单文件不可写 / inventory not writable: " + ex.GetType().Name + ": " + ex.Message);
+                        inventory = null;
+                    }
+                }
+
                 var sw = Stopwatch.StartNew();
                 long seen = 0, files = 0, folders = 0, bytes = 0, emptyNames = 0;
                 uint offset = 0;
                 DateTime lastReport = DateTime.Now;
                 double worstPageMs = 0;
 
-                while (true)
+                try
                 {
+                    while (true)
+                    {
                     var pageSw = Stopwatch.StartNew();
                     EverythingPage page;
                     try
@@ -504,6 +528,34 @@ namespace FastDiskInfo
                         seen++;
                         if (string.IsNullOrEmpty(it.Name)) emptyNames++;
                         if (it.IsFolder) folders++; else { files++; bytes += it.Size; }
+
+                        // 逐条落清单（相对盘根），格式与直枚举完全一致 / append one inventory line, same shape as the direct engine
+                        if (inventory != null && !string.IsNullOrEmpty(it.FullPath))
+                        {
+                            string rel = RelativeToRoot(it.FullPath, driveRoot);
+                            if (rel.Length > 0)
+                            {
+                                inventory.Write("{\"p\":");
+                                inventory.Write(Json.Quote(rel));
+                                if (it.IsFolder)
+                                {
+                                    inventory.Write(",\"d\":1}\n");
+                                }
+                                else
+                                {
+                                    inventory.Write(",\"d\":0,\"s\":");
+                                    inventory.Write(it.Size.ToString(CultureInfo.InvariantCulture));
+                                    inventory.Write(",\"c\":");
+                                    inventory.Write(Json.Quote(it.DateCreated.HasValue
+                                        ? it.DateCreated.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                                        : string.Empty));
+                                    inventory.Write(",\"e\":");
+                                    inventory.Write(Json.Quote(it.Extension == null ? string.Empty : it.Extension.ToLowerInvariant()));
+                                    inventory.Write("}\n");
+                                }
+                                inventoryLines++;
+                            }
+                        }
                     }
 
                     offset += page.NumItems;
@@ -525,6 +577,15 @@ namespace FastDiskInfo
                         break;
                     }
                 }
+                }
+                finally
+                {
+                    if (inventory != null)
+                    {
+                        try { inventory.Flush(); inventory.Dispose(); } catch { }
+                        inventory = null;
+                    }
+                }
 
                 sw.Stop();
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
@@ -538,17 +599,57 @@ namespace FastDiskInfo
 
                 // Everything 引擎也要写状态文件，否则守护每次启动都会重扫整卷
                 // the Everything engine must persist a state file too, otherwise every daemon start rescans the whole volume
+                bool inventoryOk = inventoryLines > 0 && File.Exists(inventoryPath) && new FileInfo(inventoryPath).Length > 0;
+                bool complete = seen == total && inventoryOk;
+                if (seen == total && !inventoryOk)
+                {
+                    Log.Error("[once] 全量翻页完成但没有可用清单，不能标 complete / paged everything but no usable inventory, refusing to mark complete");
+                }
                 try
                 {
-                    WriteEverythingState(drive, total, seen, folders, files, bytes, seen == total);
+                    WriteEverythingState(drive, total, seen, folders, files, bytes, complete);
                 }
                 catch (Exception ex)
                 {
                     Log.Warn("[once] 状态写入失败 / cannot write state: " + ex.GetType().Name + ": " + ex.Message);
                 }
 
-                return seen == total ? 0 : 1;
+                // 拉完再渲染（批次 3 的渲染链路在这里才对 Everything 卷生效）
+                // render only after the inventory is complete; this is what makes the rendering path work for Everything volumes
+                if (s_options.RenderAfterScan)
+                {
+                    if (!inventoryOk)
+                    {
+                        Log.Error("[once] 无清单，跳过渲染 / no inventory, skipping rendering");
+                    }
+                    else
+                    {
+                        RuleSet rules = LoadRules();
+                        Log.Info("[rules] loaded from " + rules.LoadedFrom + " matchers=" + rules.Matchers.Count);
+                        var degradationLog = new List<string>();
+                        RenderStats stats = Renderer.Render(s_options.OutRoot, drive, rules, degradationLog);
+                        foreach (string line in degradationLog) Log.Info(line);
+                        Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                            "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
+                            stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
+                        Log.Info(string.Format(CultureInfo.InvariantCulture,
+                            "[render] volume={0} notes={1} links={2} degraded={3} skipped={4} inventory_lines={5}",
+                            stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, inventoryLines));
+                    }
+                }
+
+                return complete ? 0 : 1;
             }
+        }
+
+        // 相对盘根的路径（Everything 返回的是全路径）/ make a path relative to the volume root
+        private static string RelativeToRoot(string fullPath, string driveRoot)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return string.Empty;
+            string root = driveRoot.EndsWith(@"\", StringComparison.Ordinal) ? driveRoot : driveRoot + @"\";
+            if (fullPath.Length <= root.Length) return string.Empty;
+            if (!fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return string.Empty;
+            return fullPath.Substring(root.Length);
         }
 
         // ---- 规则加载 / rules loading ----
@@ -595,6 +696,16 @@ namespace FastDiskInfo
             string volumeId = drive.Substring(0, 1).ToUpperInvariant();
             string path = ScanStateFile.PathFor(stateDir, volumeId);
 
+            // FD-01 硬断言：没有清单就绝不写 complete（否则守护永久跳过该卷，而索引是空的）
+            // FD-01 hard assertion: never write complete without an inventory, otherwise the daemon skips the volume forever
+            string inventoryPath = Path.Combine(stateDir, volumeId + ".inventory.jsonl");
+            bool inventoryOk = File.Exists(inventoryPath) && new FileInfo(inventoryPath).Length > 0;
+            if (complete && !inventoryOk)
+            {
+                complete = false;
+                Log.Error("[state] 拒绝写 complete：缺少清单 / refusing to mark complete without an inventory: " + inventoryPath);
+            }
+
             ScanStateFile st = ScanStateFile.Load(path);
             if (st == null) st = new ScanStateFile();
             st.VolumeId = volumeId;
@@ -606,7 +717,9 @@ namespace FastDiskInfo
             st.Counters.Folders = folders;
             st.Counters.Files = files;
             st.Counters.Bytes = bytes;
-            st.LastError = complete ? string.Empty : "truncated at " + seen + " of " + reported;
+            st.LastError = complete ? string.Empty
+                : (inventoryOk ? "truncated at " + seen + " of " + reported
+                               : "engine=everything, no inventory, notes not generated");
             if (!string.IsNullOrEmpty(s_options.Fingerprint)) st.Fingerprint = s_options.Fingerprint;
             st.Save(path);
 
@@ -670,11 +783,18 @@ namespace FastDiskInfo
             }
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
-                stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
+                "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5} collisions={6} duplicates={7}",
+                stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs,
+                stats.IndexPath, stats.NoteNameCollisions, stats.DuplicateNoteNames));
             Log.Info(string.Format(CultureInfo.InvariantCulture,
                 "[render] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
                 stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
+
+            if (stats.DuplicateNoteNames > 0 || stats.PostCheckFailed)
+            {
+                Console.Error.WriteLine("[RENDER] 笔记唯一性自检失败 / note uniqueness self check failed");
+                return 10;
+            }
             return 0;
         }
 

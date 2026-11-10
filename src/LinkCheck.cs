@@ -52,7 +52,7 @@ namespace FastDiskInfo
                 if (!generated) continue;
 
                 result.FilesScanned++;
-                string text = File.ReadAllText(file, Encoding.UTF8);
+                string text = StripFencedBlocks(File.ReadAllText(file, Encoding.UTF8));
                 foreach (string raw in ExtractLinks(text))
                 {
                     result.LinksTotal++;
@@ -63,8 +63,22 @@ namespace FastDiskInfo
                     if (!resolved)
                     {
                         // 允许带相对路径的写法：[[目录/笔记]] / allow path-qualified targets
-                        string baseName = Path.GetFileNameWithoutExtension(target.Replace('/', '\\'));
-                        if (!string.IsNullOrEmpty(baseName) && byName.ContainsKey(baseName)) resolved = true;
+                        // 注意：链接目标可能含路径非法字符（文件名里的控制字符等），Path API 会抛异常，必须防护
+                        // note: a link target may contain characters that are invalid in paths, so guard the Path calls
+                        try
+                        {
+                            string baseName = Path.GetFileNameWithoutExtension(target.Replace('/', '\\'));
+                            if (!string.IsNullOrEmpty(baseName) && byName.ContainsKey(baseName)) resolved = true;
+                        }
+                        catch (ArgumentException)
+                        {
+                            Log.Warn("[links] 链接目标含非法路径字符，判为悬空 / link target contains invalid path characters: '" +
+                                     target + "' (in " + Path.GetFileName(file) + ")");
+                        }
+                        catch (NotSupportedException)
+                        {
+                            Log.Warn("[links] 链接目标格式不支持，判为悬空 / unsupported link target: '" + target + "'");
+                        }
                     }
 
                     if (resolved) result.LinksResolved++;
@@ -105,6 +119,29 @@ namespace FastDiskInfo
             }
 
             return result;
+        }
+
+        // 围栏代码块里的 [[...]] 不是链接（例如规则降级清单里的路径），校验前先剔除
+        // [[...]] inside fenced code blocks is not a link (e.g. paths in the rules degradation list), so strip them first
+        internal static string StripFencedBlocks(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.IndexOf("```", StringComparison.Ordinal) < 0) return text;
+            var sb = new StringBuilder(text.Length);
+            using (var reader = new StringReader(text))
+            {
+                bool inFence = false;
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (line.TrimStart().StartsWith("```", StringComparison.Ordinal))
+                    {
+                        inFence = !inFence;
+                        continue;
+                    }
+                    if (!inFence) sb.Append(line).Append('\n');
+                }
+            }
+            return sb.ToString();
         }
 
         // 命名约定：L<层>_<slug> 或 <卷标识>_index / naming convention used to recognise generated notes

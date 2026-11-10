@@ -493,6 +493,49 @@ FastDiskInfo.exe --daemon
 | 11 | 托盘/通知 | 无 GUI，纯后台 | 非必须 |
 | 12 | 日志轮转 | 已有：按天滚动、保留 14 天 | 已完成 |
 
+---
+
+## 十九、独立审计 P0 修复记录（2026-11-11）
+
+独立审阅会话的完整报告见 `docs\BUG-REPORT-20261110.md`（20 条）。本节只记本批次修掉的 P0 五项及附带修复。
+
+### 19.1 FD-01 Everything 引擎没有逐文件索引却被标记 complete
+
+- **根因**：`RunOnceEverything` 只做分页 + 计数 + 写状态，既不写 `_state\<卷>.inventory.jsonl` 也不调用渲染；而 `WriteEverythingState` 照旧写 `complete`，于是被 Everything 索引的卷（C:）渲染为空索引且守护永久跳过。
+- **修法（两道一起做，缺一不可）**：
+  1. **功能**：Everything 分支边翻页边写清单（`{"p":相对路径,"d":0/1,"s":..,"c":..,"e":..}`，与直枚举完全一致），翻页结束后再走渲染链路；
+  2. **防回归**：`WriteEverythingState` 在「没有对应清单文件且非空」时**禁止**写 `complete`，强制 `partial` + `lastError=engine=everything, no inventory, notes not generated`。
+- **证据**：120000 条样本 → 清单 16.2 MB；删清单后 `--render` 退出码 9。
+
+### 19.2 FD-02 笔记名碰撞导致静默覆盖
+
+- **根因**：4 位 FNV 哈希只有 16 bit，且算出后不复查唯一性，直接 `used.Add`。
+- **修法**：`base + "_" + hash` 后**循环加序号直到唯一**；写入前先登记名字，重名拒绝覆盖并计入失败；渲染收尾比对「磁盘 .md 数 == 统计笔记数 + 1」，不符即 fail-loud（退出码 10）。
+- **附带发现（重要）**：`used` 集合原先用 `StringComparer.Ordinal`，而 **Windows 文件系统大小写不敏感** —— `Download` 与 `download` 会被算成两个名字却写同一个文件。已改为 `OrdinalIgnoreCase`。真实 120000 条样本中此类冲突达 **21894 次**。
+- **证据**：构造真实哈希碰撞对后得到 `L2_dup` / `L2_dup_db81` / `L2_dup_db81_2` 三篇独立笔记。
+
+### 19.3 FD-04 WMI 回调与主循环并发
+
+- **修法**：回调**只做 `ConcurrentQueue.Enqueue`**，不触碰任何共享结构；主循环每轮先 `TryDequeue` 再处理。共享状态（`s_runtime` / `s_queue` / 心跳）从此只被主线程读写。
+- **证据**：守护运行中 2 个伪造到达 + 3 个并发 `--once`，守护存活、stderr 为空。（本机 WMI 被沙箱拒绝，回调路径本身无法真跑，此处只能验证「并发不致死」。）
+
+### 19.4 FD-03 截断状态文件 / FD-05 resume 假成功
+
+- **FD-03**：`ScanStateFile.Load` 增加结构校验 —— 首字符 `{`、末字符 `}`、且含 `volumeId` / `scanState` / `journalBytes` 三个键，任一不满足即按「无状态」处理并告警。
+- **FD-05**：`pending=0` 不再等于完成。需同时满足：存在 done 记录、计数非零、队列文件长度 ≥ 已提交偏移、偏移 > 0；否则标 `interrupted` + `ExitCode=16`，让守护重扫。
+- **证据**：空队列 + `journalBytes=500` → 退出码 16；截断状态 → `shaped=False, keys=False` 告警。
+
+### 19.5 FD-07 嵌套 except 永不生效
+
+- **根因**：旧逻辑「祖先已降级就短路整棵子树」，于是 `C:\Windows\WinSxS -> skip` 这类藏在降级前缀里的例外永远拿不到。
+- **修法**：每个节点**先算自己的最具体规则**，命中就用它（哪怕是升级为 FULL / 降为 SKIP），未命中才继承祖先。笔记的模式行区分「（规则：...）」与「（继承上级 / inherited from ancestor）」。
+- **证据**：`Android -> summary` + `except Android\data -> skip` → `L2_data` 显示 `模式：SKIP（规则：prefix ...\Android\data）`。
+
+### 19.6 附带修复（审计报告未列，实测中发现）
+
+1. **`--verify-links` 崩溃**：真实路径可能含 `[` / `]`（C: 上确实存在名为 `[[` 的目录），被原样写进 `### 深层：` 标题与 `原始路径：` 行后形成假链接，`Path.GetFileNameWithoutExtension` 抛 `ArgumentException` 让整个校验退出码 2。修法：路径输出统一 `EscapeBrackets`；校验前剔除 ``` 围栏代码块；Path 调用加防护。
+2. **遗留笔记堆积**：笔记名规则变更后，旧名字的文件会残留在卷目录里成为幽灵条目并让自检误报。修法：渲染结束后删除「符合生成命名规则但不在本轮集合内」的 .md，并计入 `stale` 统计。
+
 
 
 

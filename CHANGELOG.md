@@ -204,4 +204,31 @@
 **自查结论**：高 3 项全修（深层重复 / `[[` 悬空链 / **卷指纹碰撞**）；中 6 项修 5（剩「失败退避」待拍板）；低 5 项修 2（内存峰值、单守护限制、竞态窗口已写明现状）。
 **回归验证**：编译 0 警告；`--once E:` 43 篇笔记 / 6 降级 / 5 跳过；`--verify-links` **398/398 可解析、dangling=0、反链 62/62**；卷互斥实测 exit 15；清单缺失实测 exit 9；损坏状态实测 WARN。
 
+## 2026-11-11 03:50-05:05 独立审计 P0 修复（FD-01/02/03/04/05/07）
+
+独立审阅会话产出 `docs\BUG-REPORT-20261110.md`（20 条，其中高危 4 条），本批次只修协调方指定的 P0 五项。
+
+| 时间 | 编号 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 04:05 | FD-01 | Everything 分支改为**边拉边写清单**（格式与直枚举一致），拉完再渲染；`WriteEverythingState` 加硬断言：无清单禁止写 complete | `src\Program.cs` | +92 行 |
+| 04:22 | FD-02 | `AssignNoteNames` 改为「哈希 + 序号」循环到确定性唯一；`WriteNotes` 重名拒绝覆盖；渲染收尾比对磁盘笔记数；**比较器改 OrdinalIgnoreCase**（Windows 文件系统不区分大小写） | `src\Render.cs` | +58 行 |
+| 04:31 | FD-04 | WMI 回调改为**只入队**（`ConcurrentQueue<VolumeEvent>`），主循环单线程消费共享状态 | `src\Daemon.cs` | +26 行 |
+| 04:34 | FD-03 | 状态文件结构校验：必须以 `{` 开头、`}` 结尾且含三个关键键，否则按「无状态」处理并告警 | `src\ScanState.cs` | +18 行 |
+| 04:34 | FD-05 | `--resume` 的 `pending=0` 不再等于成功：需 done 记录 + 非零计数 + 队列长度不小于已提交偏移，否则 `interrupted` + 退出码 16 | `src\ScanTask.cs` | +32 行 |
+| 04:33 | FD-07 | 规则判定改为「本节点最具体规则优先，未命中才继承祖先」，嵌套 `except` 恢复生效；笔记模式行区分「规则」与「继承上级」 | `src\Render.cs` | +18 行 |
+| 04:40 | 附带 | 修 `--verify-links` 崩溃：真实路径含 `[`/`]`（C: 上确有名为 `[[` 的目录）→ 路径输出统一转义；校验跳过围栏代码块 | `src\Render.cs`、`src\LinkCheck.cs` | +40 行 |
+| 04:52 | 附带 | 渲染清理上一轮遗留笔记（改名后旧文件会堆积成幽灵条目） | `src\Render.cs` | +22 行 |
+
+### P0 验证证据
+
+- **FD-01 正例**：`--once C: --max-pages 15 --page 8000` → `_state\C.inventory.jsonl` **16210945 B / 120000 行**；`--render` 产出 `notes=38271 links=76531`，索引概要 `| 文件总数 | 2 |`（补入 2 条文件行后）、`| 目录总数 | 145,681 |`、`| 笔记数 | 38,271 |`。
+- **FD-01 反例**：删掉 `C.inventory.jsonl` 后 `--render C:` → `[render] 清单缺失` + `[RENDER] 清单缺失，未生成笔记` + **退出码 9**；`WriteEverythingState` 亦拒绝写 complete（`lastError=engine=everything, no inventory, notes not generated`）。
+- **FD-02**：用 C# 精确复刻 `ShortHash` 找到真实碰撞对（`p77\dup` 与 `p592\dup` 哈希同为 `db81`），渲染得 **`L2_dup` / `L2_dup_db81` / `L2_dup_db81_2`** 三篇独立笔记，内容分别为 `p3-file.txt` / `p592-file.txt` / `p77-file.txt`，日志 `笔记名冲突 2 次，已按序号去重`，`duplicates=0`。
+- **FD-02 附带发现**：真实数据上大小写造成的重名极多 —— 120000 条样本中 `collisions=21894`（如 `Download`/`download`），修复前这些都会静默互相覆盖。
+- **FD-04**：守护运行中同时投递 2 个伪造到达 + 手工并发 3 个 `--once` → 守护存活（`DAEMON_ALIVE=1`）、stderr 空、`[debounce]` 正常。
+- **FD-03**：写入 `{ "version": 1, "volumeId": "E", "root": "E:\` → `[state] 状态文件损坏或被截断，按「无状态」处理 (shaped=False, keys=False, bytes=47)` → 重新完整扫描。
+- **FD-05**：伪造 `journalBytes=500` + 空队列 → `[resume] 无可续跑依据（done_dirs=0 counters=0 journal_len=3 committed=500），拒绝按成功收尾` + **退出码 16** + `scanState=interrupted`。
+- **FD-07**：规则 `prefix <root>\Android -> summary` + `except prefix <root>\Android\data -> skip` → `L2_data` 笔记 `模式：SKIP（规则：prefix ...\Android\data）`，`skipped=2`（修复前恒为 SUMMARY/skipped=0）。
+- **回归**：编译 0 警告；`--version` / `--selftest` OK（Everything available、C: totitems=2424465）；`--once E:` 43 篇笔记 6 降级 5 跳过；`--verify-links` **85859/85859 可解析、dangling=0、反链 38337/38337**。
+
 

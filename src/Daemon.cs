@@ -54,6 +54,10 @@ namespace FastDiskInfo
         private static DaemonOptions s_opt;
         private static readonly Dictionary<string, DriveRuntime> s_runtime = new Dictionary<string, DriveRuntime>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<string> s_queue = new List<string>();
+        // FD-04：WMI 回调与主循环之间的唯一通道（线程安全队列，只有主线程从里面取）
+        // FD-04: the only channel between the WMI callback and the main loop; only the main thread drains it
+        private static readonly System.Collections.Concurrent.ConcurrentQueue<VolumeEvent> s_eventQueue =
+            new System.Collections.Concurrent.ConcurrentQueue<VolumeEvent>();
         private static HeartbeatState s_heartbeat;
         private static string s_stateDir;
 
@@ -95,7 +99,10 @@ namespace FastDiskInfo
             WmiVolumeWatcher wmi = null;
             if (opt.EnableWmi)
             {
-                wmi = new WmiVolumeWatcher(delegate(VolumeEvent ev) { OnArrival(ev); });
+                // FD-04：WMI 回调跑在 WMI/线程池线程上，绝不在这里改共享结构；只入队，由主循环单线程消费
+                // FD-04: the WMI callback runs on a WMI/thread-pool thread; it must not touch shared state here.
+                // It only enqueues, and the main loop drains the queue on its own thread.
+                wmi = new WmiVolumeWatcher(delegate(VolumeEvent ev) { s_eventQueue.Enqueue(ev); });
                 if (!wmi.TryStart())
                 {
                     s_heartbeat.WatchMode = "poll (wmi failed: " + (wmi.InitError ?? "unknown") + ")";
@@ -151,6 +158,15 @@ namespace FastDiskInfo
                 // ---- 主循环 / main loop ----
                 while (true)
                 {
+                    // 0) 消费 WMI 投递的事件（主线程独占共享状态）/ drain the events the WMI thread enqueued
+                    VolumeEvent queued;
+                    while (s_eventQueue.TryDequeue(out queued))
+                    {
+                        if (queued.Kind == VolumeEventKind.Arrival) OnArrival(queued);
+                        else if (queued.Kind == VolumeEventKind.Removal) Log.Info("[wmi] 卷移除 / volume removed: " + queued.Drive);
+                        else Log.Info("[wmi] 其它卷事件，忽略 / other volume event ignored: " + queued.Kind);
+                    }
+
                     // 1) 轮询兜底 / polling fallback
                     foreach (VolumeEvent ev in poll.Check())
                     {
