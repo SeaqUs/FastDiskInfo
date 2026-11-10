@@ -50,6 +50,8 @@ namespace FastDiskInfo
         internal int SkippedDirs;
         internal string VolumeDir = string.Empty;
         internal string IndexPath = string.Empty;
+        // 清单缺失标记：拿不到清单时不能静默产出空索引 / set when the inventory is missing so we never emit an empty index silently
+        internal bool InventoryMissing;
     }
 
     internal static class Renderer
@@ -299,6 +301,14 @@ namespace FastDiskInfo
             ScanStateFile state = ScanStateFile.Load(statePath);
             if (state != null && !string.IsNullOrEmpty(state.Root)) volumeRoot = state.Root;
 
+            if (!File.Exists(inventoryPath))
+            {
+                // 没有清单就没有条目：报错而不是产出一份「空索引」骗人
+                // without an inventory there are no entries: fail loudly instead of writing an empty index
+                stats.InventoryMissing = true;
+                Log.Error("[render] 清单缺失 / inventory missing: " + inventoryPath);
+            }
+
             DirNode root = BuildTree(inventoryPath, volumeRoot);
             ApplyRulesAndAggregate(root, rules, RenderMode.Full, stats, degradationLog);
             AssignNoteNames(root, new HashSet<string>(StringComparer.Ordinal), volumeTag);
@@ -373,7 +383,9 @@ namespace FastDiskInfo
                 {
                     AppendChildLinks(sb, node, links);
                     AppendFileTable(sb, node, node.NoteName, links, "文件");
-                    AppendDeepSections(sb, node, node.NoteName, links);
+                    // 深层内容只由「第 5 层」那篇笔记负责，否则每级祖先都会重复一遍
+                    // deep content is owned by the level-5 note only; otherwise every ancestor would repeat it
+                    if (node.Depth == MaxNoteDepth) AppendDeepSections(sb, node, node.NoteName, links);
                 }
 
                 File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
@@ -618,7 +630,32 @@ namespace FastDiskInfo
             sb.Append(Heading).Append("\n\n");
             foreach (string l in lines) sb.Append(l).Append('\n');
 
-            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            // 全局索引是「多卷共享」的文件：两个卷同时渲染会互相覆盖，用命名互斥串行化写入
+            // the global index is shared across volumes: concurrent renders would lose entries, so serialize the write
+            using (var indexMutex = new System.Threading.Mutex(false, @"Local\FastDiskInfo.GlobalIndex"))
+            {
+                bool acquired = false;
+                try
+                {
+                    acquired = indexMutex.WaitOne(TimeSpan.FromSeconds(30));
+                }
+                catch (System.Threading.AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+                if (!acquired) Log.Warn("[render] 全局索引写入互斥超时，仍尝试写入 / global index mutex timed out, writing anyway");
+                try
+                {
+                    File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+                }
+                finally
+                {
+                    if (acquired)
+                    {
+                        try { indexMutex.ReleaseMutex(); } catch { }
+                    }
+                }
+            }
         }
 
         // ---- 格式化辅助 / formatting helpers ----
@@ -634,11 +671,17 @@ namespace FastDiskInfo
             return human + "（" + bytes.ToString("N0", CultureInfo.InvariantCulture) + " B）";
         }
 
-        // 表格单元格转义：竖线与换行会破坏 Markdown 表格 / escape table cells: pipes and newlines break markdown tables
+        // 表格单元格转义：竖线与换行会破坏 Markdown 表格；方括号会形成意外双链或让链接解析失败
+        // escape table cells: pipes and newlines break markdown tables; square brackets would create stray wiki links
         internal static string EscapeCell(string s)
         {
             if (string.IsNullOrEmpty(s)) return "无";
-            return s.Replace("|", "\\|").Replace("\r", " ").Replace("\n", " ");
+            return s.Replace("\\", "\\\\")
+                    .Replace("|", "\\|")
+                    .Replace("[", "\\[")
+                    .Replace("]", "\\]")
+                    .Replace("\r", " ")
+                    .Replace("\n", " ");
         }
     }
 }

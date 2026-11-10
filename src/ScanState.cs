@@ -72,6 +72,12 @@ namespace FastDiskInfo
         {
             if (!File.Exists(path)) return null;
             string text = File.ReadAllText(path, Encoding.UTF8);
+            // 损坏的状态文件必须显式告警（不能静默当成「没扫过」）/ a corrupted state file must be reported, never silently ignored
+            string trimmed = text.TrimStart();
+            if (trimmed.Length == 0 || trimmed[0] != '{')
+            {
+                Log.Warn("[state] 状态文件损坏，按「无状态」处理 / corrupted state file, treating as no state: " + path);
+            }
             var s = new ScanStateFile();
             s.VolumeId = Json.GetString(text, "volumeId", s.VolumeId);
             s.Root = Json.GetString(text, "root", s.Root);

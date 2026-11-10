@@ -59,6 +59,24 @@ namespace FastDiskInfo
             var result = new ScanResult();
             result.VolumeId = VolumeId(opt.Drive);
 
+            // 每卷互斥：防止守护子进程与手工 --once 同时写同一套状态文件
+            // per-volume mutex: prevents a daemon child and a manual --once run from writing the same state files
+            string lockError;
+            using (ScanLock scanLock = ScanLock.TryAcquire(opt.Drive, out lockError))
+            {
+                if (scanLock == null)
+                {
+                    Log.Error("[scan] " + opt.Drive + " " + lockError);
+                    result.ScanState = "busy";
+                    result.ExitCode = 15;
+                    return result;
+                }
+                return RunCore(opt, result);
+            }
+        }
+
+        private static ScanResult RunCore(ScanOptions opt, ScanResult result)
+        {
             string root = ArgParser.DriveRoot(opt.Drive);
             result.Root = root;
 

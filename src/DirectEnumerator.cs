@@ -191,5 +191,34 @@ namespace FastDiskInfo
                 default: return "Win32 错误 / win32 error " + code;
             }
         }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetVolumeInformationW(string lpRootPathName,
+            System.Text.StringBuilder lpVolumeNameBuffer, int nVolumeNameSize,
+            out uint lpVolumeSerialNumber, out uint lpMaximumComponentLength,
+            out uint lpFileSystemFlags,
+            System.Text.StringBuilder lpFileSystemNameBuffer, int nFileSystemNameSize);
+
+        // 卷序列号：用于区分「同型号同容量的两块盘」/ volume serial number, used to tell two identical drives apart
+        internal static string VolumeSerial(string driveRoot)
+        {
+            try
+            {
+                string root = driveRoot;
+                if (!root.EndsWith(@"\", StringComparison.Ordinal)) root += @"\";
+                uint serial, maxComponent, flags;
+                var name = new System.Text.StringBuilder(261);
+                var fsName = new System.Text.StringBuilder(261);
+                if (GetVolumeInformationW(root, name, 260, out serial, out maxComponent, out flags, fsName, 260))
+                {
+                    return serial.ToString("X8");
+                }
+            }
+            catch
+            {
+                // 取不到就退回 "na"，由卷标/容量兜底 / fall back to "na" and rely on label and size
+            }
+            return "na";
+        }
     }
 }

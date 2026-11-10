@@ -456,19 +456,24 @@ namespace FastDiskInfo
             return ScanStateFile.Load(ScanStateFile.PathFor(s_stateDir, volumeId));
         }
 
-        // 卷指纹：类型 + 卷标 + 文件系统 + 容量（换盘/扩容都会变）
-        // volume fingerprint: type + label + filesystem + capacity (a swapped or resized volume changes it)
+        // 卷指纹：类型 + 卷标 + 文件系统 + 容量 + 卷序列号
+        // 说明：仅靠「类型+卷标+格式+容量」会让两块同型号同容量的 U 盘碰撞（都被当成同一个卷而跳过扫描），
+        //       因此加入 GetVolumeInformation 的卷序列号；取不到序列号时退回 "na"，由容量/卷标兜底。
+        // volume fingerprint: type + label + filesystem + capacity + volume serial number
+        // note: type/label/filesystem/capacity alone collide for two identical drives, which would wrongly skip a scan,
+        //       so the volume serial number is included; when it cannot be read "na" is used and the other parts carry the weight.
         internal static string Fingerprint(string drive)
         {
             try
             {
                 var di = new DriveInfo(drive.Substring(0, 1));
-                return string.Format(CultureInfo.InvariantCulture, "v1|{0}|{1}|{2}|{3}",
-                    di.DriveType, di.VolumeLabel, di.DriveFormat, di.TotalSize);
+                string serial = DirectEnumerator.VolumeSerial(di.Name);
+                return string.Format(CultureInfo.InvariantCulture, "v2|{0}|{1}|{2}|{3}|{4}",
+                    di.DriveType, di.VolumeLabel, di.DriveFormat, di.TotalSize, serial);
             }
             catch (Exception ex)
             {
-                return "v1|unknown|" + ex.GetType().Name;
+                return "v2|unknown|" + ex.GetType().Name;
             }
         }
     }
