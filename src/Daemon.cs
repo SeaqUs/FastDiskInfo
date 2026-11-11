@@ -65,6 +65,22 @@ namespace FastDiskInfo
         private static HeartbeatState s_heartbeat;
         private static string s_stateDir;
 
+        // FD-16：单实例互斥名。Global\ 前缀让它跨登录会话生效；后缀是输出根路径的 FNV-1a 哈希，
+        // 保证不同输出根的守护互不干扰。
+        // FD-16: the singleton mutex name. The Global\ prefix makes it effective across logon sessions, and the
+        // trailing FNV-1a hash of the output root keeps daemons with different output roots independent.
+        private static string s_mutexName;
+        internal static string MutexNameFor(string outRoot)
+        {
+            string key = (outRoot ?? string.Empty).ToLowerInvariant();
+            uint hash = 2166136261u;
+            foreach (char c in key)
+            {
+                hash ^= (byte)(c & 0xFF);
+                hash *= 16777619u;
+            }
+            return @"Global\FastDiskInfo.Daemon." + hash.ToString("x8", System.Globalization.CultureInfo.InvariantCulture);
+        }
         internal static int Run(DaemonOptions opt)
         {
             s_opt = opt;
@@ -72,7 +88,12 @@ namespace FastDiskInfo
             if (!Directory.Exists(s_stateDir)) Directory.CreateDirectory(s_stateDir);
 
             // 单实例：同一份输出根只允许一个守护 / singleton: one daemon per output root
-            var mutex = new Mutex(false, @"Local\FastDiskInfo.Daemon");
+            // FD-16：改用 Global\（跨登录会话也互斥，实测本机受限令牌下可创建），并带上输出根哈希，
+            // 使「同一份输出根只允许一个守护」这条注释真正成立（不同 --out 的守护可以共存）。
+            // FD-16: use Global\ (mutual exclusion across logon sessions; creation verified under the restricted token)
+            // plus a hash of the output root, so "one daemon per output root" is what the code actually enforces.
+            if (string.IsNullOrEmpty(s_mutexName)) s_mutexName = MutexNameFor(opt.OutRoot);
+            var mutex = new Mutex(false, s_mutexName);
             bool acquired = false;
             try
             {
@@ -314,9 +335,11 @@ namespace FastDiskInfo
                 ScanStateFile st = LoadState(drive);
                 if (st != null && st.ScanState == "running")
                 {
-                    DateTime updated;
-                    if (DateTime.TryParse(st.UpdatedAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out updated)
-                        && (DateTime.Now - updated).TotalSeconds < 300)
+                    // FD-19：统一用 UTC 比较（ParseStamp 兼容旧的本地时间戳）
+                    // FD-19: compare in UTC; ParseStamp also understands legacy local timestamps
+                    DateTime updatedUtc = ScanStateFile.ParseStamp(st.UpdatedAt);
+                    if (updatedUtc != DateTime.MinValue
+                        && (DateTime.UtcNow - updatedUtc).TotalSeconds < 300)
                     {
                         rt.DeferCount++;
                         if (rt.DeferCount <= MaxDeferrals)
@@ -324,7 +347,7 @@ namespace FastDiskInfo
                             int backoff = Math.Min(600, 30 * rt.DeferCount);
                             rt.DeferUntil = DateTime.Now.AddSeconds(backoff);
                             Log.Info("[queue] " + drive + " 有其它进程在扫（state=running, " +
-                                     (int)(DateTime.Now - updated).TotalSeconds + " 秒前更新），保留在队列并退避 " +
+                                     (int)(DateTime.UtcNow - updatedUtc).TotalSeconds + " 秒前更新），保留在队列并退避 " +
                                      backoff + " 秒（第 " + rt.DeferCount + " 次）/ kept in queue, deferring " + backoff + "s");
                             continue;
                         }
@@ -357,7 +380,6 @@ namespace FastDiskInfo
                 var args = new List<string>();
                 args.Add("--once");
                 args.Add(drive);
-                args.Add("--child");
                 args.Add("--out");
                 args.Add(s_opt.OutRoot);
                 if (!string.IsNullOrEmpty(s_opt.RulesPath))

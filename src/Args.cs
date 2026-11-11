@@ -63,7 +63,6 @@ namespace FastDiskInfo
         internal bool RenderAfterScan = true;  // --no-render 关闭扫描后自动渲染 / disable rendering after a scan
 
         // ---- 批次 4：守护 / batch 4: daemon ----
-        internal bool ChildMode = false;       // --child 由守护拉起的子进程 / spawned by the daemon
         internal List<string> Include = new List<string>();
         internal int PollSecs = 15;
         internal int HeartbeatSecs = 10;
@@ -279,11 +278,6 @@ namespace FastDiskInfo
                         o.ParseError = "--simulate-delay 需要 0..3600 的整数"; return o;
                     }
                     o.SimulateDelaySecs = n;
-                    continue;
-                }
-                if (string.Equals(key, "--child", StringComparison.OrdinalIgnoreCase))
-                {
-                    o.ChildMode = true;
                     continue;
                 }
                 if (string.Equals(key, "--no-startup-scan", StringComparison.OrdinalIgnoreCase))

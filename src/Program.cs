@@ -729,7 +729,7 @@ namespace FastDiskInfo
             st.Engine = "everything";
             st.ScanState = "partial";
             if (string.IsNullOrEmpty(st.StartedAt))
-                st.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                st.StartedAt = ScanStateFile.NowUtcIso();
             st.Counters.Folders = folders;
             st.Counters.Files = files;
             st.Counters.Bytes = bytes;
@@ -808,7 +808,7 @@ namespace FastDiskInfo
             st.Engine = "everything";
             st.Subtree = string.Empty;
             st.ScanState = complete ? "complete" : "partial";
-            if (string.IsNullOrEmpty(st.StartedAt)) st.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            if (string.IsNullOrEmpty(st.StartedAt)) st.StartedAt = ScanStateFile.NowUtcIso();
             st.Counters.Folders = folders;
             st.Counters.Files = files;
             st.Counters.Bytes = bytes;

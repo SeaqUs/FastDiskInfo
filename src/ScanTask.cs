@@ -116,7 +116,7 @@ namespace FastDiskInfo
                     resuming = true;
                     state = loaded;
                     if (string.IsNullOrEmpty(state.StartedAt))
-                        state.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                        state.StartedAt = ScanStateFile.NowUtcIso();
                     state.Engine = "direct";
                     state.ScanState = "running";
                     state.FlushDirs = opt.FlushDirs;
@@ -198,7 +198,7 @@ namespace FastDiskInfo
                 {
                     Log.Warn("清理旧状态失败 / cannot clear old state: " + ex.Message);
                 }
-                state.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                state.StartedAt = ScanStateFile.NowUtcIso();
             }
 
             journal = new ScanJournal(journalPath, resuming ? state.JournalBytes : 0);
@@ -446,7 +446,7 @@ namespace FastDiskInfo
             s.Engine = "direct";
             s.Subtree = opt.Subtree ?? string.Empty;
             s.ScanState = "running";
-            s.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            s.StartedAt = ScanStateFile.NowUtcIso();
             s.Counters.Reset();
             s.JournalBytes = 0;
             s.FlushDirs = opt.FlushDirs;

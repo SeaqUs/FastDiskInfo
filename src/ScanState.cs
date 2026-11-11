@@ -57,6 +57,33 @@ namespace FastDiskInfo
         internal int FlushSecs = 10;
         internal long FlushCount;
 
+        // FD-19：UTC ISO-8601 时间戳（带 Z）/ UTC ISO-8601 timestamp with the Z suffix
+        internal static string NowUtcIso()
+        {
+            return DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        }
+
+        // FD-19：解析时间戳。新格式是 UTC（以 Z 结尾）；旧文件里的 "yyyy-MM-dd HH:mm:ss" 按本地时间解释再转 UTC，
+        // 保证升级前的状态文件仍可用，且比较基准统一到 UTC。
+        // FD-19: parse a timestamp. The new format is UTC (trailing Z); legacy "yyyy-MM-dd HH:mm:ss" values are
+        // interpreted as local time and converted, so pre-upgrade state files keep working with a single UTC baseline.
+        internal static DateTime ParseStamp(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return DateTime.MinValue;
+            string s = text.Trim();
+            DateTime parsed;
+            if (s.EndsWith("Z", StringComparison.Ordinal))
+            {
+                if (DateTime.TryParse(s.TrimEnd('Z'), CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed))
+                    return DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
+            }
+            if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed))
+            {
+                if (s.Length == 19) return DateTime.SpecifyKind(parsed, DateTimeKind.Local).ToUniversalTime();
+                return DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
+            }
+            return DateTime.MinValue;
+        }
         internal static string PathFor(string stateDir, string volumeId)
         {
             return Path.Combine(stateDir, volumeId + ".state.json");
@@ -114,7 +141,9 @@ namespace FastDiskInfo
         // atomic save: write a temp file then replace; File.Replace may be denied by the sandbox ACL, so degrade step by step
         internal void Save(string path)
         {
-            UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            // FD-19：时间一律用 UTC + ISO-8601（Z 后缀），避免与心跳的 UTC 混用、避免 DST/改表造成判活偏差
+            // FD-19: timestamps are UTC ISO-8601 (Z suffix) so they never mix with the heartbeat clock or DST changes
+            UpdatedAt = NowUtcIso();
             var sb = new StringBuilder();
             sb.Append("{\n");
             sb.Append("  \"version\": 1,\n");
@@ -125,6 +154,7 @@ namespace FastDiskInfo
             sb.Append("  \"scanState\": ").Append(Json.Quote(ScanState)).Append(",\n");
             sb.Append("  \"startedAt\": ").Append(Json.Quote(StartedAt)).Append(",\n");
             sb.Append("  \"updatedAt\": ").Append(Json.Quote(UpdatedAt)).Append(",\n");
+            sb.Append("  \"timeZone\": \"UTC\",\n");
             sb.Append("  \"lastError\": ").Append(Json.Quote(LastError)).Append(",\n");
             sb.Append("  \"fingerprint\": ").Append(Json.Quote(Fingerprint)).Append(",\n");
             sb.Append("  \"files\": ").Append(Counters.Files.ToString(CultureInfo.InvariantCulture)).Append(",\n");
@@ -346,11 +376,29 @@ namespace FastDiskInfo
                             }
                         }
                         break;
-                    default: sb.Append(n); break;
+                    // FD-14：非法转义不能静默吞掉反斜杠（否则 "a\d87\data" 会变成 "ad87data"）。
+                    // 这里按标准规范「保留原文」——把反斜杠与其后的字符一起写回，并在前几次告警。
+                    // FD-14: never silently swallow the backslash of an invalid escape (which turned "a\d87\data"
+                    // into "ad87data"); keep the original text and warn for the first few occurrences.
+                    default:
+                        sb.Append('\\').Append(n);
+                        if (IllegalEscapes < 5)
+                        {
+                            Log.Warn("[json] 非法转义序列 kept as-is: '" + '\\' + n + "' / invalid escape sequence kept literally");
+                        }
+                        else if (IllegalEscapes == 5)
+                        {
+                            Log.Warn("[json] 非法转义过多，后续不再逐条告警 / too many invalid escapes, further ones are counted only");
+                        }
+                        IllegalEscapes++;
+                        break;
                 }
             }
             return sb.ToString();
         }
+
+        // FD-14：非法转义计数（只用于告警节流）/ FD-14: invalid escape counter, used to throttle warnings
+        internal static int IllegalEscapes;
 
         // 取出字符串键值 / read a string value
         internal static string GetString(string json, string key, string fallback)

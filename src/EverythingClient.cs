@@ -274,7 +274,19 @@ namespace FastDiskInfo
             try
             {
                 int p = 0;
-                Marshal.WriteInt32(buf, p, (int)_replyWnd.ToInt64()); p += 4;          // reply_hwnd
+                // FD-20：实测结论——把 reply_hwnd 改成 8 字节（IntPtr）后 Everything 1.5 不再应答（totitems=0），
+                // 说明该字段在协议里就是 32 位 DWORD（Windows 用户态句柄本身也只在低 32 位有意义）。
+                // 因此保持 DWORD 布局，但**绝不静默截断**：超出 32 位就报错，而不是悄悄写一个错值。
+                // FD-20: measured — widening reply_hwnd to 8 bytes (IntPtr) makes Everything 1.5 stop answering
+                // (totitems=0), so the field is a 32-bit DWORD in the wire protocol. The layout stays, but an
+                // out-of-range handle now fails loudly instead of being silently truncated.
+                long hwndValue = _replyWnd.ToInt64();
+                if (hwndValue < 0 || hwndValue > uint.MaxValue)
+                {
+                    throw new InvalidOperationException("reply hwnd 超出协议字段范围 / reply hwnd exceeds the 32-bit protocol field: 0x" +
+                        hwndValue.ToString("X", System.Globalization.CultureInfo.InvariantCulture));
+                }
+                Marshal.WriteInt32(buf, p, unchecked((int)(uint)hwndValue)); p += 4;   // reply_hwnd
                 Marshal.WriteInt32(buf, p, REPLY_MESSAGE_ID); p += 4;                  // reply_copydata_message
                 Marshal.WriteInt32(buf, p, unchecked((int)searchFlags)); p += 4;       // search_flags
                 Marshal.WriteInt32(buf, p, unchecked((int)offset)); p += 4;            // offset
