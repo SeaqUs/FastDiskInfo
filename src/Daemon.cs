@@ -28,6 +28,8 @@ namespace FastDiskInfo
         internal int PollSecs = 15;
         internal int HeartbeatSecs = 10;
         internal int DebounceSecs = 60;
+        // 测试钩子：子进程僵死判定阈值（秒），0 = 使用默认 45 分钟 / test hook: stuck-child threshold in seconds
+        internal int ChildStuckSeconds = 0;
         internal bool StartupScan = true;
         internal int StartupDelaySecs = 20;                   // 等虚拟盘（CloudDrive 等）挂载完成 / wait for virtual volumes to mount
         internal bool EnableWmi = true;
@@ -84,6 +86,13 @@ namespace FastDiskInfo
         internal static int Run(DaemonOptions opt)
         {
             s_opt = opt;
+            if (opt.ChildStuckSeconds > 0)
+            {
+                // 测试钩子同时缩短「状态停滞」阈值，便于用几秒钟验证回收逻辑
+                // the test hook shortens the stale-state threshold too, so reaping can be verified within seconds
+                ChildStuckAfter = TimeSpan.FromSeconds(opt.ChildStuckSeconds);
+                ChildStateStaleAfter = TimeSpan.FromSeconds(Math.Min(opt.ChildStuckSeconds, 5));
+            }
             s_stateDir = Path.Combine(opt.OutRoot, "_state");
             if (!Directory.Exists(s_stateDir)) Directory.CreateDirectory(s_stateDir);
 
@@ -203,6 +212,7 @@ namespace FastDiskInfo
                     PumpQueue();
 
                     // 3) 回收已结束的子进程 / reap finished children
+                    KillStuckChildren();
                     ReapChildren();
 
                     // 4) 心跳 / heartbeat
@@ -394,6 +404,11 @@ namespace FastDiskInfo
                     (st.ScanState == "partial" || st.ScanState == "interrupted" || st.ScanState == "running"))
                 {
                     args.Add("--resume");
+                    // R2-06：续跑必须带上状态里记录的子树，否则子进程会用整卷根重算相对路径
+                    // R2-06: a resumed run must carry the subtree recorded in the state, otherwise the child would
+                    // recompute relative paths from the volume root and mix two baselines into one inventory
+                    if (!string.IsNullOrEmpty(st.Subtree)) args.Add("--subtree");
+                    if (!string.IsNullOrEmpty(st.Subtree)) args.Add(st.Subtree);
                 }
 
                 var psi = new ProcessStartInfo();
@@ -423,6 +438,64 @@ namespace FastDiskInfo
                 Log.Error("[spawn] " + drive + " 子进程启动失败 / cannot start child: " + ex.GetType().Name + ": " + ex.Message);
                 rt.LastHandledUtc = DateTime.UtcNow;
                 return false;
+            }
+        }
+
+        // R2-04：子进程卡死不退出时的兜底。直枚举走到断线的网络盘、Everything 底层阻塞都可能挂住，
+        // 挂住时 HasExited 永远为 false，该卷就再也不被调度（状态永久 running）。这里按「运行时长 + 状态停滞」双条件判僵死。
+        // R2-04: a hung child never reports HasExited, so the volume would never be scheduled again (state stuck at
+        // running forever). Both a long run time and a stale state file are required before it is treated as hung.
+        // 可用 --child-stuck-seconds 覆盖（测试钩子）/ overridable via --child-stuck-seconds (test hook)
+        private static TimeSpan ChildStuckAfter = TimeSpan.FromMinutes(45);
+        private static TimeSpan ChildStateStaleAfter = TimeSpan.FromMinutes(10);
+
+        private static void KillStuckChildren()
+        {
+            foreach (var pair in s_runtime)
+            {
+                DriveRuntime rt = pair.Value;
+                if (rt.Child == null || rt.Child.HasExited) continue;
+                if (rt.LastScanStartUtc == DateTime.MinValue) continue;
+
+                TimeSpan alive = DateTime.UtcNow - rt.LastScanStartUtc;
+                if (alive < ChildStuckAfter) continue;
+
+                ScanStateFile st = LoadState(pair.Key);
+                DateTime updatedUtc = st == null ? DateTime.MinValue : ScanStateFile.ParseStamp(st.UpdatedAt);
+                bool stale = updatedUtc == DateTime.MinValue || (DateTime.UtcNow - updatedUtc) > ChildStateStaleAfter;
+                if (!stale) continue;
+
+                Log.Error(string.Format(CultureInfo.InvariantCulture,
+                    "[reap] {0} 子进程已运行 {1:F0} 分钟且状态停滞，判定僵死并终止 / child stuck for {1:F0} minutes with a stale state, killing it",
+                    pair.Key, alive.TotalMinutes));
+
+                try { rt.Child.Kill(); } catch (Exception ex)
+                {
+                    Log.Warn("[reap] 终止子进程失败 / cannot kill the child: " + ex.GetType().Name + ": " + ex.Message);
+                }
+                try
+                {
+                    if (!rt.Child.WaitForExit(10000))
+                    {
+                        Log.Warn("[reap] 子进程 10 秒内未退出 / the child did not exit within 10 seconds");
+                    }
+                }
+                catch { }
+
+                // 状态改写为 interrupted 并重新入队，让下一轮重新调度
+                // mark the state interrupted and queue the volume again so the next round reschedules it
+                if (st != null)
+                {
+                    st.ScanState = "interrupted";
+                    st.LastError = "child process was killed after " + (int)alive.TotalMinutes + " minutes without progress";
+                    try { st.Save(ScanStateFile.PathFor(s_stateDir, pair.Key.Substring(0, 1).ToUpperInvariant())); } catch { }
+                }
+                rt.LastResult = "killed (stuck)";
+                if (!s_queue.Contains(pair.Key)) s_queue.Add(pair.Key);
+                try { rt.Child.Dispose(); } catch { }
+                rt.Child = null;
+                rt.DeferCount = 0;
+                rt.DeferUntil = DateTime.MinValue;
             }
         }
 

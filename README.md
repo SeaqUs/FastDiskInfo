@@ -15,13 +15,13 @@ There is no .NET SDK on the machine; the build uses the bundled `csc.exe` with z
 
 ```powershell
 $src = "C:\deepseekHarness_projects\FastDiskInfo\src"
+$bin = "C:\deepseekHarness_projects\FastDiskInfo\bin"
+# 用通配收集源文件，避免手工清单与代码漂移（R2-11 教训：曾漏掉 ScanLock.cs 导致照抄必失败）
+# glob the sources so the list can never drift from the code again (R2-11: a missing ScanLock.cs broke the build)
+$files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" `
     /nologo /platform:x64 /optimize+ /warn:4 /target:exe /r:System.Management.dll `
-    /out:"C:\deepseekHarness_projects\FastDiskInfo\bin\FastDiskInfo.exe" `
-    "$src\Log.cs" "$src\Args.cs" "$src\EverythingClient.cs" "$src\DirectEnumerator.cs" `
-    "$src\ScanState.cs" "$src\ScanTask.cs" "$src\EngineSelector.cs" "$src\Rules.cs" `
-    "$src\Render.cs" "$src\LinkCheck.cs" "$src\VolumeWatch.cs" "$src\Heartbeat.cs" `
-    "$src\Daemon.cs" "$src\Program.cs"
+    /out:"$bin\FastDiskInfo.exe" $files
 ```
 
 预期输出：`0 警告 0 错误`，产物 `bin\FastDiskInfo.exe`。

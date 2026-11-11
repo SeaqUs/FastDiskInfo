@@ -113,6 +113,57 @@ namespace FastDiskInfo
                 ScanStateFile loaded = ScanStateFile.Load(statePath);
                 if (loaded != null && File.Exists(journalPath))
                 {
+                    // R2-06：续跑必须用「状态里记录的子树」重建扫描根。守护 spawn 时不会重复传 --subtree，
+                    // 若这里用本次参数重算，清单里会混进两套相对路径，渲染出 `..` 幽灵层级。
+                    // R2-06: a resumed run must rebuild the scan root from the subtree recorded in the state file.
+                    // The daemon does not repeat --subtree when spawning, so recomputing from this run's arguments
+                    // would mix two relative-path baselines into one inventory and render phantom ".." levels.
+                    string recordedSubtree = loaded.Subtree == null ? string.Empty : loaded.Subtree.Trim();
+                    if (!string.IsNullOrEmpty(recordedSubtree))
+                    {
+                        string fromState = Path.Combine(root, recordedSubtree);
+                        if (!string.Equals(Path.GetFullPath(fromState), Path.GetFullPath(scanRoot), StringComparison.OrdinalIgnoreCase))
+                        {
+                            Log.Error("[resume] 子树不一致：状态里是 '" + recordedSubtree + "'，本次是 '" + opt.Subtree +
+                                      "'，拒绝续跑并标记为 interrupted / subtree mismatch, refusing to resume");
+                            loaded.ScanState = "interrupted";
+                            loaded.LastError = "resume refused: subtree mismatch between the state file and the command line";
+                            try { loaded.Save(statePath); } catch { }
+                            result.ScanState = "interrupted";
+                            result.ExitCode = 16;
+                            return result;
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(opt.Subtree))
+                    {
+                        Log.Error("[resume] 状态记录的整卷扫描却给了 --subtree '" + opt.Subtree + "'，拒绝续跑 / refusing to resume");
+                        loaded.ScanState = "interrupted";
+                        loaded.LastError = "resume refused: subtree given for a whole-volume scan";
+                        try { loaded.Save(statePath); } catch { }
+                        result.ScanState = "interrupted";
+                        result.ExitCode = 16;
+                        return result;
+                    }
+
+                    // R2-12：续跑要接住守护传入的新指纹；换了盘则拒绝沿用旧队列
+                    // R2-12: keep the fingerprint the daemon passes in; a changed volume must not reuse the old queue
+                    if (!string.IsNullOrEmpty(opt.Fingerprint))
+                    {
+                        if (!string.IsNullOrEmpty(loaded.Fingerprint) &&
+                            !string.Equals(loaded.Fingerprint, opt.Fingerprint, StringComparison.Ordinal))
+                        {
+                            Log.Error("[resume] 卷指纹变化（'" + loaded.Fingerprint + "' -> '" + opt.Fingerprint +
+                                      "'），拒绝续跑 / volume fingerprint changed, refusing to resume");
+                            loaded.ScanState = "interrupted";
+                            loaded.LastError = "resume refused: volume fingerprint changed";
+                            try { loaded.Save(statePath); } catch { }
+                            result.ScanState = "interrupted";
+                            result.ExitCode = 16;
+                            return result;
+                        }
+                        loaded.Fingerprint = opt.Fingerprint;
+                    }
+
                     resuming = true;
                     state = loaded;
                     if (string.IsNullOrEmpty(state.StartedAt))
@@ -391,6 +442,23 @@ namespace FastDiskInfo
 
                 state.ScanState = (stopRequested || stack.Count > 0 || rootGone) ? "partial" : "complete";
                 if (rootGone) state.ScanState = "interrupted";
+
+                // R2-13：0 条目或错误率过高都不能算完成，否则守护永久跳过该卷（读卡器无介质、网盘半断线都是这种形态）
+                // R2-13: an empty result or a high error rate must never count as complete, otherwise the daemon would skip
+                // the volume forever (an empty card reader or a half-dropped network share look exactly like this)
+                long totalEntries = counters.Files + counters.Folders;
+                if (totalEntries == 0 && !rootGone)
+                {
+                    state.ScanState = "partial";
+                    state.LastError = "scan produced 0 entries (volume empty, unreadable or not ready)";
+                    Log.Error("[scan] 扫描到 0 个条目，判为 partial 而不是 complete / zero entries, marking partial instead of complete");
+                }
+                if (counters.ErrorDirs > 0 && dirsDone > 0 && counters.ErrorDirs * 10 >= dirsDone)
+                {
+                    state.ScanState = "interrupted";
+                    state.LastError = "too many enumeration errors: " + counters.ErrorDirs + " of " + dirsDone + " directories failed";
+                    Log.Error("[scan] 枚举错误过多（" + counters.ErrorDirs + "/" + dirsDone + "），判为 interrupted / too many errors, marking interrupted");
+                }
                 state.Save(statePath);
 
                 result.Counters = counters;

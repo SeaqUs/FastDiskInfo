@@ -60,13 +60,17 @@ namespace FastDiskInfo
 
         // ---- 批次 3：渲染与规则 / batch 3: rendering and rules ----
         internal string RulesPath = null;      // --rules 显式规则文件 / explicit rules file
-        internal bool RenderAfterScan = true;  // --no-render 关闭扫描后自动渲染 / disable rendering after a scan
+        internal bool RenderAfterScan = true;
+        // R2-01：人工确认后才允许「清单不可信也渲染」/ only an explicit confirmation may render with an untrusted inventory
+        internal bool ForceRender = false;  // --no-render 关闭扫描后自动渲染 / disable rendering after a scan
 
         // ---- 批次 4：守护 / batch 4: daemon ----
         internal List<string> Include = new List<string>();
         internal int PollSecs = 15;
         internal int HeartbeatSecs = 10;
         internal int DebounceSecs = 60;
+        // 测试钩子：子进程僵死判定阈值（秒），0 = 使用默认 45 分钟 / test hook: stuck-child threshold in seconds
+        internal int ChildStuckSeconds = 0;
         internal int StartupDelaySecs = 20;
         internal bool StartupScan = true;
         internal bool EnableWmi = true;
@@ -341,6 +345,17 @@ namespace FastDiskInfo
                     o.HeartbeatSecs = n;
                     continue;
                 }
+                if (string.Equals(key, "--child-stuck-seconds", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 0 || n > 86400)
+                    {
+                        o.ParseError = "--child-stuck-seconds 需要 0..86400 的整数"; return o;
+                    }
+                    o.ChildStuckSeconds = n;
+                    continue;
+                }
                 if (string.Equals(key, "--debounce-secs", StringComparison.OrdinalIgnoreCase))
                 {
                     string v = NextValue(args, ref i);
@@ -384,7 +399,11 @@ namespace FastDiskInfo
                     o.RulesPath = v;
                     continue;
                 }
-                if (string.Equals(key, "--no-render", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(key, "--force-render", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.ForceRender = true;
+                    continue;
+                }                if (string.Equals(key, "--no-render", StringComparison.OrdinalIgnoreCase))
                 {
                     o.RenderAfterScan = false;
                     continue;
