@@ -44,18 +44,18 @@
 
 | 编号 | 严重度 | 标题（一句话） | 位置（快照行号） | 现状 |
 | --- | --- | --- | --- | --- |
-| FD-01 | 严重 | Everything 引擎卷永远不产出清单，渲染不出任何笔记，却被标记 complete 而不再重扫 | Program.cs 454-586 / 591-616 | 仍存在 |
-| FD-02 | 高 | 笔记名 4 位 FNV 哈希碰撞 -> 两篇笔记同名、后者覆盖前者，静默丢数据，`--verify-links` 检测不出 | Render.cs 113-124 / 271-284 | 仍存在 |
-| FD-03 | 高 | 状态文件被截断（仍以 `{` 开头）时被静默当成有效 -> `--resume` 直接收尾为 `complete`、计数全 0、退出码 0 | ScanState.cs 71-95 + ScanTask.cs 111-153 / 353-361 | 修复不完整 |
-| FD-04 | 高 | WMI 回调线程与主循环共享 `s_runtime`/`s_queue` 且无锁 -> 守护可能因 `InvalidOperationException` 直接退出 | Daemon.cs 98 / 216-261 / 360-389 / 441-451 | 仍存在 |
-| FD-05 | 高 | `--resume` 续跑路径下「pending=0」被当成成功收尾，配合 FD-03 形成「什么都没扫却 complete」 | ScanTask.cs 149-151 / 353-361 | 仍存在 |
-| FD-06 | 中 | 队列条目在「state=running 且 300 s 内有更新」分支被直接丢弃，永不重排 -> 卷可能永久停在 running | Daemon.cs 281-295 | 仍存在 |
-| FD-07 | 中 | 嵌套 `except` 规则（如 `C:\Windows\WinSxS -> skip`）**永远不会生效**：祖先降级即短路，子节点不再判定 | Render.cs 224-248（ApplyRulesAndAggregate）；rules.default.json 11-14 / 34-39 | 仍存在 |
-| FD-08 | 中 | Everything 引擎无断点续跑，29 分钟的全量拉取被任何中断打回原点；且 offset 分页在索引变动时会漏/重 | Program.cs 454-560 | 仍存在 |
-| FD-09 | 中 | `--subtree` 在 Everything 引擎下被完全忽略（实测扫了全卷 12.8 万条），跨引擎语义不一致 | EngineSelector.cs 31-101；Program.cs 448 | 仍存在 |
-| FD-10 | 中 | 多卷并发渲染时 `_全部存储设备.md` 是「读-改-写」，会丢条目；换卷标后旧条目永久残留 | Render.cs 577-622 | 仍存在 |
-| FD-11 | 中 | `--verify-links` 存在盲区：同名笔记互相覆盖、跨卷同名笔记 first-wins，都会判成「全部可解析」 | LinkCheck.cs 37-44 | 仍存在 |
-| FD-12 | 中 | 目录/卷在扫描中途消失被吞成「空目录、零错误」-> 扫描可能以 `complete` 收尾而实际缺内容 | DirectEnumerator.cs 101-127 | 静态确证（动态未复现，见 4.2） |
+| FD-01 | 严重 | Everything 引擎卷永远不产出清单，渲染不出任何笔记，却被标记 complete 而不再重扫 | Program.cs 454-586 / 591-616 | 已修（4cbf76b） |
+| FD-02 | 高 | 笔记名 4 位 FNV 哈希碰撞 -> 两篇笔记同名、后者覆盖前者，静默丢数据，`--verify-links` 检测不出 | Render.cs 113-124 / 271-284 | 已修（4cbf76b） |
+| FD-03 | 高 | 状态文件被截断（仍以 `{` 开头）时被静默当成有效 -> `--resume` 直接收尾为 `complete`、计数全 0、退出码 0 | ScanState.cs 71-95 + ScanTask.cs 111-153 / 353-361 | 已修（4cbf76b） |
+| FD-04 | 高 | WMI 回调线程与主循环共享 `s_runtime`/`s_queue` 且无锁 -> 守护可能因 `InvalidOperationException` 直接退出 | Daemon.cs 98 / 216-261 / 360-389 / 441-451 | 已修（4cbf76b） |
+| FD-05 | 高 | `--resume` 续跑路径下「pending=0」被当成成功收尾，配合 FD-03 形成「什么都没扫却 complete」 | ScanTask.cs 149-151 / 353-361 | 已修（4cbf76b） |
+| FD-06 | 中 | 队列条目在「state=running 且 300 s 内有更新」分支被直接丢弃，永不重排 -> 卷可能永久停在 running | Daemon.cs 281-295 | 已修（5dc6691） |
+| FD-07 | 中 | 嵌套 `except` 规则（如 `C:\Windows\WinSxS -> skip`）**永远不会生效**：祖先降级即短路，子节点不再判定 | Render.cs 224-248（ApplyRulesAndAggregate）；rules.default.json 11-14 / 34-39 | 已修（4cbf76b） |
+| FD-08 | 中 | Everything 引擎无断点续跑，29 分钟的全量拉取被任何中断打回原点；且 offset 分页在索引变动时会漏/重 | Program.cs 454-560 | 已修（5dc6691，续跑按清单行数锚定，属 estimate） |
+| FD-09 | 中 | `--subtree` 在 Everything 引擎下被完全忽略（实测扫了全卷 12.8 万条），跨引擎语义不一致 | EngineSelector.cs 31-101；Program.cs 448 | 已修（5dc6691，带 --subtree 强制直枚举） |
+| FD-10 | 中 | 多卷并发渲染时 `_全部存储设备.md` 是「读-改-写」，会丢条目；换卷标后旧条目永久残留 | Render.cs 577-622 | 已修（5dc6691） |
+| FD-11 | 中 | `--verify-links` 存在盲区：同名笔记互相覆盖、跨卷同名笔记 first-wins，都会判成「全部可解析」 | LinkCheck.cs 37-44 | 已修（5dc6691） |
+| FD-12 | 中 | 目录/卷在扫描中途消失被吞成「空目录、零错误」-> 扫描可能以 `complete` 收尾而实际缺内容 | DirectEnumerator.cs 101-127 | 已修（5dc6691，PATH_NOT_FOUND 计入 errorDirs + 扫描根消失即 interrupted） |
 | FD-13 | 低 | 绝对路径 `--subtree` 被接受：给 `E:` 扫描却记录了 `C:\...` 的树，卷标签与内容不符 | ScanTask.cs 65-76 | 仍存在 |
 | FD-14 | 低 | 自制 JSON 解析对**非法转义**静默容忍（`a\d87\data` -> `ad87data`），损坏数据被当合法数据 | ScanState.cs 306-337 | 仍存在 |
 | FD-15 | 低 | 子进程参数拼接未转义引号（`JoinArgs` + `ProcessStartInfo.Arguments` 单字符串） | Daemon.cs 392-402 / 330-336 | 仍存在 |
@@ -65,7 +65,8 @@
 | FD-19 | 低 | `updatedAt` 用本地时间、心跳用 UTC，混用；DST/改表会造成 300 s 判活偏差 | ScanState.cs 101；Daemon.cs 286 | 仍存在 |
 | FD-20 | 低 | `reply_hwnd` 以 `Int32` 写入 4 字节，64 位 HWND 理论可截断（当前实测 HWND 均小于 2^32） | EverythingClient.cs 277 | 仍存在（实测未触发） |
 
-> 已在此次审计过程中由并发会话修好的两项（不作为待办，只做确认，见第六节）：五行渲染的「深层段落重复」已改对；`--render` 缺清单时会 fail-loud。
+> 修复进度：FD-01~FD-12 已全部修复（4cbf76b 修 P0 五项 + 5dc6691 修批次 2A 六项）；FD-13~FD-20 低危项未处理。
+> 原先由并发会话修好的两项（不作为待办，只做确认，见第六节）：五行渲染的「深层段落重复」已改对；`--render` 缺清单时会 fail-loud。
 
 ---
 
