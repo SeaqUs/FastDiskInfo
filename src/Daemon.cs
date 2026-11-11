@@ -458,14 +458,45 @@ namespace FastDiskInfo
         }
 
         // ---- 辅助 / helpers ----
+        // FD-15：按 Windows 命令行规则给每个参数加引号（反斜杠只在引号前需要成对转义），
+        // 避免输出根/规则路径里出现空格或引号时参数被截断、或被子进程解析成别的选项
+        // FD-15: quote every argument following the Windows command line rules, so spaces or quotes in the output root
+        // or rules path can never truncate an argument or turn into a different option
+        internal static string QuoteArg(string value)
+        {
+            if (value == null) return "\"\"";
+            var sb = new System.Text.StringBuilder(value.Length + 2);
+            sb.Append('"');
+            int backslashes = 0;
+            foreach (char c in value)
+            {
+                if (c == '\\') { backslashes++; continue; }
+                if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                    continue;
+                }
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(c);
+            }
+            if (backslashes > 0) sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
         private static string JoinArgs(List<string> args)
         {
             var sb = new System.Text.StringBuilder();
             foreach (string a in args)
             {
                 if (sb.Length > 0) sb.Append(' ');
-                if (a.IndexOf(' ') >= 0) sb.Append('"').Append(a).Append('"');
-                else sb.Append(a);
+                sb.Append(QuoteArg(a));
             }
             return sb.ToString();
         }

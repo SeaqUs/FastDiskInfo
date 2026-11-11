@@ -276,3 +276,37 @@
 - **FD-20**：把 `reply_hwnd` 临时改成 8 字节 IntPtr 后 `--selftest` → `totitems=0`（Everything 不再应答、退出码 1）；回退 32 位并加越界抛错后 → `totitems=2428438`、自检通过。**结论：协议字段是 32 位，报告里的「理论截断」不可用扩容解决，改为显式失败。**
 - **FD-18**：`--once E: --child` → `参数错误 / argument error: 无法识别的参数 / unknown option: --child` + 退出码 64。
 - **回归**：编译 0 警告；`--selftest` OK（totitems=2428438）；`--once E:` 43 篇笔记 / 6 降级 / 5 跳过；`--verify-links` 94382/94382 可解析、dangling=0、反链 41229/41229、mapping_mismatch=0。
+## 2026-11-12 00:00-00:35 批次 3（折叠方案 A + 命名方案 2 + FD-13/15/17）
+
+管理员决定：折叠方案 A、命名方案 2，做完再全盘复查与部署。
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 00:02 | 折叠 A | `AssignNoteNames` 只给「FULL 且真实深度 1..5」的节点命名；SUMMARY/SKIP 及其继承子树一律不建笔记 | `src\Render.cs` | 重写 ~45 行 |
+| 00:04 | 折叠 A | `WriteNotes` 重写：父链接取「最近的非折叠祖先」；新增「层级」行（真实路径深度）；子目录区把折叠子目录写成一行汇总（`· SUMMARY · 已折叠`） | `src\Render.cs` | 重写 ~90 行 |
+| 00:06 | 折叠 A | 新 `AppendFoldedSections`：所有没有笔记的子孙（第 6 层及更深 + 折叠目录下的内容）按真实相对路径写成 `### 深层：…` 段落 | `src\Render.cs` | +75 行 |
+| 00:09 | 折叠 A | 新 `AppendHangingNotes`（递归）：折叠目录下更深处成篇的笔记在父笔记与总索引里给出链接，保证可达 | `src\Render.cs` | +30 行 |
+| 00:03 | 命名 2 | 笔记名改 `<卷标识>_L<层>_<清洗名>`（冲突再加 `_<hash4>` / `_2`），总索引/映射表/双链同步 | `src\Render.cs` | 见上 |
+| 00:08 | 命名 2 | `IsGeneratedNoteName` 同时识别新格式（含 `_L<数字>_`）与旧格式，保证改名后能清理旧文件 | `src\LinkCheck.cs` | +12 行 |
+| 00:16 | 修正 | 校验器只排除「本卷总索引」，不再把真实目录 `index` 生成的笔记（`C_OS_L5_index`）当成索引漏算 | `src\LinkCheck.cs` | +3 行 |
+| 00:28 | 修正 | 歧义统计只针对生成的笔记名；全局入口 `_全部存储设备.md` 每个输出根一份，不算歧义 | `src\LinkCheck.cs` | +3 行 |
+| 00:19 | FD-17 | 标题行也转义方括号（`# <目录名>`），避免目录名里的 `[ ]` 变成链接 | `src\Render.cs` | +2 行 |
+| 00:20 | FD-13 | `--subtree` 拒绝绝对路径（含盘符），报错退出码 64，不再让 `Path.Combine` 丢掉盘根 | `src\Args.cs` | +10 行 |
+| 00:21 | FD-15 | 新增 `QuoteArg` 按 Windows 规则转义（含反斜杠成对规则），`JoinArgs` 全部改用带引号形式 | `src\Daemon.cs` | +30 行 |
+
+### 批次 3 验收实测
+
+1. **笔记数（12 万条 C 盘样本，同一份清单）**：改前 **38,271 篇**（38272 个 .md 含索引）→ 改后 **2,205 篇**（2206 个 .md）。清理旧命名文件 38,271 个。
+2. **「只有已跳过一句」的笔记**：改前 `grep '已跳过：本目录按规则不展开'` 命中 **29,384** 篇 → 改后 **0** 篇。
+3. **五层边界（8 层链 chain\a..g）**：只生成 `C_OS_L1_chain` … `C_OS_L5_d`；`C_OS_L5_d.md` 内含
+   `### 深层：e`（层级 第 6 层）、`### 深层：e\f`（第 7 层）、`### 深层：e\f\g`（第 8 层），各自带文件表与真实完整路径。
+4. **tmp.txt 反例**：`C_OS_L2_Desktop.md` 的「## 文件」表照常列出 `cache.log` / `logs.docx` / `tmp.txt`，而 `tmp/` 只作为 `- tmp/ （文件 1 个…） · SUMMARY · 已折叠，明细见下` 一行出现，其内容在「折叠与深层明细」段落里。
+5. **跨卷同名的命名证据**：同一份清单分别按 `C_OS` / `E_exFAT` / `U_P123` 三个卷标识渲染，同名目录 `Android` 得到
+   `C_OS_L1_Android.md` / `E_exFAT_L1_Android.md` / `U_P123_L1_Android.md`，三卷并存时 `ambiguous=0`。
+6. **校验**：三卷根 `files=2282 links_total=7196 links_resolved=7196 dangling=0 backlink 2277/2277 ambiguous=0 mapping_mismatch=0 missing_notes=0`；
+   清理后根目录 `files=2244 links_total=6907 links_resolved=6907 dangling=0 backlink 2240/2240 ambiguous=0 mapping_mismatch=0`。
+7. **折叠目录下 FULL 子目录（显式例外）**：规则 `Top -> summary` + `except Top\cache -> full` 时，`Top` 不建笔记，
+   `C_OS_L2_cache` / `C_OS_L3_mid2` / `C_OS_L3_sub1` / `C_OS_L4_sub2` 各自成篇，`上级：[[C_OS_index]]`（最近非折叠祖先），
+   并在总索引 `- Top/ … · SUMMARY · 已折叠` 行下面以 `- 子笔记：[[C_OS_L2_cache]]` 形式给出链接。
+8. **回归**：编译 0 警告；`--selftest` OK；`--once E:` 37 篇笔记 / 6 降级 / 5 跳过（改前 43 篇，减少的 6 篇正是被折叠的降级目录）；`--verify-links` 全绿。
+9. **FD-13**：`--subtree C:\Windows` → `参数错误：--subtree 必须是相对盘根的路径…` + 退出码 64；`--subtree Android` 正常。
