@@ -103,9 +103,18 @@ namespace FastDiskInfo
                 int err = Marshal.GetLastWin32Error();
                 // 空目录或路径不存在都按「零条目」处理，由调用方决定是否记为错误
                 // empty directories and missing paths both yield zero entries; the caller decides whether to count an error
-                if (err == ERROR_NO_MORE_FILES || err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                // FD-12：空目录（NO_MORE_FILES / FILE_NOT_FOUND）是正常的零条目；但 PATH_NOT_FOUND 意味着
+                // 路径上的某一级已经不存在（扫描途中被拔盘/断线/删除），必须作为错误上报，否则会被吞成「空目录、零错误」。
+                // FD-12: an empty directory (NO_MORE_FILES / FILE_NOT_FOUND) is a normal zero-entry result, but
+                // PATH_NOT_FOUND means a path component vanished (unplugged, dropped or deleted mid-scan) and must be reported.
+                if (err == ERROR_NO_MORE_FILES || err == ERROR_FILE_NOT_FOUND)
                 {
                     win32Error = 0;
+                    return 0;
+                }
+                if (err == ERROR_PATH_NOT_FOUND)
+                {
+                    win32Error = err;
                     return 0;
                 }
                 // 超长路径失败时用 \\?\ 前缀重试一次 / one retry with the long-path prefix when the name was too long

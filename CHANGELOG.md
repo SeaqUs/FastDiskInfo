@@ -230,5 +230,28 @@
 - **FD-05**：伪造 `journalBytes=500` + 空队列 → `[resume] 无可续跑依据（done_dirs=0 counters=0 journal_len=3 committed=500），拒绝按成功收尾` + **退出码 16** + `scanState=interrupted`。
 - **FD-07**：规则 `prefix <root>\Android -> summary` + `except prefix <root>\Android\data -> skip` → `L2_data` 笔记 `模式：SKIP（规则：prefix ...\Android\data）`，`skipped=2`（修复前恒为 SUMMARY/skipped=0）。
 - **回归**：编译 0 警告；`--version` / `--selftest` OK（Everything available、C: totitems=2424465）；`--once E:` 43 篇笔记 6 降级 5 跳过；`--verify-links` **85859/85859 可解析、dangling=0、反链 38337/38337**。
+## 2026-11-11 12:15-13:00 批次 2A（非渲染部分：FD-06/08/09/10/11/12）
 
+范围约定：本批**不改笔记折叠/层数结构**（管理员待拍板），只修非渲染结构类缺陷。
 
+| 时间 | 编号 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 12:20 | FD-11 | `--verify-links` 增加三类断言：映射表行数 vs 磁盘笔记数、映射内重名、映射声明但文件不存在；`byName` 改一对多并统计跨卷重名歧义 | `src\LinkCheck.cs` | +93 行 |
+| 12:22 | FD-11 | 输出新增 `ambiguous` / `mapping_mismatch` / `missing_notes` 三项并纳入判定 | `src\Program.cs` | +6 行 |
+| 12:30 | FD-10 | 全局入口改为「每卷片段文件 + 互斥内汇总重建 + 失效片段清理」，替掉读-改-写 | `src\Render.cs` | 替换 90 行 |
+| 12:26 | FD-06 | 队列「疑似有别的进程在扫」不再出队，改为退避重试（30/60/…最多 600 秒），累计 10 次判僵死并强制续跑 | `src\Daemon.cs` | +44 行 |
+| 12:24 | FD-12 | `PATH_NOT_FOUND` 不再并入「空目录」，计入 `errorDirs`；扫描收尾检测扫描根是否消失，消失即 `interrupted` + `lastError` | `src\DirectEnumerator.cs`、`src\ScanTask.cs` | +32 行 |
+| 12:31 | FD-09 | 带 `--subtree` 强制直枚举（Everything 无法表达子树约束），日志注明原因 | `src\EngineSelector.cs`、`src\Program.cs` | +14 行 |
+| 12:32 | FD-08 | Everything 分支用「清单行数」作 offset 锚点做续跑 + 每 60 秒落盘断点 + 续跑时累计计数 | `src\Program.cs` | +80 行 |
+
+### 批次 2A 验证证据
+
+- **FD-11 对照（关键）**：夹具 `out-test\fd11\Q_volume`（映射表 4 行、其中 `L3_b` 重复、磁盘只有 2 篇笔记）→ `dangling=0`（**旧口径会判通过**），新口径 `mapping_mismatch=2` + `MAPPING Q_volume: 映射表有 1 行重复名字` + `映射表 3 行，磁盘笔记 2 篇` → **FAILED / 退出码 1**。
+- **FD-10**：清空全局入口与片段后两卷并发渲染 → 片段 `C_OS.frag` / `E_exFAT.frag` 各一份，入口页两条都在（`[[C_OS_index]]` 12 个文件、`[[E_exFAT_index]]` 176 个文件 73.2 GB），无丢失；再造一个「卷目录已不存在」的旧片段 → `清理失效卷片段: 1`。
+- **FD-06**：造 `state=running` 且 2 秒前更新的状态 + 守护 `/queue` 入队 → 日志 `[queue] E: 有其它进程在扫（state=running, 2 秒前更新），保留在队列并退避 30 秒（第 1 次）`，卷**未出队**（旧代码此处 `RemoveAt` 永久丢弃）。
+- **FD-12**：`--slow-ms 120` 扫描 40 个子目录，2 秒后删掉扫描根 → `[WARN] 目录枚举失败 err=3 (路径不存在) 累计=29` + `[ERROR] 扫描根已不存在，判定为中断` → `state=interrupted files=12 folders=40 errors=29`（修复前会是 `complete` + `errors=0`）。
+- **FD-09**：`--once C: --subtree <dir>` → `[engine] drive=C: engine=direct reason='--subtree requires the direct engine (Everything cannot scope a subtree)'`，0.2 秒级完成（修复前扫全卷 12.8 万条 / 120 秒）。
+- **FD-08**：首跑 `--max-pages 3 --page 4000` → 清单 12000 行、`state=partial`；`--resume --max-pages 2` → 日志 `everything 续跑，从 offset=12000 继续（清单已有 12000 行）` → 清单 16000 行，计数累加（folders 4000 → 8000）而非归零。
+- **回归**：编译 0 警告；`--version` / `--selftest` OK；`--once E:` 43 篇笔记 6 降级 5 跳过；`--verify-links` 94370/94370 可解析、dangling=0、反链 41226/41226、mapping_mismatch=0。
+
+**未做（按协调方指令跳过）**：FD-13（`--subtree` 绝对路径语义）、FD-17（渲染转义，等折叠方案）、FD-18（死参数）、FD-14/15/16/19/20 低危项（不为它们额外花时间）。

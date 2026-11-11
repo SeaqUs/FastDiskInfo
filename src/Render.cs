@@ -51,6 +51,7 @@ namespace FastDiskInfo
         internal int DuplicateNoteNames;     // FD-02：出现重名即为失败 / any duplicate note name means failure
         internal int NoteNameCollisions;     // 命名时发生过撞名（已去重）的次数 / how many names needed deduplication
         internal int StaleNotesRemoved;      // 清理掉的上一轮遗留笔记数 / notes deleted because a previous run left them
+        internal int GlobalIndexVolumes;     // 全局索引里汇总到的卷数 / how many volumes the global index lists
         internal bool PostCheckFailed;       // 收尾自检失败（磁盘笔记数与统计不符）/ final self check failed
         internal string VolumeDir = string.Empty;
         internal string IndexPath = string.Empty;
@@ -662,35 +663,18 @@ namespace FastDiskInfo
         // 全局入口笔记 / the global entry note across volumes
         // 说明：多卷各自渲染时不能互相覆盖，因此按「卷」合并更新本文件
         // note: volumes are rendered independently, so this file is merged per volume instead of being overwritten
+        // FD-10：全局索引用「每卷一个片段文件 + 汇总重建」代替「读整文件 -> 删自己 -> 追加 -> 重写」。
+        // 旧写法有两个病：并发时后写者覆盖前者新增的行（lost update）；卷标一变，旧卷名那行没人清理，永久残留悬空链接。
+        // 新写法：本卷只写自己的片段（不影响别人），然后在互斥内把所有片段汇总成入口页，并清掉「卷目录已不存在」的片段。
+        // FD-10: the global index is now rebuilt from per-volume fragment files instead of read-modify-write.
+        // The old form lost concurrent updates and left stale rows after a volume label change; fragments make each
+        // volume independent, and the entry page is reduced inside the mutex with orphan fragments removed.
         private static void WriteGlobalIndex(string outRoot, string volumeTag, string volumeDirName,
             DirNode root, ScanStateFile state, RenderStats stats)
         {
             string path = Path.Combine(outRoot, "_全部存储设备.md");
             const string Heading = "## 设备清单";
-
-            var header = new StringBuilder();
-            header.Append("# 全部存储设备\n\n");
-            header.Append("本文件由 FastDiskInfo 生成：每个存储设备一篇总索引，索引结构为「总索引 → 第一层目录 → ... → 第五层目录」，第五层笔记收纳其自身与全部更深层内容。\n\n");
-
-            var lines = new List<string>();
-            if (File.Exists(path))
-            {
-                string existing = File.ReadAllText(path, Encoding.UTF8);
-                int marker = existing.IndexOf(Heading, StringComparison.Ordinal);
-                if (marker >= 0)
-                {
-                    int after = marker + Heading.Length;
-                    string tail = existing.Substring(after);
-                    foreach (string raw in tail.Split('\n'))
-                    {
-                        string line = raw.TrimEnd('\r');
-                        if (line.Trim().Length == 0) continue;
-                        // 丢弃当前卷的旧条目，其余卷保留 / drop the old entry of this volume, keep the others
-                        if (line.IndexOf("[[" + volumeTag + "_index]]", StringComparison.Ordinal) >= 0) continue;
-                        lines.Add(line.Trim());
-                    }
-                }
-            }
+            string fragmentDir = Path.Combine(outRoot, "_state", "volumes");
 
             string entry = string.Format(CultureInfo.InvariantCulture,
                 "- [[{0}_index]]  文件 {1} 个，{2}{3}",
@@ -698,16 +682,9 @@ namespace FastDiskInfo
                 root.AggFiles.ToString("N0", CultureInfo.InvariantCulture),
                 FormatSize(root.AggBytes),
                 state != null ? "，状态 " + state.ScanState : string.Empty);
-            lines.Add(entry);
-            lines.Sort(StringComparer.Ordinal);
 
-            var sb = new StringBuilder();
-            sb.Append(header);
-            sb.Append(Heading).Append("\n\n");
-            foreach (string l in lines) sb.Append(l).Append('\n');
-
-            // 全局索引是「多卷共享」的文件：两个卷同时渲染会互相覆盖，用命名互斥串行化写入
-            // the global index is shared across volumes: concurrent renders would lose entries, so serialize the write
+            int staleFragments = 0;
+            int volumeCount = 0;
             using (var indexMutex = new System.Threading.Mutex(false, @"Local\FastDiskInfo.GlobalIndex"))
             {
                 bool acquired = false;
@@ -719,10 +696,71 @@ namespace FastDiskInfo
                 {
                     acquired = true;
                 }
-                if (!acquired) Log.Warn("[render] 全局索引写入互斥超时，仍尝试写入 / global index mutex timed out, writing anyway");
+                if (!acquired) Log.Warn("[render] 全局索引互斥超时，仍继续 / global index mutex timed out, continuing anyway");
+
                 try
                 {
-                    File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+                    if (!Directory.Exists(fragmentDir)) Directory.CreateDirectory(fragmentDir);
+                    File.WriteAllText(Path.Combine(fragmentDir, volumeTag + ".frag"), entry + "\n", new UTF8Encoding(false));
+
+                    var lines = new List<string>();
+                    foreach (string frag in Directory.GetFiles(fragmentDir, "*.frag"))
+                    {
+                        string tag = Path.GetFileNameWithoutExtension(frag);
+                        // 卷目录不存在 = 该卷的笔记已不在（改了卷标或被删），片段与条目一起清理
+                        // a missing volume directory means the notes are gone (relabelled or deleted), so drop both
+                        if (!Directory.Exists(Path.Combine(outRoot, tag)))
+                        {
+                            try { File.Delete(frag); } catch { }
+                            staleFragments++;
+                            continue;
+                        }
+                        string text;
+                        try { text = File.ReadAllText(frag, Encoding.UTF8); }
+                        catch { continue; }
+                        foreach (string raw in text.Split('\n'))
+                        {
+                            string line = raw.TrimEnd('\r').Trim();
+                            if (line.Length > 0) lines.Add(line);
+                        }
+                    }
+                    lines.Sort(StringComparer.Ordinal);
+                    volumeCount = lines.Count;
+
+                    var header = new StringBuilder();
+                    header.Append("# 全部存储设备\n\n");
+                    header.Append("本文件由 FastDiskInfo 生成：每个存储设备一篇总索引，索引结构为「总索引 → 第一层目录 → ... → 第五层目录」，第五层笔记收纳其自身与全部更深层内容。\n\n");
+                    header.Append(Heading).Append("\n\n");
+                    foreach (string l in lines) header.Append(l).Append('\n');
+
+                    // 逐字节写入 + 先在旁边写临时文件再替换，避免半截文件/半截条目
+                    // write to a temporary file and replace, so a crash never leaves a half-written entry page
+                    string temp = path + ".tmp";
+                    File.WriteAllText(temp, header.ToString(), new UTF8Encoding(false));
+                    try
+                    {
+                        if (File.Exists(path)) File.Replace(temp, path, null);
+                        else File.Move(temp, path);
+                    }
+                    catch (Exception)
+                    {
+                        // 沙箱下 File.Replace 可能被拒，退回直接覆盖 / File.Replace may be denied in the sandbox, fall back
+                        try
+                        {
+                            File.WriteAllText(path, header.ToString(), new UTF8Encoding(false));
+                            try { File.Delete(temp); } catch { }
+                        }
+                        catch (Exception ex2)
+                        {
+                            Log.Error("[render] 全局索引写入失败 / cannot write the global index: " + ex2.Message);
+                            stats.PostCheckFailed = true;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("[render] 全局索引重建失败 / cannot rebuild the global index: " + ex.GetType().Name + ": " + ex.Message);
+                    stats.PostCheckFailed = true;
                 }
                 finally
                 {
@@ -732,8 +770,13 @@ namespace FastDiskInfo
                     }
                 }
             }
-        }
 
+            stats.GlobalIndexVolumes = volumeCount;
+            if (staleFragments > 0)
+            {
+                Log.Info("[render] 清理失效卷片段 / removed stale volume fragments: " + staleFragments);
+            }
+        }
         // ---- 格式化辅助 / formatting helpers ----
         internal static string FormatSize(long bytes)
         {

@@ -47,6 +47,10 @@ namespace FastDiskInfo
         internal string LastResult = string.Empty;
         internal Process Child;
         internal string ChildStartedAt = string.Empty;
+        // FD-06：因「疑似有别的进程在扫」而退避的次数与下次允许尝试的时间
+        // FD-06: how many times the volume was deferred because another process seemed to be scanning, and when to retry
+        internal int DeferCount;
+        internal DateTime DeferUntil = DateTime.MinValue;
     }
 
     internal static class Daemon
@@ -277,6 +281,9 @@ namespace FastDiskInfo
         }
 
         // ---- 子进程调度 / child dispatch ----
+        // FD-06：退避上限（累计 10 次 x 最多 600 秒 ≈ 判断僵死的门槛）/ FD-06: deferral cap before declaring the running state stale
+        private const int MaxDeferrals = 10;
+
         private static void PumpQueue()
         {
             for (int i = 0; i < s_queue.Count; i++)
@@ -295,6 +302,15 @@ namespace FastDiskInfo
                 }
 
                 // 别的进程正在扫同一卷？看状态文件的更新时间 / is another process scanning this volume?
+                // FD-06：这里以前直接 RemoveAt 把卷彻底移出队列，导致该卷永久停在 running 且永不重排。
+                // 现在改为「保留在队列 + 退避重试」，退避次数过多才判为僵死并强制续跑。
+                // FD-06: this used to RemoveAt the volume from the queue, leaving it stuck in "running" forever.
+                // Now it stays queued with a backoff, and only after too many deferrals is it treated as stale.
+                if (rt.DeferUntil > DateTime.Now)
+                {
+                    continue;
+                }
+
                 ScanStateFile st = LoadState(drive);
                 if (st != null && st.ScanState == "running")
                 {
@@ -302,12 +318,27 @@ namespace FastDiskInfo
                     if (DateTime.TryParse(st.UpdatedAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out updated)
                         && (DateTime.Now - updated).TotalSeconds < 300)
                     {
-                        Log.Info("[queue] " + drive + " 有其它进程在扫（state=running, " +
-                                 (int)(DateTime.Now - updated).TotalSeconds + " 秒前更新），本轮跳过 / another process is scanning");
-                        s_queue.RemoveAt(i);
-                        i--;
-                        continue;
+                        rt.DeferCount++;
+                        if (rt.DeferCount <= MaxDeferrals)
+                        {
+                            int backoff = Math.Min(600, 30 * rt.DeferCount);
+                            rt.DeferUntil = DateTime.Now.AddSeconds(backoff);
+                            Log.Info("[queue] " + drive + " 有其它进程在扫（state=running, " +
+                                     (int)(DateTime.Now - updated).TotalSeconds + " 秒前更新），保留在队列并退避 " +
+                                     backoff + " 秒（第 " + rt.DeferCount + " 次）/ kept in queue, deferring " + backoff + "s");
+                            continue;
+                        }
+
+                        // 累计退避超过上限仍不见进展：判定为僵死状态，改写 interrupted 让它走续跑
+                        Log.Error("[queue] " + drive + " 连续 " + rt.DeferCount + " 次因 state=running 退避，判定僵死并强制续跑 / stale running state, forcing a resume");
+                        st.ScanState = "interrupted";
+                        st.LastError = "daemon: state stayed running with no progress; forced resume";
+                        try { st.Save(ScanStateFile.PathFor(s_stateDir, drive.Substring(0, 1).ToUpperInvariant())); } catch { }
                     }
+                }
+                else if (rt.DeferCount > 0 && st != null && st.ScanState == "complete")
+                {
+                    rt.DeferCount = 0;
                 }
 
                 if (TrySpawnChild(drive, rt, st))

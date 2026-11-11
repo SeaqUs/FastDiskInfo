@@ -28,10 +28,21 @@ namespace FastDiskInfo
     internal static class EngineSelector
     {
         // 对指定卷决定用哪个引擎 / decide the engine for one volume
-        internal static EngineDecision Decide(string drive, string forcedEngine, int timeoutMs)
+        internal static EngineDecision Decide(string drive, string forcedEngine, int timeoutMs, string subtree)
         {
             var d = new EngineDecision();
             d.EverythingAvailable = EverythingClient.IsAvailable();
+
+            // FD-09：带 --subtree 时 Everything 引擎无法表达子树约束（它只会整卷翻页），必须强制直枚举，
+            // 否则 --subtree 会被静默忽略、整卷被扫一遍（实测 12.8 万条 / 120 秒）。
+            // FD-09: with --subtree the Everything engine cannot express the constraint (it pages the whole volume),
+            // so force the direct engine; otherwise --subtree would be silently ignored and the whole volume scanned.
+            if (!string.IsNullOrEmpty(subtree))
+            {
+                d.Engine = "direct";
+                d.Reason = "--subtree requires the direct engine (Everything cannot scope a subtree)";
+                return d;
+            }
 
             // 显式指定直枚举：不需要探测 Everything / explicit direct: no probe needed
             if (string.Equals(forcedEngine, "direct", StringComparison.OrdinalIgnoreCase))
