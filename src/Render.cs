@@ -273,30 +273,105 @@ namespace FastDiskInfo
         // FD-02：4 位哈希只有 16 bit，同层同名目录一多就会撞名并互相覆盖 → 这里循环到「确定性唯一」
         // FD-02: a 4-hex hash is only 16 bits, so many same-named siblings can collide and overwrite each other;
         //        loop until the name is deterministically unique
-        internal static void AssignNoteNames(DirNode node, HashSet<string> used, int[] collisions)
+        internal static void AssignNoteNames(DirNode node, string volumeTag, HashSet<string> used, int[] collisions)
         {
-            if (node.Depth >= 1 && node.Depth <= MaxNoteDepth)
+            // 折叠方案 A：只有 FULL 且真实深度 1..MaxNoteDepth 的目录才有独立笔记；
+            // SUMMARY / SKIP 目录不单独成篇，内容收进最近的非折叠祖先笔记。
+            // folding plan A: only FULL nodes with a real depth of 1..MaxNoteDepth get their own note;
+            // SUMMARY / SKIP directories never get one, their content belongs to the nearest non-folded ancestor.
+            bool needsNote = node.Depth >= 1 && node.Depth <= MaxNoteDepth && node.Mode == RenderMode.Full;
+            if (needsNote)
             {
-                string baseName = "L" + node.Depth.ToString(CultureInfo.InvariantCulture) + "_" + Sanitize(node.Name, 48);
-                string candidate = baseName;
-                if (used.Contains(candidate))
+                if (node.NoteName == null)
                 {
-                    if (collisions != null) collisions[0]++;
-                    string hashed = baseName + "_" + ShortHash(node.FullPath);
-                    candidate = hashed;
-                    int bump = 2;
-                    // 冲突就加序号，绝不覆盖 / bump a counter on collision, never overwrite
-                    while (used.Contains(candidate))
+                    // 命名方案 2：卷前缀 + 层级前缀 + 清洗名，跨卷唯一（obsidian 里 [[卷前缀_L1_x]] 唯一可解析）
+                    // naming plan 2: volume prefix + level prefix + sanitized name, unique across volumes
+                    string baseName = volumeTag + "_L" + node.Depth.ToString(CultureInfo.InvariantCulture) +
+                                      "_" + Sanitize(node.Name, 40);
+                    string candidate = baseName;
+                    if (used.Contains(candidate))
                     {
-                        if (collisions != null) collisions[1]++;
-                        candidate = hashed + "_" + bump.ToString(CultureInfo.InvariantCulture);
-                        bump++;
+                        if (collisions != null) collisions[0]++;
+                        string hashed = baseName + "_" + ShortHash(node.FullPath);
+                        candidate = hashed;
+                        int bump = 2;
+                        // 冲突就加序号，绝不覆盖 / bump a counter on collision, never overwrite
+                        while (used.Contains(candidate))
+                        {
+                            if (collisions != null) collisions[1]++;
+                            candidate = hashed + "_" + bump.ToString(CultureInfo.InvariantCulture);
+                            bump++;
+                        }
                     }
+                    used.Add(candidate);
+                    node.NoteName = candidate;
                 }
-                used.Add(candidate);
-                node.NoteName = candidate;
             }
-            foreach (DirNode child in node.Dirs) AssignNoteNames(child, used, collisions);
+            else
+            {
+                node.NoteName = null;
+            }
+            foreach (DirNode child in node.Dirs) AssignNoteNames(child, volumeTag, used, collisions);
+        }
+
+        // 最近的非折叠祖先笔记（找不到就落到总索引）/ nearest ancestor note, falling back to the master index
+        internal static string ParentNoteOf(DirNode node, string volumeTag)
+        {
+            DirNode cur = node.Parent;
+            while (cur != null)
+            {
+                if (cur.NoteName != null) return cur.NoteName;
+                cur = cur.Parent;
+            }
+            return volumeTag + "_index";
+        }
+
+        // 相对某个祖先的路径（用于深层段落标题）/ path relative to an ancestor, used by the folded section headings
+        private static string RelativeTo(DirNode ancestor, DirNode node)
+        {
+            string root = ancestor.FullPath;
+            if (!root.EndsWith(@"\", StringComparison.Ordinal)) root += @"\";
+            if (node.FullPath.Length <= root.Length) return node.Name;
+            return node.FullPath.Substring(root.Length);
+        }
+
+        // 收集所有「没有独立笔记」的子孙（遇到有笔记的就停，归那篇笔记管）
+        // collect every descendant that has no note of its own; stop at nodes that do, they own their subtree
+        private static void CollectFolded(DirNode owner, List<DirNode> sink)
+        {
+            foreach (DirNode child in owner.Dirs)
+            {
+                if (child.NoteName != null) continue;
+                sink.Add(child);
+                CollectFolded(child, sink);
+            }
+        }
+
+        // 该折叠节点下、拥有独立笔记的「挂靠子笔记」（其父没有笔记，因此需要在这里给出链接）
+        // notes that hang below a folded node; their parent has no note, so the link has to live here
+        private static void AppendHangingNotes(StringBuilder sb, DirNode folded, List<string> links)
+        {
+            // 折叠目录下可能有多层：中间层若也被折叠，就把更深处成篇的笔记一并列出，保证可达
+            // a folded directory may have several levels; list every note further down so nothing becomes unreachable
+            AppendHangingNotesCore(sb, folded, links, 0);
+        }
+
+        private static void AppendHangingNotesCore(StringBuilder sb, DirNode folded, List<string> links, int guard)
+        {
+            if (guard > 64) return;
+            foreach (DirNode child in folded.Dirs)
+            {
+                if (child.NoteName != null)
+                {
+                    sb.Append("- 子笔记：[[").Append(child.NoteName).Append("]]  （真实路径 `")
+                      .Append(EscapeBrackets(child.FullPath)).Append("`）\n");
+                    links.Add(child.NoteName);
+                }
+                else
+                {
+                    AppendHangingNotesCore(sb, child, links, guard + 1);
+                }
+            }
         }
 
         // ---- 主入口 / main entry ----
@@ -329,7 +404,7 @@ namespace FastDiskInfo
 
             // 0 = 首次撞名次数，1 = 加序号总次数 / [0] first-level collisions, [1] total bumped attempts
             int[] collisions = new int[2];
-            AssignNoteNames(root, new HashSet<string>(StringComparer.OrdinalIgnoreCase), collisions);
+            AssignNoteNames(root, volumeTag, new HashSet<string>(StringComparer.OrdinalIgnoreCase), collisions);
             stats.NoteNameCollisions = collisions[0];
             if (collisions[0] > 0)
             {
@@ -410,50 +485,29 @@ namespace FastDiskInfo
             {
                 string path = Path.Combine(volumeDir, node.NoteName + ".md");
                 var sb = new StringBuilder();
-                string parentLink = node.Parent == null ? null
-                    : (node.Parent.NoteName != null ? node.Parent.NoteName : volumeTag + "_index");
-                if (parentLink == null) parentLink = volumeTag + "_index";
+                string parentLink = ParentNoteOf(node, volumeTag);
 
-                sb.Append("# ").Append(node.Name).Append('\n');
+                // FD-17：标题行同样要转义（目录名里可能有 [ ] 之类会被当成链接的字符）
+                // FD-17: the title line needs escaping too, a directory name may contain characters that look like links
+                sb.Append("# ").Append(EscapeBrackets(node.Name)).Append('\n');
                 sb.Append("上级：[[").Append(parentLink).Append("]]\n\n");
                 sb.Append("原始路径：`").Append(EscapeBrackets(node.FullPath)).Append("`\n");
+                // 深度口径：按真实路径深度计（折叠不会把深层目录算成浅层）
+                // depth rule: the real path depth is used, folding never makes a deep directory look shallow
+                sb.Append("层级：第 ").Append(node.Depth.ToString(CultureInfo.InvariantCulture)).Append(" 层（按真实路径深度）\n");
                 sb.Append("模式：").Append(RuleSet.ModeName(node.Mode));
                 if (node.RuleText.Length > 0) sb.Append("（规则：").Append(node.RuleText).Append("）");
-                else if (node.Mode != RenderMode.Full) sb.Append("（继承上级 / inherited from ancestor）");
                 sb.Append('\n');
 
-                if (node.Mode == RenderMode.Full)
-                {
-                    sb.Append("本目录：文件 ").Append(node.Files.Count.ToString("N0", CultureInfo.InvariantCulture))
-                      .Append(" 个 / 子目录 ").Append(node.Dirs.Count.ToString("N0", CultureInfo.InvariantCulture))
-                      .Append(" 个 / 合计文件 ").Append(node.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
-                      .Append(" 个，")
-                      .Append(FormatSize(node.AggBytes)).Append('\n');
-                }
-                else
-                {
-                    sb.Append("汇总：文件 ").Append(node.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
-                      .Append(" 个 / 目录 ").Append(node.AggDirs.ToString("N0", CultureInfo.InvariantCulture))
-                      .Append(" 个 / ").Append(FormatSize(node.AggBytes)).Append('\n');
-                }
+                sb.Append("本目录：文件 ").Append(node.Files.Count.ToString("N0", CultureInfo.InvariantCulture))
+                  .Append(" 个 / 子目录 ").Append(node.Dirs.Count.ToString("N0", CultureInfo.InvariantCulture))
+                  .Append(" 个 / 合计文件 ").Append(node.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
+                  .Append(" 个，")
+                  .Append(FormatSize(node.AggBytes)).Append('\n');
 
-                if (node.Mode == RenderMode.Skip)
-                {
-                    sb.Append("\n已跳过：本目录按规则不展开（连体积也不统计明细）。\n");
-                }
-                else if (node.Mode == RenderMode.Summary)
-                {
-                    sb.Append("\n只出汇总，不列文件名。\n");
-                    AppendChildLinks(sb, node, links);
-                }
-                else
-                {
-                    AppendChildLinks(sb, node, links);
-                    AppendFileTable(sb, node, node.NoteName, links, "文件");
-                    // 深层内容只由「第 5 层」那篇笔记负责，否则每级祖先都会重复一遍
-                    // deep content is owned by the level-5 note only; otherwise every ancestor would repeat it
-                    if (node.Depth == MaxNoteDepth) AppendDeepSections(sb, node, node.NoteName, links);
-                }
+                AppendChildSection(sb, node, volumeTag, links);
+                AppendFileTable(sb, node, node.NoteName, links, "文件");
+                AppendFoldedSections(sb, node, volumeTag, links);
 
                 // FD-02：写入前先登记名字，重名即视为失败并拒绝覆盖（绝不允许静默丢目录）
                 // FD-02: register the name before writing; a duplicate is a failure and must never overwrite
@@ -474,22 +528,35 @@ namespace FastDiskInfo
             foreach (DirNode child in node.Dirs) WriteNotes(child, volumeDir, volumeTag, links, mapping, written, stats);
         }
 
-        // 子目录双链 / child directory wiki links
-        private static void AppendChildLinks(StringBuilder sb, DirNode node, List<string> links)
+        // 子目录区：有独立笔记的给双链，被折叠的给一行汇总（保留「· SUMMARY / · SKIP」标注）
+        // child section: link to notes, and show folded children as a single summary line with their mode
+        private static void AppendChildSection(StringBuilder sb, DirNode node, string volumeTag, List<string> links)
         {
-            var visible = new List<DirNode>();
-            foreach (DirNode d in node.Dirs) if (d.NoteName != null) visible.Add(d);
-            if (visible.Count == 0) return;
-
+            if (node.Dirs.Count == 0) return;
             sb.Append("\n## 子目录\n\n");
-            foreach (DirNode d in visible)
+            foreach (DirNode d in node.Dirs)
             {
-                sb.Append("- [[").Append(d.NoteName).Append("]]");
-                links.Add(d.NoteName);
-                sb.Append("  （文件 ").Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
-                  .Append(" 个，").Append(FormatSize(d.AggBytes)).Append("）");
-                if (d.Mode != RenderMode.Full) sb.Append(" · ").Append(RuleSet.ModeName(d.Mode));
-                sb.Append('\n');
+                if (d.NoteName != null)
+                {
+                    sb.Append("- [[").Append(d.NoteName).Append("]]");
+                    links.Add(d.NoteName);
+                    sb.Append("  （文件 ").Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
+                      .Append(" 个，").Append(FormatSize(d.AggBytes)).Append("）");
+                    if (d.Mode != RenderMode.Full) sb.Append(" · ").Append(RuleSet.ModeName(d.Mode));
+                    sb.Append('\n');
+                }
+                else
+                {
+                    // 折叠节点：不建笔记，只留一行汇总（明细见下方「折叠与深层明细」）
+                    // folded child: no note, just this summary line; details live in the folded section below
+                    sb.Append("- ").Append(EscapeBrackets(d.Name)).Append("/ （文件 ")
+                      .Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
+                      .Append(" 个，").Append(FormatSize(d.AggBytes))
+                      .Append("，子目录 ").Append(d.AggDirs.ToString("N0", CultureInfo.InvariantCulture))
+                      .Append(" 个） · ").Append(RuleSet.ModeName(d.Mode))
+                      .Append(" · 已折叠，明细见下\n");
+                    if (d.Mode != RenderMode.Full) { /* 模式已在行内标注 */ }
+                }
             }
         }
 
@@ -513,61 +580,63 @@ namespace FastDiskInfo
             }
         }
 
-        // 第 6 层及更深：全部收进当前（第 5 层）笔记 / level 6 and deeper, all folded into this note
-        private static void AppendDeepSections(StringBuilder sb, DirNode level5, string ownerNote, List<string> links)
+        // 折叠与深层明细：所有「没有独立笔记」的子孙（第 6 层及更深，以及折叠目录下的内容）
+        // 全部收在最近的非折叠祖先笔记里，标题按真实路径相对祖先给出
+        // folded and deep details: every descendant without its own note (deeper than level 5, or below a folded
+        // directory) is written into the nearest non-folded ancestor note, titled by its real relative path
+        private static void AppendFoldedSections(StringBuilder sb, DirNode owner, string volumeTag, List<string> links)
         {
-            // 找到所有「深度 > 5」的节点，按相对路径分组渲染 / find every node deeper than 5 and group by relative path
-            var deepNodes = new List<DirNode>();
-            CollectDeep(level5, deepNodes);
-            if (deepNodes.Count == 0) return;
+            var folded = new List<DirNode>();
+            CollectFolded(owner, folded);
+            if (folded.Count == 0) return;
 
-            sb.Append("\n## 深层（第 6 层及更深，全部收在本笔记）\n");
-            foreach (DirNode d in deepNodes)
+            sb.Append("\n## 折叠与深层明细（不单独成篇，全部收在本笔记）\n");
+            foreach (DirNode d in folded)
             {
-                string section = string.IsNullOrEmpty(d.RelPath) ? d.Name : d.RelPath;
-                sb.Append("\n### 深层：").Append(EscapeBrackets(section)).Append("\n");
+                sb.Append("\n### 深层：").Append(EscapeBrackets(RelativeTo(owner, d))).Append("\n");
                 sb.Append("原始路径：`").Append(EscapeBrackets(d.FullPath)).Append("`\n");
+                sb.Append("层级：第 ").Append(d.Depth.ToString(CultureInfo.InvariantCulture)).Append(" 层 · 模式：")
+                  .Append(RuleSet.ModeName(d.Mode));
+                if (d.RuleText.Length > 0) sb.Append("（规则：").Append(d.RuleText).Append("）");
+                sb.Append('\n');
+
                 if (d.Mode == RenderMode.Skip)
                 {
-                    sb.Append("\n已跳过（规则：").Append(d.RuleText).Append("）。\n");
+                    sb.Append("\n已跳过：文件 ").Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
+                      .Append(" 个，").Append(FormatSize(d.AggBytes)).Append("（按规则不展开明细）\n");
+                    AppendHangingNotes(sb, d, links);
                     continue;
                 }
                 if (d.Mode == RenderMode.Summary)
                 {
                     sb.Append("\n汇总：文件 ").Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
-                      .Append(" 个 / ").Append(FormatSize(d.AggBytes)).Append("（规则：").Append(d.RuleText).Append("）\n");
+                      .Append(" 个 / 目录 ").Append(d.AggDirs.ToString("N0", CultureInfo.InvariantCulture))
+                      .Append(" 个 / ").Append(FormatSize(d.AggBytes)).Append("（只出汇总，不列文件名）\n");
+                    AppendHangingNotes(sb, d, links);
                     continue;
                 }
+
                 if (d.Files.Count == 0)
                 {
                     sb.Append("\n（本层无直接文件）\n");
-                    continue;
                 }
-                sb.Append("\n| 名称 | 大小 | 建立日期 | 格式 | 归属 |\n");
-                sb.Append("| --- | --- | --- | --- | --- |\n");
-                var sorted = new List<FileNode>(d.Files);
-                sorted.Sort(delegate(FileNode a, FileNode b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
-                foreach (FileNode f in sorted)
+                else
                 {
-                    sb.Append("| ").Append(EscapeCell(f.Name)).Append(" | ")
-                      .Append(FormatSize(f.Size)).Append(" | ")
-                      .Append(f.Created.HasValue ? f.Created.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) : "未知").Append(" | ")
-                      .Append(f.Ext.Length > 0 ? EscapeCell(f.Ext) : "无").Append(" | [[")
-                      .Append(ownerNote).Append("]] |\n");
-                    links.Add(ownerNote);
+                    sb.Append("\n| 名称 | 大小 | 建立日期 | 格式 | 归属 |\n");
+                    sb.Append("| --- | --- | --- | --- | --- |\n");
+                    var sorted = new List<FileNode>(d.Files);
+                    sorted.Sort(delegate(FileNode a, FileNode b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
+                    foreach (FileNode f in sorted)
+                    {
+                        sb.Append("| ").Append(EscapeCell(f.Name)).Append(" | ")
+                          .Append(FormatSize(f.Size)).Append(" | ")
+                          .Append(f.Created.HasValue ? f.Created.Value.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) : "未知").Append(" | ")
+                          .Append(f.Ext.Length > 0 ? EscapeCell(f.Ext) : "无").Append(" | [[")
+                          .Append(owner.NoteName).Append("]] |\n");
+                        links.Add(owner.NoteName);
+                    }
                 }
-            }
-        }
-
-        private static void CollectDeep(DirNode node, List<DirNode> sink)
-        {
-            foreach (DirNode child in node.Dirs)
-            {
-                if (child.Depth > MaxNoteDepth) sink.Add(child);
-                else CollectDeep(child, sink);
-                // 深层目录自身若还有更深的子目录，也要继续往下收集
-                // keep descending below a deep directory as well
-                if (child.Depth > MaxNoteDepth) CollectDeep(child, sink);
+                AppendHangingNotes(sb, d, links);
             }
         }
 
@@ -621,14 +690,29 @@ namespace FastDiskInfo
             sb.Append("\n## 第一层目录\n\n");
             foreach (DirNode d in root.Dirs)
             {
-                if (d.NoteName == null) continue;
-                sb.Append("- [[").Append(d.NoteName).Append("]]");
-                links.Add(d.NoteName);
-                sb.Append("  （文件 ").Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
-                  .Append(" 个，").Append(FormatSize(d.AggBytes))
-                  .Append("，子目录 ").Append(d.AggDirs.ToString("N0", CultureInfo.InvariantCulture)).Append(" 个");
-                if (d.Mode != RenderMode.Full) sb.Append("，").Append(RuleSet.ModeName(d.Mode));
-                sb.Append("）\n");
+                if (d.NoteName != null)
+                {
+                    sb.Append("- [[").Append(d.NoteName).Append("]]");
+                    links.Add(d.NoteName);
+                    sb.Append("  （文件 ").Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
+                      .Append(" 个，").Append(FormatSize(d.AggBytes))
+                      .Append("，子目录 ").Append(d.AggDirs.ToString("N0", CultureInfo.InvariantCulture)).Append(" 个");
+                    if (d.Mode != RenderMode.Full) sb.Append("，").Append(RuleSet.ModeName(d.Mode));
+                    sb.Append("）\n");
+                }
+                else
+                {
+                    // 折叠方案 A：被折叠的第一层目录不单独成篇，这里给一行汇总
+                    // folding plan A: a folded level-1 directory has no note, so it is listed as one summary line
+                    sb.Append("- ").Append(EscapeBrackets(d.Name)).Append("/ （文件 ")
+                      .Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
+                      .Append(" 个，").Append(FormatSize(d.AggBytes))
+                      .Append("，子目录 ").Append(d.AggDirs.ToString("N0", CultureInfo.InvariantCulture)).Append(" 个） · ")
+                      .Append(RuleSet.ModeName(d.Mode)).Append(" · 已折叠\n");
+                    // 折叠目录下若有成篇的子笔记，必须在总索引里给出链接，否则那篇笔记只能靠映射表找到
+                    // notes below a folded level-1 directory must be linked here, otherwise only the mapping table reaches them
+                    AppendHangingNotes(sb, d, links);
+                }
             }
 
             // 映射表 / the note to original path mapping table

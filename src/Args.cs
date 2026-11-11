@@ -222,7 +222,17 @@ namespace FastDiskInfo
                 {
                     string v = NextValue(args, ref i);
                     if (v == null) { o.ParseError = "--subtree 需要一个相对路径 / --subtree requires a relative path"; return o; }
-                    o.Subtree = v.Trim().TrimStart('\\', '/');
+                    string raw = v.Trim();
+                    // FD-13：绝对路径会被 Path.Combine 丢弃盘根，导致「给 E: 扫却记录了 C:\... 的树」——
+                    // 卷标与实际内容不符。这里直接拒绝，而不是悄悄接受一个语义错误的值。
+                    // FD-13: an absolute path makes Path.Combine drop the volume root, so scanning E: would record a C:\
+                    // tree (the tag and the content disagree). Refuse it instead of silently accepting a wrong value.
+                    if (Path.IsPathRooted(raw) || (raw.Length >= 2 && raw[1] == ':'))
+                    {
+                        o.ParseError = "--subtree 必须是相对盘根的路径，不接受绝对路径 / --subtree must be relative to the volume root, absolute paths are rejected: " + raw;
+                        return o;
+                    }
+                    o.Subtree = raw.TrimStart('\\', '/');
                     continue;
                 }
                 if (string.Equals(key, "--flush-dirs", StringComparison.OrdinalIgnoreCase))

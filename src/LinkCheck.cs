@@ -136,6 +136,9 @@ namespace FastDiskInfo
             // FD-11: a note name that exists in more than one place is ambiguous for Obsidian, which picks just one
             foreach (var pair in byName)
             {
+                // 只统计「生成的笔记名」的歧义：全局入口 `_全部存储设备.md` 每个输出根一份，重复是正常的
+                // only note names count as ambiguous; the global entry page exists once per output root by design
+                if (!IsGeneratedNoteName(pair.Key)) continue;
                 if (pair.Value.Count > 1)
                 {
                     result.AmbiguousNames += pair.Value.Count - 1;
@@ -196,7 +199,9 @@ namespace FastDiskInfo
                 foreach (string f in Directory.GetFiles(volumeDir, "*.md"))
                 {
                     string n = Path.GetFileNameWithoutExtension(f);
-                    if (n.EndsWith("_index", StringComparison.OrdinalIgnoreCase)) continue;
+                    // 只排除「本卷总索引」这一个文件；真实目录名 index 生成的笔记（如 C_OS_L1_index）必须计入
+                    // exclude only this volume's master index; a note for a real directory named "index" must be counted
+                    if (string.Equals(n, dirName + "_index", StringComparison.OrdinalIgnoreCase)) continue;
                     if (!IsGeneratedNoteName(n)) continue;
                     onDisk++;
                     if (!seenNames.Contains(n))
@@ -254,11 +259,21 @@ namespace FastDiskInfo
         }
 
         // 命名约定：L<层>_<slug> 或 <卷标识>_index / naming convention used to recognise generated notes
+        // 命名约定：<卷前缀>_L<层>_<名>（命名方案 2）、旧格式 L<层>_<名>、以及 <卷前缀>_index
+        // naming: <volume>_L<level>_<name> (plan 2), the legacy L<level>_<name>, and <volume>_index
         internal static bool IsGeneratedNoteName(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
             if (name.EndsWith("_index", StringComparison.OrdinalIgnoreCase)) return true;
+            // 旧格式（批次 1-2）：L<数字>_ 开头，保留识别以便改名后清理旧文件
+            // legacy format: starts with L<digit>_; still recognised so renamed files can be cleaned up
             if (name.Length > 3 && name[0] == 'L' && char.IsDigit(name[1]) && name[2] == '_') return true;
+            // 新格式（命名方案 2）：任意位置出现 _L<数字>_
+            // new format: _L<digit>_ anywhere in the name
+            for (int i = 0; i + 3 < name.Length; i++)
+            {
+                if (name[i] == '_' && name[i + 1] == 'L' && char.IsDigit(name[i + 2]) && name[i + 3] == '_') return true;
+            }
             return false;
         }
 
