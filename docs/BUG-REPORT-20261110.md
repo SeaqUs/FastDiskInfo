@@ -57,15 +57,15 @@
 | FD-11 | 中 | `--verify-links` 存在盲区：同名笔记互相覆盖、跨卷同名笔记 first-wins，都会判成「全部可解析」 | LinkCheck.cs 37-44 | 已修（5dc6691） |
 | FD-12 | 中 | 目录/卷在扫描中途消失被吞成「空目录、零错误」-> 扫描可能以 `complete` 收尾而实际缺内容 | DirectEnumerator.cs 101-127 | 已修（5dc6691，PATH_NOT_FOUND 计入 errorDirs + 扫描根消失即 interrupted） |
 | FD-13 | 低 | 绝对路径 `--subtree` 被接受：给 `E:` 扫描却记录了 `C:\...` 的树，卷标签与内容不符 | ScanTask.cs 65-76 | 仍存在 |
-| FD-14 | 低 | 自制 JSON 解析对**非法转义**静默容忍（`a\d87\data` -> `ad87data`），损坏数据被当合法数据 | ScanState.cs 306-337 | 仍存在 |
+| FD-14 | 低 | 自制 JSON 解析对**非法转义**静默容忍（`a\d87\data` -> `ad87data`），损坏数据被当合法数据 | ScanState.cs 306-337 | 已修（d6a7b73） |
 | FD-15 | 低 | 子进程参数拼接未转义引号（`JoinArgs` + `ProcessStartInfo.Arguments` 单字符串） | Daemon.cs 392-402 / 330-336 | 仍存在 |
-| FD-16 | 低 | 单实例互斥用 `Local\FastDiskInfo.Daemon`，与 `DESIGN.md` 的 `Global\` 不一致；跨登录会话可并存 | Daemon.cs 67-81 | 仍存在 |
+| FD-16 | 低 | 单实例互斥用 `Local\FastDiskInfo.Daemon`，与 `DESIGN.md` 的 `Global\` 不一致；跨登录会话可并存 | Daemon.cs 67-81 | 已修（d6a7b73，改代码用 Global + out哈希） |
 | FD-17 | 低 | 文件名含 `[[`/`]]`/换行会污染表格与标题（`EscapeCell` 只处理 `|` 与 CR/LF，标题行完全未转义） | Render.cs 341 / 439 / 638-642 | 仍存在 |
-| FD-18 | 低 | `--child` 参数解析后无人使用（无任何语义），子进程与手工 `--once` 完全等价 | Args.cs 284-288 | 仍存在 |
-| FD-19 | 低 | `updatedAt` 用本地时间、心跳用 UTC，混用；DST/改表会造成 300 s 判活偏差 | ScanState.cs 101；Daemon.cs 286 | 仍存在 |
-| FD-20 | 低 | `reply_hwnd` 以 `Int32` 写入 4 字节，64 位 HWND 理论可截断（当前实测 HWND 均小于 2^32） | EverythingClient.cs 277 | 仍存在（实测未触发） |
+| FD-18 | 低 | `--child` 参数解析后无人使用（无任何语义），子进程与手工 `--once` 完全等价 | Args.cs 284-288 | 已修（d6a7b73，参数已删除） |
+| FD-19 | 低 | `updatedAt` 用本地时间、心跳用 UTC，混用；DST/改表会造成 300 s 判活偏差 | ScanState.cs 101；Daemon.cs 286 | 已修（d6a7b73，统一 UTC + timeZone 标注） |
+| FD-20 | 低 | `reply_hwnd` 以 `Int32` 写入 4 字节，64 位 HWND 理论可截断（当前实测 HWND 均小于 2^32） | EverythingClient.cs 277 | 已修（d6a7b73，实测 8 字节会破坏协议，改为越界抛错） |
 
-> 修复进度：FD-01~FD-12 已全部修复（4cbf76b 修 P0 五项 + 5dc6691 修批次 2A 六项）；FD-13~FD-20 低危项未处理。
+> 修复进度：FD-01~FD-12 已全部修复（4cbf76b 修 P0 五项 + 5dc6691 修批次 2A 六项）；FD-14/16/18/19/20 已修（d6a7b73）；剩余 FD-13/15/17 待与渲染折叠方案或参数拼接方式一起处理。
 > 原先由并发会话修好的两项（不作为待办，只做确认，见第六节）：五行渲染的「深层段落重复」已改对；`--render` 缺清单时会 fail-loud。
 
 ---
