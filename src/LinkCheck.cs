@@ -23,7 +23,9 @@ namespace FastDiskInfo
         internal readonly List<string> MappingMismatch = new List<string>();   // 映射表与磁盘笔记数不符
         internal readonly List<string> MissingNotes = new List<string>();      // 映射表列了但磁盘没有
 
-        internal bool Ok { get { return Dangling.Count == 0 && MappingMismatch.Count == 0 && MissingNotes.Count == 0; } }
+        // R2-09：歧义也参与失败判定，否则「命名方案 2」的回归会静默通过
+        // R2-09: ambiguity now fails the check too, otherwise a naming regression would pass silently
+        internal bool Ok { get { return Dangling.Count == 0 && MappingMismatch.Count == 0 && MissingNotes.Count == 0 && AmbiguousNames == 0; } }
     }
 
     internal static class LinkCheck
@@ -44,7 +46,7 @@ namespace FastDiskInfo
             // resolvable, hiding links that actually point at the wrong volume.
             var byName = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var allFiles = new List<string>();
-            foreach (string f in Directory.GetFiles(outRoot, "*.md", SearchOption.AllDirectories))
+            foreach (string f in EnumerateNotes(outRoot))
             {
                 allFiles.Add(f);
                 string name = Path.GetFileNameWithoutExtension(f);
@@ -57,16 +59,18 @@ namespace FastDiskInfo
                 list.Add(f);
             }
 
+            // R2-02 / R2-10：以「本工具写过的清单」为准判断哪些文件是我们的；没有清单时才退回名字模式
+            // R2-02 / R2-10: trust the manifest when it exists; only fall back to name patterns without one
+            // 逐卷清单：<卷目录名> -> 该卷登记过的笔记名（缺清单的卷退回名字模式）
+            var perVolume = LoadManifests(outRoot);
             foreach (string file in allFiles)
             {
                 string fileNameOnly = Path.GetFileNameWithoutExtension(file);
-                // 只检查本项目生成的笔记（L<数字>_ 前缀或 *_index），避免把用户自己的 md 当成笔记误判
-                // only check notes this project generated (L<digit>_ prefix or *_index) so foreign md files are not misjudged
-                bool generated = IsGeneratedNoteName(fileNameOnly);
+                bool generated = IsOurNote(perVolume, outRoot, file, fileNameOnly);
                 if (!generated) continue;
 
                 result.FilesScanned++;
-                string text = StripFencedBlocks(File.ReadAllText(file, Encoding.UTF8));
+                string text = StripInlineCode(StripFencedBlocks(File.ReadAllText(file, Encoding.UTF8)));
                 foreach (string raw in ExtractLinks(text))
                 {
                     result.LinksTotal++;
@@ -138,7 +142,7 @@ namespace FastDiskInfo
             {
                 // 只统计「生成的笔记名」的歧义：全局入口 `_全部存储设备.md` 每个输出根一份，重复是正常的
                 // only note names count as ambiguous; the global entry page exists once per output root by design
-                if (!IsGeneratedNoteName(pair.Key)) continue;
+                if (!IsOurNote(perVolume, outRoot, pair.Value[0], pair.Key)) continue;
                 if (pair.Value.Count > 1)
                 {
                     result.AmbiguousNames += pair.Value.Count - 1;
@@ -195,6 +199,9 @@ namespace FastDiskInfo
                     }
                 }
 
+                // 以清单为准统计「我们的笔记」，用户自己的 md 不再参与（R2-02 / R2-10）
+                // count only our own notes using the manifest; user markdown is excluded (R2-02 / R2-10)
+                NoteManifest manifest = NoteManifest.Load(NoteManifest.PathFor(Path.Combine(outRoot, "_state"), dirName.Substring(0, 1).ToUpperInvariant()));
                 int onDisk = 0;
                 foreach (string f in Directory.GetFiles(volumeDir, "*.md"))
                 {
@@ -202,7 +209,8 @@ namespace FastDiskInfo
                     // 只排除「本卷总索引」这一个文件；真实目录名 index 生成的笔记（如 C_OS_L1_index）必须计入
                     // exclude only this volume's master index; a note for a real directory named "index" must be counted
                     if (string.Equals(n, dirName + "_index", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (!IsGeneratedNoteName(n)) continue;
+                    bool mine = manifest != null ? Contains(manifest.Notes, n) : IsGeneratedNoteName(n);
+                    if (!mine) continue;
                     onDisk++;
                     if (!seenNames.Contains(n))
                     {
@@ -235,6 +243,77 @@ namespace FastDiskInfo
             }
         }
 
+        // R2-07 配套：行内代码段（反引号内）里的路径不再转义，因此双链括号可能出现在里面——它不是链接，先剔除
+        // companion to R2-07: paths inside inline code spans are no longer escaped, so double brackets may appear there
+        internal static string StripInlineCode(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            const char TICK = (char)96;
+            if (text.IndexOf(TICK) < 0) return text;
+            var sb = new StringBuilder(text.Length);
+            int i = 0;
+            while (i < text.Length)
+            {
+                char c = text[i];
+                if (c != TICK) { sb.Append(c); i++; continue; }
+                int end = text.IndexOf(TICK, i + 1);
+                if (end < 0) { sb.Append(c); i++; continue; }
+                i = end + 1;
+            }
+            return sb.ToString();
+        }
+        internal static bool Contains(string[] values, string value)
+        {
+            if (values == null) return false;
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (string.Equals(values[i], value, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+        // 读取每卷清单：卷目录名 -> 该卷登记过的笔记名 / volume directory name -> the note names it registered
+        internal static Dictionary<string, HashSet<string>> LoadManifests(string outRoot)
+        {
+            var map = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            string stateDir = Path.Combine(outRoot, "_state");
+            if (!Directory.Exists(stateDir)) return map;
+            foreach (string manifestPath in Directory.GetFiles(stateDir, "*.notes.json"))
+            {
+                NoteManifest m = NoteManifest.Load(manifestPath);
+                if (m == null || string.IsNullOrEmpty(m.VolumeTag)) continue;
+                var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string n in m.Notes) set.Add(n);
+                map[m.VolumeTag] = set;
+            }
+            return map;
+        }
+
+        // 某个文件是否由本工具生成：先看所在卷的清单，没有清单才用名字模式
+        // whether a file belongs to us: prefer its volume manifest, fall back to the name pattern
+        internal static bool IsOurNote(Dictionary<string, HashSet<string>> perVolume, string outRoot, string filePath, string noteName)
+        {
+            string rel = filePath.Substring(outRoot.Length).TrimStart((char)92, (char)47);
+            int slash = rel.IndexOf((char)92);
+            string volumeDir = slash > 0 ? rel.Substring(0, slash) : string.Empty;
+            HashSet<string> set;
+            if (volumeDir.Length > 0 && perVolume.TryGetValue(volumeDir, out set)) return set.Contains(noteName);
+            return IsGeneratedNoteName(noteName);
+        }
+        // 只枚举「库里真正的笔记」：跳过 _state（含回收站 _state\trash）、_logs，以及 *.stale-* 归档目录，
+        // 否则回收站里的旧笔记会造成虚假的同名歧义与悬空链接（R2-02 的回收站机制引入）。
+        // R2-02: the trash lives under _state, so it must be skipped here, otherwise the moved-away notes would
+        // reappear as duplicate names and dangling links.
+        private static IEnumerable<string> EnumerateNotes(string outRoot)
+        {
+            foreach (string f in Directory.GetFiles(outRoot, "*.md", SearchOption.AllDirectories))
+            {
+                string rel = f.Substring(outRoot.Length);
+                if (rel.IndexOf(@"\_state\", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (rel.IndexOf(@"\_logs\", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (rel.IndexOf(".stale-", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                yield return f;
+            }
+        }
         // 围栏代码块里的 [[...]] 不是链接（例如规则降级清单里的路径），校验前先剔除
         // [[...]] inside fenced code blocks is not a link (e.g. paths in the rules degradation list), so strip them first
         internal static string StripFencedBlocks(string text)

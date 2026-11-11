@@ -310,3 +310,40 @@
    并在总索引 `- Top/ … · SUMMARY · 已折叠` 行下面以 `- 子笔记：[[C_OS_L2_cache]]` 形式给出链接。
 8. **回归**：编译 0 警告；`--selftest` OK；`--once E:` 37 篇笔记 / 6 降级 / 5 跳过（改前 43 篇，减少的 6 篇正是被折叠的降级目录）；`--verify-links` 全绿。
 9. **FD-13**：`--subtree C:\Windows` → `参数错误：--subtree 必须是相对盘根的路径…` + 退出码 64；`--subtree Android` 正常。
+## 2026-11-12 03:15-05:15 批次 4（第二轮复查 13 条：R2-01 渲染保护 / R2-02 生成清单 / R2-03~13）
+
+基线 `b242886`，第二轮独立复查报告 `docs\BUG-REPORT-20261112-round2.md`（13 条：严重 1 / 高 1 / 中 5 / 低 6）。
+
+| 时间 | 编号 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 03:30 | R2-01 | 渲染前置三重保护：①清单不存在/0 字节/0 有效行直接拒绝；②与本轮计划笔记数比较，归零或不足上一轮一半即拒绝；③新增 `--force-render` 才允许越过 | `src\Render.cs`、`src\Args.cs`、`src\Program.cs` | +120 行 |
+| 03:35 | R2-01 | 旧笔记清理改为**移入 `_state\trash\<时间戳>\<卷>\`**（可回收），不再直接删除 | `src\Render.cs` | +40 行 |
+| 03:40 | R2-02 | 新增 `NoteManifest`（`_state\<盘>.notes.json`）：只有上一轮清单里登记过的文件才允许清理，不再按名字猜 | `src\NoteManifest.cs`（新建） | +130 行 |
+| 03:45 | R2-03 | 片段记录卷序列号；同序列号换了卷标 → 旧卷目录归档为 `<旧标签>.stale-<时间戳>`、旧片段删除 | `src\Render.cs` | +45 行 |
+| 04:00 | R2-04 | 新增 `KillStuckChildren`：运行超阈值且状态停滞 → `Kill()` + 状态改 `interrupted` + 重新入队；阈值可用 `--child-stuck-seconds` 覆盖（测试钩子） | `src\Daemon.cs` | +55 行 |
+| 04:05 | R2-05 | 自动渲染只在 `state == complete` 时执行；残清单只记 ERROR，不动既有索引 | `src\Program.cs` | +10 行 |
+| 04:10 | R2-06 | 续跑以状态里的 `Subtree` 重建扫描根并做一致性断言（不一致拒绝续跑、退出码 16）；守护 spawn 续跑时把子树传给子进程 | `src\ScanTask.cs`、`src\Daemon.cs` | +40 行 |
+| 04:12 | R2-07 | 行内代码段里的路径不再做方括号转义（反引号内反斜杠不是转义符）；`--verify-links` 相应剔除行内代码 | `src\Render.cs`、`src\LinkCheck.cs` | +25 行 |
+| 04:14 | R2-08 | 折叠区「子笔记」链接按段落共享去重集合，同一条只列一次 | `src\Render.cs` | +12 行 |
+| 04:16 | R2-09 | `ambiguous` 纳入失败判定 | `src\LinkCheck.cs` | +2 行 |
+| 04:18 | R2-10 | 自检只统计「本轮写的 + 上一轮清单里的」文件，用户 md 不再误报；`--once` 也把渲染结论变成退出码 | `src\Render.cs`、`src\Program.cs` | +20 行 |
+| 04:20 | R2-11 | README 构建命令改为**通配收集 `src\*.cs`**，杜绝清单漂移（原清单缺 `ScanLock.cs`） | `README.md` | 替换 10 行 |
+| 04:22 | R2-12 | 续跑接住守护传入的新指纹；指纹变化则拒绝续跑 | `src\ScanTask.cs` | +18 行 |
+| 04:24 | R2-13 | 0 条目判 `partial`；错误目录数 ×10 ≥ 已扫目录数判 `interrupted` | `src\ScanTask.cs` | +14 行 |
+| 04:30 | 配套 | `--verify-links` 跳过 `_state`（含回收站）、`_logs` 与 `*.stale-*` 目录，避免回收站造成虚假歧义 | `src\LinkCheck.cs` | +15 行 |
+| 04:45 | 配套 | 校验器「哪些文件是我们的」改为**逐卷查清单**（缺清单才退回名字模式），用户笔记不再参与映射/反链统计 | `src\LinkCheck.cs` | +40 行 |
+
+### 批次 4 验收实测
+
+1. **R2-01 三档全验**（`out-test\r8`，基线 4 篇笔记）：
+   - 空目录子树完整命令 → `[scan] 扫描到 0 个条目，判为 partial` + `[render] 扫描未完成（state=partial），本次不渲染`，**笔记 4 → 4 篇不变**，退出码 1；
+   - 清单清空后 `--render C:` → `[ERROR] 拒绝渲染，保留既有索引 … 清单没有任何有效行`，**退出码 17**，笔记仍 4 篇；
+   - `--force-render` → 越过保护正常渲染，`旧笔记已移入回收站: 3 -> …\_state\trash\20261111-201045\C_OS`，回收站里 3 篇俱在。
+2. **R2-02 双向**：卷目录放入用户笔记 `budget_L2_plan.md` 与 `MyOwnNote.md` → 渲染后**两篇都还在**（EXIT=0，无 `自检失败`）；再把两个「清单里登记过」的旧笔记写进去 → `旧笔记已移入回收站: 2`，卷目录内 0 篇残留、回收站里 2 篇。
+3. **R2-03**：伪造 `C_OLDLABEL.frag`（与 `C_OS.frag` 同序列号 `12345678`）+ `C_OLDLABEL\` 目录 → 渲染时 `卷标已变更，旧卷目录已归档 … -> C_OLDLABEL.stale-20261111-201328`、`清理失效卷片段: 1`，全局入口只剩 `- [[C_OS_index]]` 一行。
+4. **R2-04**：守护起 U: 扫描子进程，`--child-stuck-seconds 3` → 3 秒后 `[ERROR] [reap] U: 子进程已运行 … 状态停滞，判定僵死并终止`，随后 1.3 秒内 `[spawn] U: 子进程已启动` 重新入队（新 pid），不再永久停在 running。
+5. **R2-05**：`--max-entries 1` 制造 partial 扫描 → `[ONCE] direct done state=partial`，**笔记 6 → 6 篇不变**，退出码 1。
+6. **R2-06**：先 `--subtree Android` 部分扫描（state 里 `"subtree": "Android"`），再 `--resume --subtree DCIM` → `[resume] 子树不一致 … 拒绝续跑` + **退出码 16**；按状态里的子树续跑 → 清单里出现 `"p":"..` 的条目数 **0**。
+7. **R2-07**：造 `D1\[[` 与 `D1\a[b]c` 两个真实目录 → 笔记标题 `# a\[b\]c`（转义），`原始路径：`C:\…\D1\a[b]c`` **原样无反斜杠**，`--verify-links` 全绿。
+8. **R2-08**：`Top -> summary` + `except Top\cache -> full` 场景下，总索引的「子笔记」行只出现一次，重复计数 **0**。
+9. **回归**：编译 **0 警告**；`--selftest` OK；`--once E:` 37 篇笔记；`--verify-links` 根目录 `6858/6858 可解析、dangling=0、反链 2240/2240、ambiguous=0、mapping_mismatch=0`；三卷根 `6618/6618 … ambiguous=0`。

@@ -38,6 +38,7 @@ namespace FastDiskInfo
 
             // 路径归一化：--out 一律解析成绝对路径，避免守护与子进程工作目录不同导致状态文件分裂
             // normalize paths: --out is always resolved to an absolute path so the daemon and its children
+            Renderer.SetForceRender(s_options.ForceRender);
             // (which run with the exe directory as the working directory) never disagree about the state location
             try
             {
@@ -405,25 +406,38 @@ namespace FastDiskInfo
                     sr.Counters.ErrorDirs, sr.Counters.JunctionDirs, sr.ElapsedMs, sr.DirsScannedThisRun));
 
                 // 扫描完成后渲染 Markdown（批次 3 起默认开启）/ render markdown after the scan (on by default since batch 3)
+                // R2-05：只有完整扫描才允许覆盖既有索引；残清单只记录日志，不动既有笔记
+                // R2-05: only a complete scan may replace the existing index; a partial scan never touches it
+                int renderExit = 0;
                 if (s_options.RenderAfterScan && s_options.WriteInventory)
                 {
-                    RuleSet rules = LoadRules();
-                    Log.Info("[rules] loaded from " + rules.LoadedFrom + " matchers=" + rules.Matchers.Count);
-                    var degradationLog = new List<string>();
-                    RenderStats stats = Renderer.Render(s_options.OutRoot, drive, rules, degradationLog);
-                    foreach (string line in degradationLog) Log.Info(line);
-                    Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                        "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
-                        stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
-                    Log.Info(string.Format(CultureInfo.InvariantCulture,
-                        "[render] volume={0} notes={1} links={2} degraded={3} skipped={4}",
-                        stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs));
+                    if (sr.ScanState != "complete")
+                    {
+                        Log.Error("[render] 扫描未完成（state=" + sr.ScanState + "），本次不渲染，既有索引保持不变 / scan incomplete, keeping the existing index untouched");
+                    }
+                    else
+                    {
+                        RuleSet rules = LoadRules();
+                        Log.Info("[rules] loaded from " + rules.LoadedFrom + " matchers=" + rules.Matchers.Count);
+                        var degradationLog = new List<string>();
+                        RenderStats stats = Renderer.Render(s_options.OutRoot, drive, rules, degradationLog);
+                        foreach (string line in degradationLog) Log.Info(line);
+                        Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                            "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5} refused={6}",
+                            stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs,
+                            stats.IndexPath, stats.Refused));
+                        Log.Info(string.Format(CultureInfo.InvariantCulture,
+                            "[render] volume={0} notes={1} links={2} degraded={3} skipped={4}",
+                            stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs));
+                        renderExit = Renderer.VerdictExitCode(stats);
+                    }
                 }
                 else if (!s_options.WriteInventory)
                 {
                     Log.Warn("[once] 清单未写盘，跳过渲染 / inventory was not written, skipping rendering");
                 }
 
+                if (renderExit != 0) return renderExit;
                 return sr.ExitCode;
             }
 
@@ -687,7 +701,7 @@ namespace FastDiskInfo
 
                 // 拉完再渲染（批次 3 的渲染链路在这里才对 Everything 卷生效）
                 // render only after the inventory is complete; this is what makes the rendering path work for Everything volumes
-                if (s_options.RenderAfterScan)
+                if (s_options.RenderAfterScan && complete)
                 {
                     if (!inventoryOk)
                     {
@@ -839,6 +853,7 @@ namespace FastDiskInfo
             opt.EnableWmi = s_options.EnableWmi;
             opt.SimulateArrival = s_options.SimulateArrival;
             opt.SimulateDelaySecs = s_options.SimulateDelaySecs;
+            opt.ChildStuckSeconds = s_options.ChildStuckSeconds;
             return Daemon.Run(opt);
         }
 
@@ -870,6 +885,15 @@ namespace FastDiskInfo
             }
 
             foreach (string line in degradationLog) Log.Info(line);
+
+            // R2-01：拒绝渲染时以专用退出码 17 返回（既有索引保持原样）
+            // R2-01: a refusal returns its own exit code 17; the existing index stays as it was
+            if (stats.Refused)
+            {
+                Console.Error.WriteLine("[RENDER] 拒绝渲染（保护既有索引）/ refusing to render to protect the existing index: " +
+                                        s_options.OnceDrive + " - " + stats.RefuseReason);
+                return 17;
+            }
 
             if (stats.InventoryMissing)
             {

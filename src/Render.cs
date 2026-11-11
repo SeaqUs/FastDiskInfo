@@ -53,6 +53,12 @@ namespace FastDiskInfo
         internal int StaleNotesRemoved;      // 清理掉的上一轮遗留笔记数 / notes deleted because a previous run left them
         internal int GlobalIndexVolumes;     // 全局索引里汇总到的卷数 / how many volumes the global index lists
         internal bool PostCheckFailed;       // 收尾自检失败（磁盘笔记数与统计不符）/ final self check failed
+        internal int PlannedNotes;           // 本轮计划写出的笔记数 / how many notes this run plans to write
+        internal long InventoryLines;        // 清单有效行数 / number of valid inventory lines
+        internal bool Refused;               // R2-01：因清单不可信而拒绝渲染 / refused to render because the inventory is untrusted
+        internal string RefuseReason = string.Empty;
+        internal int BackupMoved;            // R2-01：移入回收站的旧笔记数 / old notes moved into the trash folder
+        internal int StaleVolumeDirs;        // R2-03：因换卷标而归档的旧卷目录数 / old volume directories archived after a relabel
         internal string VolumeDir = string.Empty;
         internal string IndexPath = string.Empty;
         // 清单缺失标记：拿不到清单时不能静默产出空索引 / set when the inventory is missing so we never emit an empty index silently
@@ -61,6 +67,25 @@ namespace FastDiskInfo
 
     internal static class Renderer
     {
+        // R2-01：只有显式 --force-render 才允许「清单不可信也渲染」/ only an explicit --force-render may bypass the guard
+        private static bool s_forceRender;
+        internal static void SetForceRender(bool value) { s_forceRender = value; }
+
+        // 渲染结论 -> 退出码：拒绝 17、重名/自检失败 10、否则 0 / render verdict to exit code
+        internal static int VerdictExitCode(RenderStats stats)
+        {
+            if (stats == null) return 10;
+            if (stats.Refused) return 17;
+            if (stats.DuplicateNoteNames > 0 || stats.PostCheckFailed) return 10;
+            return 0;
+        }
+        // 统计树里会成篇的节点数 / count the nodes that will get their own note
+        private static int CountPlannedNotes(DirNode node)
+        {
+            int count = node.NoteName != null ? 1 : 0;
+            foreach (DirNode child in node.Dirs) count += CountPlannedNotes(child);
+            return count;
+        }
         private const int MaxNoteDepth = 5;
 
         // 卷目录名与盘标识 / volume directory name and volume tag
@@ -349,27 +374,31 @@ namespace FastDiskInfo
 
         // 该折叠节点下、拥有独立笔记的「挂靠子笔记」（其父没有笔记，因此需要在这里给出链接）
         // notes that hang below a folded node; their parent has no note, so the link has to live here
-        private static void AppendHangingNotes(StringBuilder sb, DirNode folded, List<string> links)
+        private static void AppendHangingNotes(StringBuilder sb, DirNode folded, List<string> links, HashSet<string> emitted)
         {
-            // 折叠目录下可能有多层：中间层若也被折叠，就把更深处成篇的笔记一并列出，保证可达
-            // a folded directory may have several levels; list every note further down so nothing becomes unreachable
-            AppendHangingNotesCore(sb, folded, links, 0);
+            // 折叠目录下可能有多层：中间层若也被折叠，就把更深处成篇的笔记一并列出，保证可达。
+            // R2-08：同一篇子笔记只列一次（emitted 由调用方跨段落共享）。
+            // a folded directory may have several levels; list every note further down so nothing becomes unreachable.
+            // R2-08: never list the same hanging note twice; the emitted set is shared across the whole note.
+            AppendHangingNotesCore(sb, folded, links, emitted, 0);
         }
 
-        private static void AppendHangingNotesCore(StringBuilder sb, DirNode folded, List<string> links, int guard)
+        private static void AppendHangingNotesCore(StringBuilder sb, DirNode folded, List<string> links,
+            HashSet<string> emitted, int guard)
         {
             if (guard > 64) return;
             foreach (DirNode child in folded.Dirs)
             {
                 if (child.NoteName != null)
                 {
+                    if (emitted != null && !emitted.Add(child.NoteName)) continue;
                     sb.Append("- 子笔记：[[").Append(child.NoteName).Append("]]  （真实路径 `")
-                      .Append(EscapeBrackets(child.FullPath)).Append("`）\n");
+                      .Append(child.FullPath).Append("`）\n");
                     links.Add(child.NoteName);
                 }
                 else
                 {
-                    AppendHangingNotesCore(sb, child, links, guard + 1);
+                    AppendHangingNotesCore(sb, child, links, emitted, guard + 1);
                 }
             }
         }
@@ -390,6 +419,49 @@ namespace FastDiskInfo
 
             ScanStateFile state = ScanStateFile.Load(statePath);
             if (state != null && !string.IsNullOrEmpty(state.Root)) volumeRoot = state.Root;
+
+            // R2-01：清单可信度前置校验 —— 不存在 / 0 字节 / 0 个有效行都算不可用，
+            // 绝不允许走到「清理既有笔记」的分支（那是不可逆的数据销毁）。
+            // R2-01: validate the inventory first. Missing, zero-byte or zero-line inventories are unusable and must
+            // never reach the cleanup branch, which would destroy the existing index irreversibly.
+            string inventoryProblem = null;
+            if (File.Exists(inventoryPath))
+            {
+                try
+                {
+                    if (new FileInfo(inventoryPath).Length == 0)
+                    {
+                        inventoryProblem = "清单文件为 0 字节 / inventory file is empty (0 bytes)";
+                    }
+                    else
+                    {
+                        long valid = 0;
+                        using (var counter = new StreamReader(new FileStream(inventoryPath, FileMode.Open, FileAccess.Read, FileShare.Read), Encoding.UTF8))
+                        {
+                            string line;
+                            while ((line = counter.ReadLine()) != null)
+                            {
+                                if (line.Trim().Length > 0) valid++;
+                            }
+                        }
+                        stats.InventoryLines = valid;
+                        if (valid == 0) inventoryProblem = "清单没有任何有效行 / inventory has no valid lines";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    inventoryProblem = "清单不可读 / inventory cannot be read: " + ex.GetType().Name + ": " + ex.Message;
+                }
+            }
+            else
+            {
+                inventoryProblem = "清单文件不存在 / inventory file does not exist";
+            }
+
+            // R2-02 / R2-10：上一轮「本工具写过的文件」清单
+            // R2-02 / R2-10: the previous manifest of files this tool wrote
+            string manifestPath = NoteManifest.PathFor(stateDir, letter);
+            NoteManifest previous = NoteManifest.Load(manifestPath);
 
             if (!File.Exists(inventoryPath))
             {
@@ -413,6 +485,38 @@ namespace FastDiskInfo
                     collisions[0], collisions[1]));
             }
 
+            // R2-01 第二道闸门：与本轮计划笔记数比较，归零或骤减（不足一半）一律拒绝
+            // R2-01 second gate: refuse when the planned note count is zero or drops below half of the previous run
+            stats.PlannedNotes = CountPlannedNotes(root);
+            if (inventoryProblem == null && previous != null && previous.Notes.Length > 0)
+            {
+                int prevNotes = previous.Notes.Length;
+                if (stats.PlannedNotes == 0)
+                {
+                    inventoryProblem = string.Format(CultureInfo.InvariantCulture,
+                        "本轮计划写出 0 篇笔记，上一轮是 {0} 篇 / this run plans 0 notes while the previous run wrote {0}", prevNotes);
+                }
+                else if (stats.PlannedNotes * 2 < prevNotes)
+                {
+                    inventoryProblem = string.Format(CultureInfo.InvariantCulture,
+                        "本轮计划 {0} 篇，不足上一轮 {1} 篇的一半 / this run plans {0} notes, fewer than half of the previous {1}",
+                        stats.PlannedNotes, prevNotes);
+                }
+            }
+
+            if (inventoryProblem != null && !s_forceRender)
+            {
+                stats.Refused = true;
+                stats.RefuseReason = inventoryProblem;
+                stats.InventoryMissing = true;
+                Log.Error("[render] 拒绝渲染，保留既有索引 / refusing to render, the existing index is left untouched: " + inventoryProblem);
+                return stats;
+            }
+            if (inventoryProblem != null)
+            {
+                Log.Warn("[render] --force-render 已指定，仍然渲染 / --force-render given, rendering anyway: " + inventoryProblem);
+            }
+
             string volumeDir = Path.Combine(outRoot, volumeDirName);
             if (!Directory.Exists(volumeDir)) Directory.CreateDirectory(volumeDir);
 
@@ -431,33 +535,59 @@ namespace FastDiskInfo
 
             stats.LinksWritten = links.Count;
 
-            // 清理上一轮遗留的生成笔记：名字规则变了（去重/转义）会让旧文件堆积，索引里出现幽灵条目
-            // remove generated notes left over from a previous run: renamed notes would otherwise pile up as ghosts
-            try
+            // R2-02：只清理「上一份清单里登记过、本轮不再生成」的文件，绝不按名字猜；
+            // 而且不直接删除，先移进 _state\trash\<时间戳>\ 保留，随时可回收。
+            // R2-02: only clean files recorded in the previous manifest that this run no longer produces; never guess by
+            // name, and move them into _state\trash\<timestamp>\ instead of deleting them outright.
+            if (previous == null)
             {
-                foreach (string stale in Directory.GetFiles(volumeDir, "*.md"))
+                Log.Info("[render] 无上一轮笔记清单，本轮不做任何清理 / no previous manifest, skipping cleanup entirely");
+            }
+            else
+            {
+                string trashDir = Path.Combine(outRoot, "_state", "trash",
+                    DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture), volumeDirName);
+                foreach (string prevName in previous.Notes)
                 {
-                    string name = Path.GetFileName(stale);
-                    if (written.Contains(name)) continue;
-                    if (!LinkCheck.IsGeneratedNoteName(Path.GetFileNameWithoutExtension(stale))) continue;
-                    File.Delete(stale);
-                    stats.StaleNotesRemoved++;
+                    string fileName = prevName + ".md";
+                    if (written.Contains(fileName)) continue;
+                    string source = Path.Combine(volumeDir, fileName);
+                    if (!File.Exists(source)) continue;
+                    try
+                    {
+                        if (!Directory.Exists(trashDir)) Directory.CreateDirectory(trashDir);
+                        string target = Path.Combine(trashDir, fileName);
+                        if (File.Exists(target)) File.Delete(target);
+                        File.Move(source, target);
+                        stats.BackupMoved++;
+                        stats.StaleNotesRemoved++;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("[render] 旧笔记移入回收站失败 / cannot move an old note into the trash: " +
+                                 fileName + " " + ex.GetType().Name + ": " + ex.Message);
+                    }
                 }
                 if (stats.StaleNotesRemoved > 0)
                 {
-                    Log.Info("[render] 清理上一轮遗留笔记 / removed stale notes: " + stats.StaleNotesRemoved);
+                    Log.Info("[render] 旧笔记已移入回收站 / old notes moved to trash: " + stats.StaleNotesRemoved + " -> " + trashDir);
                 }
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("[render] 清理遗留笔记失败 / cannot remove stale notes: " + ex.Message);
             }
 
             // 收尾自检：磁盘上的笔记数必须与统计相符（少了就是被覆盖/写失败）
             // final self check: the note count on disk must match the counters; a shortfall means overwrite or write failure
             try
             {
-                int onDisk = Directory.GetFiles(volumeDir, "*.md").Length;
+                // R2-10：只统计「本轮写的 + 上一轮清单里的」，卷目录里用户自己的 md 不再触发误报
+                // R2-10: count only our own files (current run plus previous manifest), so user markdown never trips this
+                var ours = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string w in written) ours.Add(w);
+                if (previous != null) foreach (string prevName in previous.Notes) ours.Add(prevName + ".md");
+                int onDisk = 0;
+                foreach (string f in Directory.GetFiles(volumeDir, "*.md"))
+                {
+                    if (ours.Contains(Path.GetFileName(f))) onDisk++;
+                }
                 int expected = stats.NotesWritten + 1; // + 总索引 / plus the master index
                 if (onDisk != expected)
                 {
@@ -470,6 +600,23 @@ namespace FastDiskInfo
             catch (Exception ex)
             {
                 Log.Warn("[render] 收尾自检无法执行 / post check could not run: " + ex.Message);
+            }
+
+            // R2-02：把本轮写出的文件名落盘，作为下一轮清理与自检的唯一依据
+            // R2-02: persist this run's file names; they are the only basis for the next cleanup and self check
+            try
+            {
+                var noteNames = new List<string>(written.Count);
+                foreach (string w in written)
+                {
+                    if (string.Equals(w, volumeTag + "_index.md", StringComparison.OrdinalIgnoreCase)) continue;
+                    noteNames.Add(Path.GetFileNameWithoutExtension(w));
+                }
+                NoteManifest.Save(manifestPath, letter, volumeTag, stats.InventoryLines, noteNames);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[render] 笔记清单保存失败 / cannot save the note manifest: " + ex.Message);
             }
 
             // 全局入口 / the global entry note
@@ -491,7 +638,7 @@ namespace FastDiskInfo
                 // FD-17: the title line needs escaping too, a directory name may contain characters that look like links
                 sb.Append("# ").Append(EscapeBrackets(node.Name)).Append('\n');
                 sb.Append("上级：[[").Append(parentLink).Append("]]\n\n");
-                sb.Append("原始路径：`").Append(EscapeBrackets(node.FullPath)).Append("`\n");
+                sb.Append("原始路径：`").Append(node.FullPath).Append("`\n");
                 // 深度口径：按真实路径深度计（折叠不会把深层目录算成浅层）
                 // depth rule: the real path depth is used, folding never makes a deep directory look shallow
                 sb.Append("层级：第 ").Append(node.Depth.ToString(CultureInfo.InvariantCulture)).Append(" 层（按真实路径深度）\n");
@@ -591,10 +738,13 @@ namespace FastDiskInfo
             if (folded.Count == 0) return;
 
             sb.Append("\n## 折叠与深层明细（不单独成篇，全部收在本笔记）\n");
+            // R2-08：整篇笔记共享一份「已列出的子笔记」，同一条只出现一次
+            // R2-08: one shared set per note so a hanging note is listed exactly once
+            var emitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (DirNode d in folded)
             {
                 sb.Append("\n### 深层：").Append(EscapeBrackets(RelativeTo(owner, d))).Append("\n");
-                sb.Append("原始路径：`").Append(EscapeBrackets(d.FullPath)).Append("`\n");
+                sb.Append("原始路径：`").Append(d.FullPath).Append("`\n");
                 sb.Append("层级：第 ").Append(d.Depth.ToString(CultureInfo.InvariantCulture)).Append(" 层 · 模式：")
                   .Append(RuleSet.ModeName(d.Mode));
                 if (d.RuleText.Length > 0) sb.Append("（规则：").Append(d.RuleText).Append("）");
@@ -604,7 +754,7 @@ namespace FastDiskInfo
                 {
                     sb.Append("\n已跳过：文件 ").Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
                       .Append(" 个，").Append(FormatSize(d.AggBytes)).Append("（按规则不展开明细）\n");
-                    AppendHangingNotes(sb, d, links);
+                    AppendHangingNotes(sb, d, links, emitted);
                     continue;
                 }
                 if (d.Mode == RenderMode.Summary)
@@ -612,7 +762,7 @@ namespace FastDiskInfo
                     sb.Append("\n汇总：文件 ").Append(d.AggFiles.ToString("N0", CultureInfo.InvariantCulture))
                       .Append(" 个 / 目录 ").Append(d.AggDirs.ToString("N0", CultureInfo.InvariantCulture))
                       .Append(" 个 / ").Append(FormatSize(d.AggBytes)).Append("（只出汇总，不列文件名）\n");
-                    AppendHangingNotes(sb, d, links);
+                    AppendHangingNotes(sb, d, links, emitted);
                     continue;
                 }
 
@@ -636,7 +786,7 @@ namespace FastDiskInfo
                         links.Add(owner.NoteName);
                     }
                 }
-                AppendHangingNotes(sb, d, links);
+                AppendHangingNotes(sb, d, links, emitted);
             }
         }
 
@@ -647,7 +797,7 @@ namespace FastDiskInfo
         {
             var sb = new StringBuilder();
             sb.Append("# ").Append(volumeTag).Append(" 存储设备索引\n\n");
-            sb.Append("原始路径：`").Append(EscapeBrackets(root.FullPath)).Append("`\n");
+            sb.Append("原始路径：`").Append(root.FullPath).Append("`\n");
             sb.Append("上级：[[_全部存储设备]]\n\n");
 
             sb.Append("## 概要\n\n");
@@ -688,6 +838,8 @@ namespace FastDiskInfo
 
             // 第一层子目录 / level 1 subdirectories
             sb.Append("\n## 第一层目录\n\n");
+            // 总索引里同样去重，避免同一篇子笔记被多个折叠行重复列出 / dedupe the same way inside the master index
+            var indexEmitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (DirNode d in root.Dirs)
             {
                 if (d.NoteName != null)
@@ -711,14 +863,14 @@ namespace FastDiskInfo
                       .Append(RuleSet.ModeName(d.Mode)).Append(" · 已折叠\n");
                     // 折叠目录下若有成篇的子笔记，必须在总索引里给出链接，否则那篇笔记只能靠映射表找到
                     // notes below a folded level-1 directory must be linked here, otherwise only the mapping table reaches them
-                    AppendHangingNotes(sb, d, links);
+                    AppendHangingNotes(sb, d, links, indexEmitted);
                 }
             }
 
             // 映射表 / the note to original path mapping table
             sb.Append("\n## 笔记映射表（笔记名 → 原始路径）\n\n");
             sb.Append("| 笔记 | 原始路径 |\n| --- | --- |\n");
-            sb.Append("| [[").Append(volumeTag).Append("_index]] | `").Append(EscapeBrackets(root.FullPath)).Append("` |\n");
+            sb.Append("| [[").Append(volumeTag).Append("_index]] | `").Append(root.FullPath).Append("` |\n");
             links.Add(volumeTag + "_index");
             var sortedMap = new List<string>(mapping);
             sortedMap.Sort(StringComparer.Ordinal);
@@ -728,7 +880,7 @@ namespace FastDiskInfo
                 if (tab < 0) continue;
                 string note = line.Substring(0, tab);
                 string path = line.Substring(tab + 1);
-                sb.Append("| [[").Append(note).Append("]] | `").Append(EscapeBrackets(path)).Append("` |\n");
+                sb.Append("| [[").Append(note).Append("]] | `").Append(path).Append("` |\n");
                 links.Add(note);
             }
 
@@ -785,28 +937,64 @@ namespace FastDiskInfo
                 try
                 {
                     if (!Directory.Exists(fragmentDir)) Directory.CreateDirectory(fragmentDir);
-                    File.WriteAllText(Path.Combine(fragmentDir, volumeTag + ".frag"), entry + "\n", new UTF8Encoding(false));
+                    // R2-03：片段里带上卷的身份（卷序列号），换卷标时才能认出「同一块盘的旧条目」
+                    // R2-03: the fragment carries the volume identity (serial) so a relabelled volume is detectable
+                    string mySerial = DirectEnumerator.VolumeSerial(ArgParser.DriveRoot(volumeTag.Substring(0, 1) + ":"));
+                    string fragBody = "serial=" + mySerial + "\n" + entry + "\n";
+                    File.WriteAllText(Path.Combine(fragmentDir, volumeTag + ".frag"), fragBody, new UTF8Encoding(false));
 
                     var lines = new List<string>();
                     foreach (string frag in Directory.GetFiles(fragmentDir, "*.frag"))
                     {
                         string tag = Path.GetFileNameWithoutExtension(frag);
-                        // 卷目录不存在 = 该卷的笔记已不在（改了卷标或被删），片段与条目一起清理
-                        // a missing volume directory means the notes are gone (relabelled or deleted), so drop both
+                        string text;
+                        try { text = File.ReadAllText(frag, Encoding.UTF8); }
+                        catch { continue; }
+
+                        string fragSerial = string.Empty;
+                        var payload = new List<string>();
+                        foreach (string raw in text.Split('\n'))
+                        {
+                            string line = raw.TrimEnd('\r').Trim();
+                            if (line.Length == 0) continue;
+                            if (line.StartsWith("serial=", StringComparison.Ordinal)) fragSerial = line.Substring(7).Trim();
+                            else payload.Add(line);
+                        }
+
+                        // R2-03：同一序列号却换了卷标 -> 旧卷目录整目录归档、片段删除
+                        // otherwise the global index would list the same physical disk twice forever
+                        if (fragSerial.Length > 0 && mySerial.Length > 0 && fragSerial == mySerial &&
+                            !string.Equals(tag, volumeTag, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string oldDir = Path.Combine(outRoot, tag);
+                            if (Directory.Exists(oldDir))
+                            {
+                                string archive = oldDir + ".stale-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+                                try
+                                {
+                                    Directory.Move(oldDir, archive);
+                                    stats.StaleVolumeDirs++;
+                                    Log.Warn("[render] 卷标已变更，旧卷目录已归档 / volume relabelled, old directory archived: " + oldDir + " -> " + archive);
+                                }
+                                catch (Exception ex)
+                                {
+                                    Log.Warn("[render] 旧卷目录归档失败 / cannot archive the old volume directory: " + ex.Message);
+                                }
+                            }
+                            try { File.Delete(frag); } catch { }
+                            staleFragments++;
+                            continue;
+                        }
+
+                        // 卷目录不存在 = 该卷的笔记已不在，片段与条目一起清理
+                        // a missing volume directory means the notes are gone, so drop both
                         if (!Directory.Exists(Path.Combine(outRoot, tag)))
                         {
                             try { File.Delete(frag); } catch { }
                             staleFragments++;
                             continue;
                         }
-                        string text;
-                        try { text = File.ReadAllText(frag, Encoding.UTF8); }
-                        catch { continue; }
-                        foreach (string raw in text.Split('\n'))
-                        {
-                            string line = raw.TrimEnd('\r').Trim();
-                            if (line.Length > 0) lines.Add(line);
-                        }
+                        foreach (string line in payload) lines.Add(line);
                     }
                     lines.Sort(StringComparer.Ordinal);
                     volumeCount = lines.Count;
@@ -876,6 +1064,9 @@ namespace FastDiskInfo
 
         // 原始路径里可能真的含 [ 或 ]（实测 C: 上就有名为 "[[" 的目录），直接写进正文会被当成双链
         // a real path may contain [ or ] (a directory literally named "[[" was found on C:), which would become a stray link
+        // R2-07：只用于标题与普通文本；行内代码段（反引号内）里的路径不转义，否则会变成不存在的路径
+        // R2-07: use this for headings and prose only. Paths inside inline code spans are NOT escaped, otherwise the
+        // rendered path would contain backslashes that do not exist on disk.
         internal static string EscapeBrackets(string s)
         {
             if (string.IsNullOrEmpty(s)) return "无";
