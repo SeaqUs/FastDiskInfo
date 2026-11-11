@@ -675,7 +675,7 @@ namespace FastDiskInfo
                 sw.Stop();
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                     "[ONCE] done entries={0} reported={1} match={2} folders={3} files={4} bytes={5} elapsed={6:F1}s rate={7:F0}/s worst_page={8:F0}ms empty_names={9}",
-                    seen, total, seen == total, folders, files, bytes, sw.Elapsed.TotalSeconds,
+                    seen, total, offset >= total, folders, files, bytes, sw.Elapsed.TotalSeconds,
                     seen / Math.Max(0.001, sw.Elapsed.TotalSeconds), worstPageMs, emptyNames));
 
                 Log.Info(string.Format(CultureInfo.InvariantCulture,
@@ -685,7 +685,23 @@ namespace FastDiskInfo
                 // Everything 引擎也要写状态文件，否则守护每次启动都会重扫整卷
                 // the Everything engine must persist a state file too, otherwise every daemon start rescans the whole volume
                 bool inventoryOk = inventoryLines > 0 && File.Exists(inventoryPath) && new FileInfo(inventoryPath).Length > 0;
-                bool complete = seen == total && inventoryOk;
+                // 完成判定以「分页游标是否推进到总量」为准，不能用「清单行数 == 总量」：
+                // 续拉时清单里会有上一轮重复写入的行，扫描期间文件系统还会增长，行数天然会超过总量。
+                // Completeness is judged by the paging cursor reaching the reported total, not by counting inventory
+                // lines: a resumed run re-writes a few already-present rows and the volume grows during the scan,
+                // so the line count legitimately exceeds the total reported at the start of the run.
+                // 允许一页的容差：扫描期间文件系统会持续变化（本工具自己就在往输出根写日志），
+                // 起始取到的总量与最后一页之间常常差几条，否则整卷永远判不成 complete、也就永远不渲染。
+                // One page of tolerance: the volume keeps changing during a long scan (this tool itself writes logs),
+                // so the total taken at the start can differ from the last page by a few entries. Without the tolerance
+                // a full-volume scan could never be judged complete and would never render.
+                long tolerance = Math.Max(64L, s_options.PageSize > 0 ? (long)s_options.PageSize : 4096L);
+                bool complete = inventoryOk && offset + tolerance >= total;
+                if (complete && offset < total)
+                {
+                    Log.Warn("[once] 扫描期间总量有变化，按完成处理 / volume changed during the scan, treating as complete: offset=" +
+                             offset + " total=" + total + " diff=" + (total - offset));
+                }
                 if (seen == total && !inventoryOk)
                 {
                     Log.Error("[once] 全量翻页完成但没有可用清单，不能标 complete / paged everything but no usable inventory, refusing to mark complete");
@@ -827,7 +843,7 @@ namespace FastDiskInfo
             st.Counters.Files = files;
             st.Counters.Bytes = bytes;
             st.LastError = complete ? string.Empty
-                : (inventoryOk ? "truncated at " + seen + " of " + reported
+                : (inventoryOk ? "truncated at offset " + seen + " of " + reported
                                : "engine=everything, no inventory, notes not generated");
             if (!string.IsNullOrEmpty(s_options.Fingerprint)) st.Fingerprint = s_options.Fingerprint;
             st.Save(path);

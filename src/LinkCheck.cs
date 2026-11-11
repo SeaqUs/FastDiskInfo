@@ -77,6 +77,11 @@ namespace FastDiskInfo
                     string target = NormalizeTarget(raw);
                     if (target.Length == 0) continue;
 
+                    // 真正的双链目标一定是「裸笔记名」；含盘符/反斜杠/冒号等路径字符的，是在行内代码段里被
+                    // 误当成链接的真实路径（例如目录名本身叫 [[，代码段里写成 \[[），不算链接、不判悬空。
+                    // A real wikilink target is always a bare note name. Anything carrying path characters comes from a
+                    // code span holding a real path (a directory literally named [[ renders as \[[), so it is not a link.
+                    if (target.IndexOfAny(s_pathChars) >= 0) continue;
                     bool resolved = byName.ContainsKey(target);
                     if (!resolved)
                     {
@@ -245,6 +250,9 @@ namespace FastDiskInfo
 
         // R2-07 配套：行内代码段（反引号内）里的路径不再转义，因此双链括号可能出现在里面——它不是链接，先剔除
         // companion to R2-07: paths inside inline code spans are no longer escaped, so double brackets may appear there
+        // 链接目标里不允许出现的字符（反斜杠、斜杠、冒号、通配符、引号、尖括号、竖线）：出现即说明不是笔记名
+        // characters that can never appear in a note name; their presence means the target is a real path, not a link
+        private static readonly char[] s_pathChars = new char[] { (char)92, (char)47, (char)58, (char)42, (char)63, (char)34, (char)60, (char)62, (char)124 };
         internal static string StripInlineCode(string text)
         {
             if (string.IsNullOrEmpty(text)) return text;
