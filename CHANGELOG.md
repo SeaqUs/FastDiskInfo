@@ -255,3 +255,24 @@
 - **回归**：编译 0 警告；`--version` / `--selftest` OK；`--once E:` 43 篇笔记 6 降级 5 跳过；`--verify-links` 94370/94370 可解析、dangling=0、反链 41226/41226、mapping_mismatch=0。
 
 **未做（按协调方指令跳过）**：FD-13（`--subtree` 绝对路径语义）、FD-17（渲染转义，等折叠方案）、FD-18（死参数）、FD-14/15/16/19/20 低危项（不为它们额外花时间）。
+## 2026-11-11 18:15-18:40 批次 2B-Lite（剩余低危项：FD-14/16/18/19/20）
+
+范围：只动非渲染结构，不碰笔记折叠/层数/命名。
+
+| 时间 | 编号 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 18:22 | FD-14 | 非法转义不再吞掉反斜杠：按原文保留（`\` + 字符）+ 前 5 次告警 + 计数节流 | `src\ScanState.cs` | +20 行 |
+| 18:26 | FD-16 | 单实例互斥改为 `Global\FastDiskInfo.Daemon.<out哈希>`（跨登录会话 + 每个输出根一把锁） | `src\Daemon.cs` | +20 行 |
+| 18:28 | FD-19 | 时间戳统一为 UTC ISO-8601（`Z` 后缀）+ 状态文件新增 `"timeZone": "UTC"`；新增 `NowUtcIso` / `ParseStamp`（兼容旧本地时间戳）；守护判活改用 UTC | `src\ScanState.cs`、`src\Daemon.cs`、`src\ScanTask.cs`、`src\Program.cs` | +50/-2 |
+| 18:30 | FD-20 | 实测 8 字节 HWND **会破坏协议**（Everything 不再应答）→ 保持 32 位 DWORD，但越界改为抛错（绝不静默截断） | `src\EverythingClient.cs` | +11 行 |
+| 18:21 | FD-18 | 删除死参数 `--child`（Args 字段、解析分支、守护侧传参） | `src\Args.cs`、`src\Daemon.cs` | -14 行 |
+
+### 批次 2B-Lite 验证证据
+
+- **FD-14 对照**（探针 `tmp\Fd14Probe.cs` 逐字符复刻新旧实现）：同一段 `a\d87\data` → 旧 `ad87data`（反斜杠被吞、路径分隔符丢失），新 `a\d87\data`（原样保留，渲染层 `[json] 非法转义序列 kept as-is: '\d'` 告警）；合法转义 `a\\d87\\data` 不受影响。
+- **FD-14 渲染侧**：同一份非法转义清单渲染出 `L1_a.md` / `L2_d87.md` / `L3_data.md` 三层（修复前是单篇 `L1_ad87data.md`）。
+- **FD-16 权限实测**：`tmp\MutexProbe.exe` 在受限令牌（`CHICKENCOFFIN\王嘉乐`，64 位）下 `Global\FastDiskInfo.Probe.Test` 与 `Global\FastDiskInfo.Daemon` **均创建成功** → 选「改代码用 Global」，同时按报告建议加输出根哈希：同一 `--out` 起第二个守护 → `[daemon] 已有守护在运行，本实例退出` + 退出码 12；不同 `--out` 起两个 → 两个都存活（`P1_ALIVE=1 P2_ALIVE=1`）。
+- **FD-19**：状态文件出现 `"startedAt": "2026-11-11T10:35:11Z"` / `"updatedAt": "2026-11-11T10:35:12Z"` / `"timeZone": "UTC"`（本地 18:35 ↔ UTC 10:35 差 8 小时，符合东八区）。
+- **FD-20**：把 `reply_hwnd` 临时改成 8 字节 IntPtr 后 `--selftest` → `totitems=0`（Everything 不再应答、退出码 1）；回退 32 位并加越界抛错后 → `totitems=2428438`、自检通过。**结论：协议字段是 32 位，报告里的「理论截断」不可用扩容解决，改为显式失败。**
+- **FD-18**：`--once E: --child` → `参数错误 / argument error: 无法识别的参数 / unknown option: --child` + 退出码 64。
+- **回归**：编译 0 警告；`--selftest` OK（totitems=2428438）；`--once E:` 43 篇笔记 / 6 降级 / 5 跳过；`--verify-links` 94382/94382 可解析、dangling=0、反链 41229/41229、mapping_mismatch=0。
