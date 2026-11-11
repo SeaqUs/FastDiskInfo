@@ -376,7 +376,21 @@ namespace FastDiskInfo
                 // 收尾：提交剩余队列、写终态 / finalize: commit the remaining journal and write the final state
                 long finalOffset = journal.Flush();
                 state.JournalBytes = finalOffset;
-                state.ScanState = stopRequested || stack.Count > 0 ? "partial" : "complete";
+
+                // FD-12：卷根/子树根在扫描途中消失（拔盘、网盘断线）时不能按 complete 收尾，
+                // 否则守护此后永久跳过该卷，索引只到断线那一刻却装作完整。
+                // FD-12: if the scan root vanished mid-scan (unplugged drive, dropped network share) never finish as
+                // complete, otherwise the daemon would skip the volume forever and the index would silently be partial.
+                bool rootGone = !Directory.Exists(scanRoot);
+                if (rootGone)
+                {
+                    counters.ErrorDirs++;
+                    Log.Error("[scan] 扫描根已不存在，判定为中断 / scan root no longer exists, marking interrupted: " + scanRoot);
+                    state.LastError = "scan root disappeared during the scan (unplugged or dropped): " + scanRoot;
+                }
+
+                state.ScanState = (stopRequested || stack.Count > 0 || rootGone) ? "partial" : "complete";
+                if (rootGone) state.ScanState = "interrupted";
                 state.Save(statePath);
 
                 result.Counters = counters;

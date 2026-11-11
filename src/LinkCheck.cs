@@ -18,8 +18,12 @@ namespace FastDiskInfo
         internal readonly List<string> BackLinkMissing = new List<string>();
         internal int BackLinkChecks;
         internal int BackLinkOk;
+        // FD-11：新增的三类可失败断言 / three new failing assertions introduced by FD-11
+        internal int AmbiguousNames;                  // 同名笔记跨多个位置（Obsidian 解析会歧义）
+        internal readonly List<string> MappingMismatch = new List<string>();   // 映射表与磁盘笔记数不符
+        internal readonly List<string> MissingNotes = new List<string>();      // 映射表列了但磁盘没有
 
-        internal bool Ok { get { return Dangling.Count == 0; } }
+        internal bool Ok { get { return Dangling.Count == 0 && MappingMismatch.Count == 0 && MissingNotes.Count == 0; } }
     }
 
     internal static class LinkCheck
@@ -33,14 +37,24 @@ namespace FastDiskInfo
                 return result;
             }
 
-            // 收集所有笔记文件，建立「文件名 -> 路径」索引 / index every note file by file name
-            var byName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            // 收集所有笔记文件，建立「文件名 -> 路径列表」索引 / index every note file, keeping every path per name
+            // FD-11：改成一对多。原先「第一个命中即保留」，跨卷同名笔记会让第二个卷里的同名链接被判成可解析，
+            // 从而掩盖「指错了卷」这类问题。
+            // FD-11: one-to-many. The old "keep the first hit" rule made same-named notes in a second volume look
+            // resolvable, hiding links that actually point at the wrong volume.
+            var byName = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var allFiles = new List<string>();
             foreach (string f in Directory.GetFiles(outRoot, "*.md", SearchOption.AllDirectories))
             {
                 allFiles.Add(f);
                 string name = Path.GetFileNameWithoutExtension(f);
-                if (!byName.ContainsKey(name)) byName.Add(name, f);
+                List<string> list;
+                if (!byName.TryGetValue(name, out list))
+                {
+                    list = new List<string>();
+                    byName.Add(name, list);
+                }
+                list.Add(f);
             }
 
             foreach (string file in allFiles)
@@ -118,7 +132,102 @@ namespace FastDiskInfo
                 }
             }
 
+            // FD-11：同名笔记跨多个位置时，Obsidian 的 [[名字]] 解析会有歧义（它只取其中一份）
+            // FD-11: a note name that exists in more than one place is ambiguous for Obsidian, which picks just one
+            foreach (var pair in byName)
+            {
+                if (pair.Value.Count > 1)
+                {
+                    result.AmbiguousNames += pair.Value.Count - 1;
+                    if (result.AmbiguousNames <= 5)
+                    {
+                        Log.Warn("[links] 同名笔记多处存在（链接有歧义）/ duplicated note name: '" + pair.Key + "' x" + pair.Value.Count);
+                    }
+                }
+            }
+
+            // FD-11：逐卷核对「映射表行数 / 笔记是否真实存在 / 同一名字是否重复」——这三项能抓住
+            // 「两行映射指向同一个文件」这类被 FD-02 掩盖的静默覆盖，而单纯的链接存在性检查永远看不见。
+            // FD-11: per-volume check of mapping rows, note existence and duplicate names. These catch silent overwrites
+            // (two mapping rows pointing at one file), which a pure "target exists" check can never see.
+            VerifyVolumeMappings(outRoot, result);
+
             return result;
+        }
+
+        // 逐卷核对映射表 / per-volume mapping verification
+        private static void VerifyVolumeMappings(string outRoot, LinkCheckResult result)
+        {
+            foreach (string volumeDir in Directory.GetDirectories(outRoot))
+            {
+                string dirName = Path.GetFileName(volumeDir);
+                if (dirName.StartsWith("_", StringComparison.Ordinal)) continue;
+                string indexPath = Path.Combine(volumeDir, dirName + "_index.md");
+                if (!File.Exists(indexPath)) continue;
+
+                string text;
+                try { text = File.ReadAllText(indexPath, Encoding.UTF8); }
+                catch { continue; }
+
+                // 映射表行形如：| [[L3_xxx]] | `C:\path\to\dir` |
+                var mappedNames = new List<string>();
+                var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int dupInMapping = 0;
+                using (var reader = new StringReader(text))
+                {
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        string trimmed = line.TrimStart();
+                        if (!trimmed.StartsWith("| [[", StringComparison.Ordinal)) continue;
+                        int open = trimmed.IndexOf("[[", StringComparison.Ordinal);
+                        int close = trimmed.IndexOf("]]", open + 2, StringComparison.Ordinal);
+                        if (open < 0 || close <= open) continue;
+                        string name = NormalizeTarget(trimmed.Substring(open + 2, close - open - 2));
+                        if (name.Length == 0) continue;
+                        // 总索引自己那一行（指向卷根）不计入「笔记行数」/ the row pointing at the volume root is not a note row
+                        if (string.Equals(name, dirName + "_index", StringComparison.OrdinalIgnoreCase)) continue;
+                        mappedNames.Add(name);
+                        if (!seenNames.Add(name)) dupInMapping++;
+                    }
+                }
+
+                int onDisk = 0;
+                foreach (string f in Directory.GetFiles(volumeDir, "*.md"))
+                {
+                    string n = Path.GetFileNameWithoutExtension(f);
+                    if (n.EndsWith("_index", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!IsGeneratedNoteName(n)) continue;
+                    onDisk++;
+                    if (!seenNames.Contains(n))
+                    {
+                        if (result.MissingNotes.Count < 20)
+                            result.MissingNotes.Add(dirName + ": 笔记存在但不在映射表 / on disk but not mapped: " + n);
+                    }
+                }
+
+                if (dupInMapping > 0)
+                {
+                    result.MappingMismatch.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "{0}: 映射表有 {1} 行重复名字 / {1} duplicate names in the mapping table", dirName, dupInMapping));
+                }
+
+                if (mappedNames.Count != onDisk)
+                {
+                    result.MappingMismatch.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "{0}: 映射表 {1} 行，磁盘笔记 {2} 篇 / mapping rows {1} vs notes on disk {2}", dirName, mappedNames.Count, onDisk));
+                }
+
+                // 映射表里声明的笔记必须真实存在 / every mapped note must exist on disk
+                foreach (string name in mappedNames)
+                {
+                    if (!File.Exists(Path.Combine(volumeDir, name + ".md")))
+                    {
+                        if (result.MissingNotes.Count < 20)
+                            result.MissingNotes.Add(dirName + ": 映射表声明但文件不存在 / mapped but missing: " + name);
+                    }
+                }
+            }
         }
 
         // 围栏代码块里的 [[...]] 不是链接（例如规则降级清单里的路径），校验前先剔除

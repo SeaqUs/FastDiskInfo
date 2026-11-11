@@ -365,7 +365,7 @@ namespace FastDiskInfo
             }
 
             // 引擎决策（批次 2 起由 EngineSelector 统一判定）/ engine decision, handled by EngineSelector since batch 2
-            EngineDecision decision = EngineSelector.Decide(drive, s_options.Engine, s_options.QueryTimeoutMs);
+            EngineDecision decision = EngineSelector.Decide(drive, s_options.Engine, s_options.QueryTimeoutMs, s_options.Subtree);
             string engine = decision.Engine;
             Log.Info("[engine] drive=" + drive + " " + decision.Describe());
             Console.WriteLine("[ONCE] engine=" + engine + " reason='" + decision.Reason + "'");
@@ -481,12 +481,48 @@ namespace FastDiskInfo
                 string driveRoot = ArgParser.DriveRoot(drive);
                 long inventoryLines = 0;
                 StreamWriter inventory = null;
+
+                // FD-08：Everything 引擎原先完全没有续跑能力，29 分钟的全量翻页被任何中断打回原点。
+                // 现在把「清单已有行数」当作 offset 锚点（翻页是按名字升序的，行数即已处理条数），
+                // 续跑时以追加方式继续写清单、从该 offset 继续翻页。索引变动会让这个锚点有偏差，
+                // 因此续跑结果在状态里显式标注为 estimate（如实，不假装精确）。
+                // FD-08: the Everything engine had no resume at all, so any interruption threw away the whole paging run.
+                // The inventory line count is now used as the offset anchor (paging is name-ordered), the inventory is
+                // appended to, and paging continues from that offset. Live index churn makes this an estimate, which is
+                // recorded as such in the state file instead of pretending to be exact.
+                long resumeOffset = 0;
+                bool resuming = false;
+                if (s_options.Resume && s_options.WriteInventory && File.Exists(inventoryPath))
+                {
+                    try
+                    {
+                        int lines = 0;
+                        using (var counter = new StreamReader(new FileStream(inventoryPath, FileMode.Open, FileAccess.Read, FileShare.Read), Encoding.UTF8))
+                        {
+                            while (counter.ReadLine() != null) lines++;
+                        }
+                        if (lines > 0)
+                        {
+                            resuming = true;
+                            resumeOffset = lines;
+                            inventoryLines = lines;
+                            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                                "[once] everything 续跑，从 offset={0} 继续（清单已有 {0} 行）/ resuming from offset={0}", lines));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("[once] 续跑锚点读取失败，将从 0 开始 / cannot read the resume anchor, starting over: " + ex.Message);
+                    }
+                }
+
                 if (s_options.WriteInventory)
                 {
                     try
                     {
-                        if (File.Exists(inventoryPath)) File.Delete(inventoryPath);
-                        inventory = new StreamWriter(new FileStream(inventoryPath, FileMode.Create, FileAccess.Write, FileShare.Read),
+                        if (!resuming && File.Exists(inventoryPath)) File.Delete(inventoryPath);
+                        inventory = new StreamWriter(new FileStream(inventoryPath,
+                            resuming ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.Read),
                             new UTF8Encoding(false));
                     }
                     catch (Exception ex)
@@ -498,8 +534,25 @@ namespace FastDiskInfo
 
                 var sw = Stopwatch.StartNew();
                 long seen = 0, files = 0, folders = 0, bytes = 0, emptyNames = 0;
-                uint offset = 0;
+                uint offset = (uint)resumeOffset;
+                seen = resumeOffset;
+
+                // 续跑时计数要接着上次的累计值，不能从 0 重新算（否则状态里的总量会退回本轮增量）
+                // on resume the counters must continue from the previous totals, otherwise the state only reflects this run
+                if (resuming)
+                {
+                    ScanStateFile prior = ScanStateFile.Load(ScanStateFile.PathFor(stateDir, drive.Substring(0, 1).ToUpperInvariant()));
+                    if (prior != null)
+                    {
+                        files = prior.Counters.Files;
+                        folders = prior.Counters.Folders;
+                        bytes = prior.Counters.Bytes;
+                        Log.Info(string.Format(CultureInfo.InvariantCulture,
+                            "[once] 续跑累计基数 files={0} folders={1} bytes={2} / continuing from previous totals", files, folders, bytes));
+                    }
+                }
                 DateTime lastReport = DateTime.Now;
+                DateTime lastCheckpoint = DateTime.Now;
                 double worstPageMs = 0;
 
                 try
@@ -566,6 +619,24 @@ namespace FastDiskInfo
                         Log.Progress(string.Format(CultureInfo.InvariantCulture,
                             "once drive={0} entries={1}/{2} folders={3} files={4} elapsed={5:F1}s rate={6:F0}/s",
                             drive, seen, total, folders, files, sw.Elapsed.TotalSeconds, seen / Math.Max(0.001, sw.Elapsed.TotalSeconds)));
+                    }
+
+                    // FD-08：每 60 秒把进度落盘（清单先 flush，再写状态），被中断后可从清单行数续跑
+                    // FD-08: checkpoint every 60 seconds (flush the inventory first, then the state) so an interruption
+                    // can resume from the inventory line count
+                    if ((DateTime.Now - lastCheckpoint).TotalSeconds >= 60)
+                    {
+                        lastCheckpoint = DateTime.Now;
+                        try
+                        {
+                            if (inventory != null) inventory.Flush();
+                            WriteEverythingCheckpoint(drive, total, seen, folders, files, bytes,
+                                "in progress (estimate), everything engine, offset=" + seen);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warn("[once] 断点落盘失败 / checkpoint failed: " + ex.GetType().Name + ": " + ex.Message);
+                        }
                     }
 
                     if (offset >= total) break;
@@ -642,6 +713,30 @@ namespace FastDiskInfo
             }
         }
 
+        // FD-08：Everything 引擎的进度断点（partial + 偏移说明），供 --resume 续跑使用
+        // FD-08: progress checkpoint for the Everything engine (partial plus the offset note) used by --resume
+        private static void WriteEverythingCheckpoint(string drive, uint reported, long seen, long folders, long files,
+            long bytes, string note)
+        {
+            string stateDir = Path.Combine(s_options.OutRoot, "_state");
+            if (!Directory.Exists(stateDir)) Directory.CreateDirectory(stateDir);
+            string volumeId = drive.Substring(0, 1).ToUpperInvariant();
+            string path = ScanStateFile.PathFor(stateDir, volumeId);
+            ScanStateFile st = ScanStateFile.Load(path);
+            if (st == null) st = new ScanStateFile();
+            st.VolumeId = volumeId;
+            st.Root = ArgParser.DriveRoot(drive);
+            st.Engine = "everything";
+            st.ScanState = "partial";
+            if (string.IsNullOrEmpty(st.StartedAt))
+                st.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            st.Counters.Folders = folders;
+            st.Counters.Files = files;
+            st.Counters.Bytes = bytes;
+            st.LastError = note;
+            if (!string.IsNullOrEmpty(s_options.Fingerprint)) st.Fingerprint = s_options.Fingerprint;
+            st.Save(path);
+        }
         // 相对盘根的路径（Everything 返回的是全路径）/ make a path relative to the volume root
         private static string RelativeToRoot(string fullPath, string driveRoot)
         {
@@ -807,7 +902,12 @@ namespace FastDiskInfo
                 "[LINKS] files={0} links_total={1} links_resolved={2} dangling={3} backlink_checks={4} backlink_ok={5} backlink_missing={6}",
                 r.FilesScanned, r.LinksTotal, r.LinksResolved, r.Dangling.Count, r.BackLinkChecks, r.BackLinkOk, r.BackLinkMissing.Count));
             foreach (string d in r.Dangling) Console.WriteLine("  DANGLING " + d);
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "[LINKS] ambiguous={0} mapping_mismatch={1} missing_notes={2}",
+                r.AmbiguousNames, r.MappingMismatch.Count, r.MissingNotes.Count));
             foreach (string b in r.BackLinkMissing) Console.WriteLine("  BACKLINK " + b);
+            foreach (string m in r.MappingMismatch) Console.WriteLine("  MAPPING " + m);
+            foreach (string n in r.MissingNotes) Console.WriteLine("  NOTE " + n);
             Log.Info(string.Format(CultureInfo.InvariantCulture,
                 "[links] files={0} total={1} resolved={2} dangling={3} backlink_ok={4}/{5}",
                 r.FilesScanned, r.LinksTotal, r.LinksResolved, r.Dangling.Count, r.BackLinkOk, r.BackLinkChecks));
