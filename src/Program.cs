@@ -129,8 +129,47 @@ namespace FastDiskInfo
         }
 
         // ---- --selftest ----
+        // B5.1：自检需要一个可写输出根。未显式给 --out 时（默认值 C:\FastDiskInfo 在受限令牌或普通用户下常常不可写），
+        // 依次退到 %LOCALAPPDATA%\FastDiskInfo\selftest 与 %TEMP%\FastDiskInfo\selftest，并打印实际使用的路径。
+        // B5.1: the self test needs a writable output root. Without an explicit --out the default C:\FastDiskInfo is often
+        // not writable (restricted token or a normal user account), so it falls back to %LOCALAPPDATA% then %TEMP% and
+        // prints the path actually used. An explicit --out is never overridden: if it is not writable that is a real error.
+        private static void ResolveSelfTestOutRoot()
+        {
+            if (s_options.OutRootExplicit) return;
+
+            var candidates = new List<string>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(local)) candidates.Add(Path.Combine(local, "FastDiskInfo", "selftest"));
+            string tempPath = Path.GetTempPath();
+            if (!string.IsNullOrEmpty(tempPath)) candidates.Add(Path.Combine(tempPath, "FastDiskInfo", "selftest"));
+
+            foreach (string candidate in candidates)
+            {
+                try
+                {
+                    if (!Directory.Exists(candidate)) Directory.CreateDirectory(candidate);
+                    string probe = Path.Combine(candidate, ".write-probe-" + DateTime.Now.Ticks.ToString(CultureInfo.InvariantCulture));
+                    File.WriteAllText(probe, "ok", new UTF8Encoding(false));
+                    File.Delete(probe);
+                    s_options.OutRoot = candidate;
+                    Console.WriteLine("[OUT] 未指定 --out，自检使用临时输出根 / no --out given, self test uses a temporary output root: " + candidate);
+                    return;
+                }
+                catch (Exception)
+                {
+                    // 换下一个候选 / try the next candidate
+                }
+            }
+
+            // 全部候选都不可写：保留默认值，让后面的可写检查照常报错
+            // every candidate failed: keep the default and let the writable check below report the failure
+            Console.WriteLine("[OUT] 未指定 --out，也没有可写的临时目录，仍用默认输出根 / no writable temp directory, keeping the default root: " + s_options.OutRoot);
+        }
+
         private static int RunSelfTest()
         {
+            ResolveSelfTestOutRoot();
             InitLogging();
             int problems = 0;
 

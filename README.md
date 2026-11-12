@@ -34,7 +34,7 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 | --- | --- |
 | `--version` | 显示版本 |
 | `--help` | 显示帮助 |
-| `--selftest [--full-count --drive C: --max-pages N]` | 环境自检；`--full-count` 会整卷翻页校验计数 |
+| `--selftest [--full-count --drive C: --max-pages N]` | 环境自检；`--full-count` 会整卷翻页校验计数。**不带 `--out` 时会自动改用临时输出根**（`%LOCALAPPDATA%\FastDiskInfo\selftest`，不可写则退到 `%TEMP%\FastDiskInfo\selftest`）并在 `[OUT]` 行打印实际路径，因此裸跑也能通过 |
 | `--once <盘符>` | 单次扫描后退出（扫描完自动渲染 Markdown） |
 | `--daemon` | 常驻守护：启动扫一次 + 新设备接入扫描 |
 | `--render <盘符>` | 用已有清单重新渲染 Markdown |
@@ -113,12 +113,31 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 详见 `DESIGN.md` 第十八节。要点：
 
 - WMI `Win32_VolumeChangeEvent` 在受限令牌下可能被拒（自动退回 15 秒轮询）。
-- `C:\FastDiskInfo` 需部署身份可写（开发环境用 `--out` 指向其它目录验证）。
+- 程序默认输出根是 `C:\FastDiskInfo`，该目录需部署身份可写；若部署身份无法在盘根建目录，用 `--out` 指向其它可写目录（本机实际部署口径见第 6.1 节）。
 - C 盘首次全量扫描约 29 分钟（Everything 引擎，238 万条实测）。
 - 大卷渲染将整棵清单读入内存，238 万条目内存峰值尚未实测。
 - 无 `--force` 强制重扫（目前删 `_state\<卷>.state.json` 达到同样效果）。
 - 子进程失败无退避、无并发上限。
 - 索引为「快照」：卷内内容变化不会自动触发重扫，需手动重扫。
+
+### 6.1 本机实际部署口径 / This machine's actual deployment layout
+
+程序的**默认值仍是 `C:\FastDiskInfo`**（不做改动）；本机因为盘根目录 `C:\FastDiskInfo` 任何会话工作区都覆盖不到、且部署无法提权，实际部署到用户目录下：
+
+| 用途 | 本机路径 |
+| --- | --- |
+| 输出根（索引 + `_state` + `_logs`） | `C:\DeepSeekHarness\FastDiskInfo\index\` |
+| 可执行文件 | `C:\DeepSeekHarness\FastDiskInfo\FastDiskInfo.exe` |
+| 规则文件 | `C:\DeepSeekHarness\FastDiskInfo\rules.json` |
+| 日志目录 | `C:\DeepSeekHarness\FastDiskInfo\index\_logs\`（日志始终跟随 `--out`） |
+
+启动命令（三个参数都要写全，`--out` 必须显式给出）：
+
+```powershell
+C:\DeepSeekHarness\FastDiskInfo\FastDiskInfo.exe --daemon --out C:\DeepSeekHarness\FastDiskInfo\index --rules C:\DeepSeekHarness\FastDiskInfo\rules.json
+```
+
+规则文件放在 exe 同目录，是因为载入顺序里「exe 同目录 `rules.json`」优先级高于内置默认，以后调规则不必改启动命令行。
 
 ---
 
