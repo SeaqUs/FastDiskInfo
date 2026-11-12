@@ -347,3 +347,19 @@
 7. **R2-07**：造 `D1\[[` 与 `D1\a[b]c` 两个真实目录 → 笔记标题 `# a\[b\]c`（转义），`原始路径：`C:\…\D1\a[b]c`` **原样无反斜杠**，`--verify-links` 全绿。
 8. **R2-08**：`Top -> summary` + `except Top\cache -> full` 场景下，总索引的「子笔记」行只出现一次，重复计数 **0**。
 9. **回归**：编译 **0 警告**；`--selftest` OK；`--once E:` 37 篇笔记；`--verify-links` 根目录 `6858/6858 可解析、dangling=0、反链 2240/2240、ambiguous=0、mapping_mismatch=0`；三卷根 `6618/6618 … ambiguous=0`。
+## 2026-11-12 18:50-20:05 B5.1（维护性小修：--selftest 可写兜底 + 部署口径文档同步）
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 19:05 | 参数 | 新增 `OutRootExplicit` 标记，记录 `--out` 是否显式给出 | `src\Args.cs` | +5 行 |
+| 19:15 | 自检 | 新增 `ResolveSelfTestOutRoot()`：未显式给 `--out` 时依次尝试 `%LOCALAPPDATA%\FastDiskInfo\selftest` → `%TEMP%\FastDiskInfo\selftest`，打印实际路径；显式给了就不再兜底 | `src\Program.cs` | +44 行 |
+| 19:40 | 文档 | README：`--selftest` 参数说明补充兜底行为；新增第 6.1 节「本机实际部署口径」 | `README.md` | +1384 字节 |
+| 19:55 | 文档 | DESIGN：日志/目录/异常表口径改为「输出根」，部署判定表第 2 条更新为已处置；新增第二十二节（本机部署口径 + 自检兜底） | `DESIGN.md` | +2060 字节 |
+
+### 红绿对照实测
+
+| 场景 | 改前 | 改后 |
+| --- | --- | --- |
+| `--selftest`（不带 `--out`） | `[OUT] C:\FastDiskInfo writable=False` → `[RESULT] FAILED problems=1`，**exit 1** | `[OUT] 未指定 --out，自检使用临时输出根 …` + `writable=True` → `[RESULT] OK problems=0`，**exit 0** |
+| `--selftest --out <可写目录>` | exit 0 | exit 0（不变） |
+| `--selftest --out C:\FastDiskInfo`（不可写） | exit 1 | **exit 1（保持不变，这是真错误）** |

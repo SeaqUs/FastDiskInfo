@@ -24,6 +24,9 @@ namespace FastDiskInfo
 
         // 输出根目录；默认 C:\FastDiskInfo / output root, defaults to C:\FastDiskInfo
         internal string OutRoot = @"C:\FastDiskInfo";
+        // 是否显式给了 --out：自检在未显式指定时会退到可写临时目录（B5.1）
+        // whether --out was given explicitly; the self test falls back to a writable temp root when it was not
+        internal bool OutRootExplicit;
 
         // --once 的目标盘符（形如 C: 或 C:\），null 表示未指定 / target drive for --once, null when not given
         internal string OnceDrive = null;
@@ -185,6 +188,7 @@ namespace FastDiskInfo
                     string v = NextValue(args, ref i);
                     if (v == null) { o.ParseError = "--out 需要一个目录参数 / --out requires a directory argument"; return o; }
                     o.OutRoot = v;
+                    o.OutRootExplicit = true;
                     continue;
                 }
                 if (string.Equals(key, "--engine", StringComparison.OrdinalIgnoreCase))

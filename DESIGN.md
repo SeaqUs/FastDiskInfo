@@ -71,7 +71,7 @@
   - `FastDiskInfo.exe --scan-volume <卷标识>`：单卷扫描子进程（可被中断、可续跑）。
 - 守护只负责：检测设备变化 → 排队 → 拉起扫描子进程 → 监控进度 → 汇总写总索引。**重活全部在子进程**，守护被杀死或重启不影响已完成的扫描结果。
 - 部署与托管：由 `<local-root>\<guardian-script>` 增加 `Start-FastDiskInfo` 段落拉起（掉线重拉）；**不注册服务、不建计划任务、不写启动文件夹**。
-- 日志：`C:\FastDiskInfo\_logs\`（UTF-8，按天滚动，保留 14 天）。
+- 日志：`<输出根>\_logs\`（UTF-8，按天滚动，保留 14 天）。输出根默认 `C:\FastDiskInfo\`，本机实际部署口径见第二十二节。
 - 单实例：命名互斥体（`Global\FastDiskInfo.Daemon`）；子进程用每个卷各自的互斥体防并发重复扫描。
 
 ---
@@ -120,7 +120,7 @@
 ### 8.1 目录结构
 
 ```
-C:\FastDiskInfo\
+<输出根>\（默认 C:\FastDiskInfo\，本机实际 <local-root>\FastDiskInfo\index\）
 ├── _全部存储设备.md                     所有卷的总入口（总索引的索引）
 ├── C_OS\                                盘目录：<盘符>_<卷标>
 │   ├── C_OS_index.md                    该盘总索引
@@ -212,7 +212,7 @@ C:\FastDiskInfo\
 | 卷在扫描中断开 | 子进程捕获 IO 异常，`scanState=partial`，索引保留已扫部分并标注 |
 | 单目录拒绝访问 | 记 `errorCount`，跳过该目录，笔记里标注 `（无法枚举：拒绝访问）` |
 | 磁盘满 / 写入失败 | 守护写 `_logs` 并停止写新笔记，保留旧索引；不删除任何既有索引 |
-| 索引目录不存在 | 启动时自动创建 `C:\FastDiskInfo\`、`_state`、`_logs` |
+| 索引目录不存在 | 启动时在输出根下自动创建 `_state`、`_logs`（输出根默认 `C:\FastDiskInfo\`，本机口径见第二十二节） |
 
 ---
 
@@ -481,7 +481,7 @@ FastDiskInfo.exe --daemon
 | # | 项目 | 现状 | 必须上线前处理？ |
 | --- | --- | --- | --- |
 | 1 | **WMI 事件在本机被拒**（`ManagementException: 拒绝访问`） | 只有轮询兜底（15 s 精度） | 需要：在部署环境（非沙箱、普通用户令牌）复核一次；若仍不可用，15 s 轮询亦可接受但要接受延迟 |
-| 2 | **`C:\FastDiskInfo` 写入权限** | 本会话沙箱不可写（Access denied），仅在 `--out` 指向工作区时验证通过 | 必须：部署前手工创建该目录并用部署身份写一次探针，确认 ACL 允许 |
+| 2 | **默认输出根 `C:\FastDiskInfo` 的写入权限** | 沙箱与普通用户身份均不可写（Access denied）；本机已改为部署到 `<local-root>\FastDiskInfo\index\`（第二十二节），程序默认值仍保留 `C:\FastDiskInfo` | 已处置：`--selftest` 新增可写兜底，裸跑不再必然失败 |
 | 3 | **C 盘首次全量扫描耗时** | Everything 引擎实测 2382859 条 / 1720.8 s（约 29 分钟） | 必须知情：首次上线要留这段时间；期间索引为 `partial`，守护下次启动会重扫（因状态非 complete） |
 | 4 | **大卷渲染内存** | 渲染把整棵清单读进内存；E:（219 条）与测试树没问题，C 盘 238 万条**未实测** | 必须测一次：建议上线前跑 `--once C:` 完整一次，观察内存峰值（估数百 MB） |
 | 5 | **缺少 `--force` 强制重扫** | 现在只能删 `_state\<卷>.state.json` 达到目的 | 建议补：一个开关，避免教管理员删文件 |
@@ -587,3 +587,34 @@ FastDiskInfo.exe --daemon
 
 - **僵死子进程回收**：子进程运行超过阈值（默认 45 分钟）且状态文件停滞（默认 10 分钟）→ `Kill()`、状态改 `interrupted`、重新入队。
 - **续跑一致性**：续跑以状态里的 `Subtree` 为准；与命令行不一致、或卷指纹变化，一律拒绝续跑（退出码 16）。
+---
+
+## 二十二、本机部署口径（2026-11-12 定）
+
+### 22.1 程序默认值不变，部署路径因权限而调整
+
+程序的默认输出根**仍然是 `C:\FastDiskInfo`**（不改代码里的默认值，保持与管理员最初的要求一致）。但本机实际部署时该路径不可用：`C:\FastDiskInfo` 在盘根，任何会话工作区都覆盖不到，写入需要提权，而部署阶段管理员明确拒绝提权。
+
+因此本机实际部署到用户目录下：
+
+| 用途 | 本机路径 |
+| --- | --- |
+| 输出根（索引 + `_state` + `_logs`） | `<local-root>\FastDiskInfo\index\` |
+| 可执行文件 | `<local-root>\FastDiskInfo\FastDiskInfo.exe` |
+| 规则文件 | `<local-root>\FastDiskInfo\rules.json` |
+| 日志目录 | `<local-root>\FastDiskInfo\index\_logs\`（日志始终跟随 `--out`） |
+
+启动命令（`--out` 必须显式给出）：
+
+```powershell
+<local-root>\FastDiskInfo\FastDiskInfo.exe --daemon --out <local-root>\FastDiskInfo\index --rules <local-root>\FastDiskInfo\rules.json
+```
+
+### 22.2 `--selftest` 的可写兜底（B5.1）
+
+裸跑 `--selftest`（不带 `--out`）时，默认输出根在受限令牌或普通用户下不可写，自检必然失败。现在的行为：
+
+1. 未显式给 `--out` → 依次尝试 `%LOCALAPPDATA%\FastDiskInfo\selftest` → `%TEMP%\FastDiskInfo\selftest`，取第一个可写的作为本次自检的输出根；
+2. 实际使用的路径会在 `[OUT] 未指定 --out，自检使用临时输出根 …` 一行里打印；
+3. **显式给了 `--out` 就不做任何兜底**：不可写照旧报错（那是真错误）；
+4. 两个候选都不可写时保留默认值，由原有的可写检查如实报失败。
