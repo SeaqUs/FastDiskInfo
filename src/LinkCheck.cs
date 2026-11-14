@@ -170,10 +170,14 @@ namespace FastDiskInfo
         // 逐卷核对映射表 / per-volume mapping verification
         private static void VerifyVolumeMappings(string outRoot, LinkCheckResult result)
         {
+            // 卷目录名 -> 该卷清单里的笔记名；命名方案 A 后清单按 <盘符>_<serial8> 落盘，只能靠卷标反查
+            // volume directory name -> note names of that volume; after naming plan A the manifest is keyed by
+            // <letter>_<serial8>, so the lookup has to go through the volume tag
+            var perVolume = LoadManifests(outRoot);
+
             foreach (string volumeDir in Directory.GetDirectories(outRoot))
             {
                 string dirName = Path.GetFileName(volumeDir);
-                if (dirName.StartsWith("_", StringComparison.Ordinal)) continue;
                 string indexPath = Path.Combine(volumeDir, dirName + "_index.md");
                 if (!File.Exists(indexPath)) continue;
 
@@ -206,7 +210,16 @@ namespace FastDiskInfo
 
                 // 以清单为准统计「我们的笔记」，用户自己的 md 不再参与（R2-02 / R2-10）
                 // count only our own notes using the manifest; user markdown is excluded (R2-02 / R2-10)
-                NoteManifest manifest = NoteManifest.Load(NoteManifest.PathFor(Path.Combine(outRoot, "_state"), dirName.Substring(0, 1).ToUpperInvariant()));
+                // 按卷目录名查清单（命名方案 A 之后清单文件名是 <盘符>_<serial8>，无法由目录名反推盘符字母）
+                // look the manifest up by volume directory name: after naming plan A the manifest is keyed by
+                // <letter>_<serial8>, so the letter can no longer be derived from the directory name
+                HashSet<string> manifestNotes;
+                NoteManifest manifest = null;
+                if (perVolume.TryGetValue(dirName, out manifestNotes))
+                {
+                    manifest = new NoteManifest();
+                    manifest.Notes = ToArray(manifestNotes);
+                }
                 int onDisk = 0;
                 foreach (string f in Directory.GetFiles(volumeDir, "*.md"))
                 {
@@ -269,6 +282,13 @@ namespace FastDiskInfo
                 i = end + 1;
             }
             return sb.ToString();
+        }
+        internal static string[] ToArray(HashSet<string> set)
+        {
+            if (set == null) return new string[0];
+            var list = new string[set.Count];
+            set.CopyTo(list);
+            return list;
         }
         internal static bool Contains(string[] values, string value)
         {
