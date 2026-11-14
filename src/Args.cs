@@ -87,6 +87,13 @@ namespace FastDiskInfo
         // 测试钩子：伪造一次设备到达事件，走真实的 OnArrival 处理链（不 mock）
         // test hook: fabricate one arrival event that flows through the real OnArrival handler (no mocking)
         internal string SimulateArrival = null;
+        // 测试钩子：伪造 WMI 到达 / 伪造移除；网络卷去抖与重扫阈值
+        // test hooks: fabricated WMI arrival and removal; network debounce and rescan threshold
+        internal string SimulateWmiArrival = null;
+        internal string SimulateRemoval = null;
+        internal bool DisablePhantomFilter = false;
+        internal int NetworkDebounceSecs = 600;
+        internal double NetworkRescanHours = 6.0;
         internal int SimulateDelaySecs = 15;
 
         // 预留：只跑谷时窗口（本轮不实现语义，仅记录）/ reserved: off-peak only flag, logged but not enforced
@@ -284,7 +291,43 @@ namespace FastDiskInfo
                     o.ProgressSecs = n;
                     continue;
                 }
-                if (string.Equals(key, "--simulate-arrival", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(key, "--simulate-wmi-arrival", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.SimulateWmiArrival = NextValue(args, ref i);
+                    continue;
+                }
+                if (string.Equals(key, "--simulate-removal", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.SimulateRemoval = NextValue(args, ref i);
+                    continue;
+                }
+                if (string.Equals(key, "--no-phantom-filter", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 负对照专用：关掉「WMI 噪声识别」，让用例能变红 / negative control: disable phantom filtering
+                    o.DisablePhantomFilter = true;
+                    continue;
+                }                if (string.Equals(key, "--network-debounce-secs", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 0 || n > 86400)
+                    {
+                        o.ParseError = "--network-debounce-secs 需要 0..86400 的整数"; return o;
+                    }
+                    o.NetworkDebounceSecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--network-rescan-hours", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    double d;
+                    if (v == null || !double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d) || d < 0 || d > 8760)
+                    {
+                        o.ParseError = "--network-rescan-hours 需要 0..8760 的数字"; return o;
+                    }
+                    o.NetworkRescanHours = d;
+                    continue;
+                }                if (string.Equals(key, "--simulate-arrival", StringComparison.OrdinalIgnoreCase))
                 {
                     string v = NextValue(args, ref i);
                     string d = NormalizeDrive(v);

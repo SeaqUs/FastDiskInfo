@@ -383,3 +383,22 @@
 | 同一块盘换卷标（serial 不变） | `E_OldLabel_CCCC3333` → `E_NewLabel_CCCC3333`；旧目录归档为 `…stale-20261114-204637`；磁盘 77 个 md 一篇没少；入口页只剩新行 |
 | 负对照（`--legacy-tag` 退回旧命名） | 两次运行都落到同一个 `E_exFAT` → 相撞复现，用例变红 |
 | 真实盘（E: 真实 serial 65383633） | 生成 `E_exFAT_65383633`，旧的 `E_exFAT` 被自动归档为 `E_exFAT.stale-…`，入口页只留一行 |
+## 2026-11-15 05:10-05:45 U: 误重扫修复（WMI 噪声识别 + 网络卷约束 + 心跳次序）
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 05:15 | 修法 1 | `OnArrival` 增加噪声识别：WMI 到达时若该盘符在上一次轮询快照里一直存在且无移除记录 → 判噪声、不扫描 | `src\Daemon.cs` | +45 行 |
+| 05:20 | 修法 3 | 网络卷：必须「移除→到达」配对或超 `--network-rescan-hours`（默认 6h）；去抖单独 `--network-debounce-secs`（默认 600s） | `src\Daemon.cs`、`src\Args.cs`、`src\Program.cs` | +40 行 |
+| 05:25 | 心跳 | `LastEvent` 从入口移到「真的安排扫描」之后，被忽略的事件不再污染心跳标签 | `src\Daemon.cs` | 移动 4 行 |
+| 05:30 | 补充 | `PollVolumeWatcher.IsSteady()` 暴露快照查询；WMI/轮询两条移除路径都登记 `NoteRemoval` | `src\VolumeWatch.cs`、`src\Daemon.cs` | +18 行 |
+| 05:38 | 修正 | 首版噪声识别会把「真移除后到达」也挡住（D 用例变红），改为**配对优先**：见过移除即放行 | `src\Daemon.cs` | +8 行 |
+| 05:45 | 文档 | DESIGN 新增第二十四节（三层抑制 + 可证伪自测表） | `DESIGN.md` | +约 1.6 KB |
+
+### 红绿对照
+
+| 场景 | 结果 |
+| --- | --- |
+| A 噪声（`--simulate-wmi-arrival U:`） | `判为噪声…不触发扫描`，无 spawn，心跳 `lastEvent` 为空 |
+| B 负对照（+`--no-phantom-filter`） | `安排扫描` + `[spawn] U:` + 心跳 `Arrival U: (wmi)` —— 用例可证伪 |
+| C 本地盘（`--simulate-arrival E:`） | `安排扫描` + `[spawn] E:`，第二次到达被 60s 去抖拦住 |
+| D 移除配对（`--simulate-removal U:` + WMI 到达） | `安排扫描` + `[spawn] U:` —— 网络卷没有被修死 |
