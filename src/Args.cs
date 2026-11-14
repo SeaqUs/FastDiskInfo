@@ -74,6 +74,11 @@ namespace FastDiskInfo
         internal int DebounceSecs = 60;
         // 测试钩子：子进程僵死判定阈值（秒），0 = 使用默认 45 分钟 / test hook: stuck-child threshold in seconds
         internal int ChildStuckSeconds = 0;
+        // 命名方案 A 的测试钩子（生产不要用）：伪造卷序列号 / 伪造卷标 / 退回旧命名
+        // naming plan A test hooks (never used in production): fake volume serial / fake label / legacy naming
+        internal string FakeSerial;
+        internal string FakeLabel;
+        internal bool LegacyTag;
         internal int StartupDelaySecs = 20;
         internal bool StartupScan = true;
         internal bool EnableWmi = true;
@@ -349,7 +354,21 @@ namespace FastDiskInfo
                     o.HeartbeatSecs = n;
                     continue;
                 }
-                if (string.Equals(key, "--child-stuck-seconds", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(key, "--fake-serial", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.FakeSerial = NextValue(args, ref i);
+                    continue;
+                }
+                if (string.Equals(key, "--fake-label", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.FakeLabel = NextValue(args, ref i);
+                    continue;
+                }
+                if (string.Equals(key, "--legacy-tag", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.LegacyTag = true;
+                    continue;
+                }                if (string.Equals(key, "--child-stuck-seconds", StringComparison.OrdinalIgnoreCase))
                 {
                     string v = NextValue(args, ref i);
                     int n;

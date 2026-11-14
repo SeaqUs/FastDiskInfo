@@ -39,6 +39,10 @@ namespace FastDiskInfo
             // 路径归一化：--out 一律解析成绝对路径，避免守护与子进程工作目录不同导致状态文件分裂
             // normalize paths: --out is always resolved to an absolute path so the daemon and its children
             Renderer.SetForceRender(s_options.ForceRender);
+            // 命名方案 A 的测试钩子：必须在任何卷身份计算之前生效 / plan A test hooks, applied before any identity is computed
+            VolumeIdentity.FakeSerial = s_options.FakeSerial;
+            VolumeIdentity.FakeLabel = s_options.FakeLabel;
+            VolumeIdentity.LegacyTag = s_options.LegacyTag;
             // (which run with the exe directory as the working directory) never disagree about the state location
             try
             {
@@ -530,7 +534,7 @@ namespace FastDiskInfo
                 // (and the state would be marked complete so the volume is never rescanned)
                 string stateDir = Path.Combine(s_options.OutRoot, "_state");
                 if (!Directory.Exists(stateDir)) Directory.CreateDirectory(stateDir);
-                string inventoryPath = Path.Combine(stateDir, drive.Substring(0, 1).ToUpperInvariant() + ".inventory.jsonl");
+                string inventoryPath = Path.Combine(stateDir, VolumeIdentity.Key(drive) + ".inventory.jsonl");
                 string driveRoot = ArgParser.DriveRoot(drive);
                 long inventoryLines = 0;
                 StreamWriter inventory = null;
@@ -594,7 +598,7 @@ namespace FastDiskInfo
                 // on resume the counters must continue from the previous totals, otherwise the state only reflects this run
                 if (resuming)
                 {
-                    ScanStateFile prior = ScanStateFile.Load(ScanStateFile.PathFor(stateDir, drive.Substring(0, 1).ToUpperInvariant()));
+                    ScanStateFile prior = ScanStateFile.Load(ScanStateFile.PathFor(stateDir, VolumeIdentity.Key(drive)));
                     if (prior != null)
                     {
                         files = prior.Counters.Files;
@@ -789,7 +793,7 @@ namespace FastDiskInfo
         {
             string stateDir = Path.Combine(s_options.OutRoot, "_state");
             if (!Directory.Exists(stateDir)) Directory.CreateDirectory(stateDir);
-            string volumeId = drive.Substring(0, 1).ToUpperInvariant();
+            string volumeId = VolumeIdentity.Key(drive);
             string path = ScanStateFile.PathFor(stateDir, volumeId);
             ScanStateFile st = ScanStateFile.Load(path);
             if (st == null) st = new ScanStateFile();
@@ -857,7 +861,7 @@ namespace FastDiskInfo
         {
             string stateDir = Path.Combine(s_options.OutRoot, "_state");
             if (!Directory.Exists(stateDir)) Directory.CreateDirectory(stateDir);
-            string volumeId = drive.Substring(0, 1).ToUpperInvariant();
+            string volumeId = VolumeIdentity.Key(drive);
             string path = ScanStateFile.PathFor(stateDir, volumeId);
 
             // FD-01 硬断言：没有清单就绝不写 complete（否则守护永久跳过该卷，而索引是空的）

@@ -46,12 +46,14 @@ namespace FastDiskInfo
 
     internal static class ScanTask
     {
-        // 卷标识：盘符字母，例如 E / 盘符字母，用于状态文件命名
-        // volume id: the drive letter, used to name the state files
+        // 卷标识：<盘符>_<serial8>，例如 E_6E8BB28F，用于状态文件 / 清单 / 断点队列命名。
+        // 只按盘符字母命名时，同一个读卡器先后插两块卡会共用一套状态，第二块盘被当成「还是同一块盘」。
+        // volume id: <letter>_<serial8>, for example E_6E8BB28F, used to name the state file, inventory and journal.
+        // A letter-only id made two different cards in the same reader share one state file.
         internal static string VolumeId(string drive)
         {
             if (string.IsNullOrEmpty(drive)) return "unknown";
-            return drive.Substring(0, 1).ToUpperInvariant();
+            return VolumeIdentity.Key(drive);
         }
 
         internal static ScanResult Run(ScanOptions opt)
