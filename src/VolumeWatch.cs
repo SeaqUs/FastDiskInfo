@@ -150,6 +150,17 @@ namespace FastDiskInfo
             _known = Snapshot();
         }
 
+        // 上一轮快照里是否已经有这个盘符：一直被轮询看见 = 没有真的插入过（WMI 的卷级到达事件会对
+        // 所有挂载卷一并发出来，PnP 重枚举时尤其明显）。
+        // whether the previous snapshot already contained the drive: a drive that polling keeps seeing was never
+        // really inserted; WMI volume-level arrival events are broadcast for every mounted volume on PnP re-enumeration.
+        internal bool IsSteady(string drive)
+        {
+            if (string.IsNullOrEmpty(drive)) return false;
+            return _known.Contains(drive);
+        }
+
+
         // 与上次快照比较，返回新出现的盘 / compare with the last snapshot and return newly appeared drives
         internal List<VolumeEvent> Check()
         {

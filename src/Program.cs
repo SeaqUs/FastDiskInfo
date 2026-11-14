@@ -913,6 +913,11 @@ namespace FastDiskInfo
             opt.SimulateArrival = s_options.SimulateArrival;
             opt.SimulateDelaySecs = s_options.SimulateDelaySecs;
             opt.ChildStuckSeconds = s_options.ChildStuckSeconds;
+            opt.SimulateWmiArrival = s_options.SimulateWmiArrival;
+            opt.SimulateRemoval = s_options.SimulateRemoval;
+            opt.NetworkDebounceSecs = s_options.NetworkDebounceSecs;
+            opt.NetworkRescanHours = s_options.NetworkRescanHours;
+            opt.DisablePhantomFilter = s_options.DisablePhantomFilter;
             return Daemon.Run(opt);
         }
 
