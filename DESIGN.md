@@ -657,3 +657,31 @@ FastDiskInfo.exe --daemon
 | 两块不同 serial（同盘符同卷标） | 两个卷目录、两套 state/notes、入口两行、链接全解析 | `E_exFAT_AAAA1111` + `E_exFAT_BBBB2222` 并存，各 38 个 md；480/480 链接可解析，ambiguous=0 |
 | 同一块盘换卷标 | 旧目录归档、笔记不丢、入口只留新行 | 旧目录 `…stale-20261114-204637`，磁盘 77 个 md 一篇没少 |
 | 负对照（`--legacy-tag` 退回旧命名） | 两块盘塌成同一个目录 | 两次运行都落到 `E_exFAT`，相撞复现（用例变红成立） |
+---
+
+## 二十四、WMI 噪声与网络卷重扫抑制（2026-11-15）
+
+### 24.1 现象与根因
+
+插拔一块 U 盘时，网络盘 `U:`（CloudDrive/WinFsp 挂载，1.47TB）也收到一条 `[event] U: 到达（wmi）` 并触发整卷重扫。根因不是轮询，而是 **WMI 的 `Win32_VolumeChangeEvent` 是卷级事件**：PnP 重新枚举设备时，系统会为**每个挂载卷**各发一条 `EventType=2`（DeviceArrival），网络卷也在内。而 `OnArrival` 当时只有 60 秒去抖这一道闸，不校验「这个卷到底有没有真的变过」。
+
+### 24.2 三层抑制
+
+1. **噪声识别（主修）**：WMI 到达事件到达时，若该盘符在**上一次轮询快照**里就已经存在，且期间没有收到过它的移除事件，判为噪声——只记 INFO，不触发扫描。依据是「轮询一直看得见它 = 它没有离开过」。
+2. **网络卷额外约束**：`DriveType.Network` 的卷，必须见过**「移除 → 到达」配对**，或距上次扫描超过 `--network-rescan-hours`（默认 6 小时）才允许重扫；网络卷的去抖单独用 `--network-debounce-secs`（默认 600 秒，其余卷仍是 60 秒）。
+3. **心跳标签只在真处理时写**：`LastEvent` 原先在 `OnArrival` 入口就写，于是被去抖/忽略吞掉的重复事件会覆盖标签，造成「心跳说 poll、日志说 wmi」的自相矛盾。现在只有事件**真的被接受并安排扫描**时才写。
+
+### 24.3 为什么不会把热插拔修死
+
+「见过移除」是放行条件：只要收到过该盘符的移除事件（WMI 或轮询任一路径），后续到达一律放行，即使轮询快照里它还在（快照尚未刷新）。因此「拔掉再插回」始终能触发重扫。
+
+### 24.4 可证伪自测（`out-test\ufix-*`）
+
+| 场景 | 参数 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| A 噪声 | `--include U --simulate-wmi-arrival U:` | 判噪声、不扫描、心跳不变 | `phantom arrival rejected…` + 无 spawn + `lastEvent` 空 |
+| B 负对照 | 同上 + `--no-phantom-filter` | 触发扫描（证实用例会红） | `安排扫描` + `[spawn] U:` + `lastEvent=Arrival U: (wmi)` |
+| C 本地盘仍能触发 | `--include E --simulate-arrival E:` | 触发扫描 | `安排扫描` + `[spawn] E:` + 去抖生效（第二次被拦） |
+| D 移除配对 | `--include U --simulate-removal U: --simulate-wmi-arrival U:` | 触发扫描（证明网络卷未被修死） | `安排扫描` + `[spawn] U:` |
+
+测试钩子：`--simulate-wmi-arrival`、`--simulate-removal`、`--no-phantom-filter`（生产不使用）。

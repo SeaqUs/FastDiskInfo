@@ -37,6 +37,16 @@ namespace FastDiskInfo
         // 测试钩子（默认关闭）：伪造设备到达事件，走同一个 OnArrival 处理链
         // test hook (off by default): fabricate an arrival event that goes through the same OnArrival path
         internal string SimulateArrival = null;
+        // 网络卷（网盘）的去抖时长与「无移除配对时」的最短重扫间隔（小时）
+        // network volumes: debounce length and the minimum rescan interval when no removal/arrival pair was seen
+        internal int NetworkDebounceSecs = 600;
+        internal double NetworkRescanHours = 6.0;
+        // 测试钩子：伪造一条 WMI 来源的到达（用于验证噪声识别）/ test hook: fabricate a WMI-sourced arrival
+        internal string SimulateWmiArrival = null;
+        // 测试钩子：伪造一条移除事件（用于验证「移除 -> 到达」配对）/ test hook: fabricate a removal event
+        internal string SimulateRemoval = null;
+        // 负对照钩子：关掉噪声识别（用来证明用例会变红）/ negative-control hook: disable the phantom filter
+        internal bool DisablePhantomFilter = false;
         internal int SimulateDelaySecs = 15;
     }
 
@@ -129,6 +139,8 @@ namespace FastDiskInfo
 
             var poll = new PollVolumeWatcher();
             poll.Prime();
+            // 交给事件处理做「噪声识别」的交叉核对 / handed to the event handler so it can cross-check phantom arrivals
+            s_poll = poll;
 
             WmiVolumeWatcher wmi = null;
             if (opt.EnableWmi)
@@ -180,6 +192,7 @@ namespace FastDiskInfo
                     sim1.Source = "simulated";
                     OnArrival(sim1);
 
+
                     Thread.Sleep(5000);
 
                     var sim2 = new VolumeEvent();
@@ -187,6 +200,27 @@ namespace FastDiskInfo
                     sim2.Drive = opt.SimulateArrival;
                     sim2.Source = "simulated(dup)";
                     OnArrival(sim2);
+                }
+
+                // 测试钩子：伪造「移除」与「WMI 来源的到达」（独立于 --simulate-arrival，用于验证噪声识别与配对规则）
+                // test hooks: fabricate a removal and a WMI-sourced arrival, independent of --simulate-arrival
+                if (!string.IsNullOrEmpty(opt.SimulateRemoval) || !string.IsNullOrEmpty(opt.SimulateWmiArrival))
+                {
+                    if (opt.SimulateDelaySecs > 0) Thread.Sleep(opt.SimulateDelaySecs * 1000);
+                    if (!string.IsNullOrEmpty(opt.SimulateRemoval))
+                    {
+                        Log.Warn("[test] 伪造移除事件 / fabricated removal: " + opt.SimulateRemoval);
+                        NoteRemoval(opt.SimulateRemoval);
+                    }
+                    if (!string.IsNullOrEmpty(opt.SimulateWmiArrival))
+                    {
+                        Log.Warn("[test] 伪造 WMI 到达事件 / fabricated WMI arrival: " + opt.SimulateWmiArrival);
+                        var simWmi = new VolumeEvent();
+                        simWmi.Kind = VolumeEventKind.Arrival;
+                        simWmi.Drive = opt.SimulateWmiArrival;
+                        simWmi.Source = "wmi";
+                        OnArrival(simWmi);
+                    }
                 }
 
                 // ---- 主循环 / main loop ----
@@ -197,7 +231,11 @@ namespace FastDiskInfo
                     while (s_eventQueue.TryDequeue(out queued))
                     {
                         if (queued.Kind == VolumeEventKind.Arrival) OnArrival(queued);
-                        else if (queued.Kind == VolumeEventKind.Removal) Log.Info("[wmi] 卷移除 / volume removed: " + queued.Drive);
+                        else if (queued.Kind == VolumeEventKind.Removal)
+                        {
+                            Log.Info("[wmi] 卷移除 / volume removed: " + queued.Drive);
+                            NoteRemoval(queued.Drive);
+                        }
                         else Log.Info("[wmi] 其它卷事件，忽略 / other volume event ignored: " + queued.Kind);
                     }
 
@@ -205,9 +243,12 @@ namespace FastDiskInfo
                     foreach (VolumeEvent ev in poll.Check())
                     {
                         if (ev.Kind == VolumeEventKind.Arrival) OnArrival(ev);
-                        else if (ev.Kind == VolumeEventKind.Removal) Log.Info("[poll] 卷离线 / volume removed: " + ev.Drive);
+                        else if (ev.Kind == VolumeEventKind.Removal)
+                        {
+                            Log.Info("[poll] 卷离线 / volume removed: " + ev.Drive);
+                            NoteRemoval(ev.Drive);
+                        }
                     }
-
                     // 2) 处理排队中的扫描 / handle queued scans
                     PumpQueue();
 
@@ -264,12 +305,45 @@ namespace FastDiskInfo
         }
 
         // ---- 事件处理 / event handling ----
+        // 上一轮轮询快照（用于识别「其实没插拔」的 WMI 噪声）/ the last polling snapshot, used to reject phantom arrivals
+        private static PollVolumeWatcher s_poll;
+        // 最近一次「移除」事件时间（网络卷要用它做「移除 -> 到达」配对）/ last removal time per drive, for the network pairing rule
+        private static readonly Dictionary<string, DateTime> s_lastRemovalUtc =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        private static void NoteRemoval(string drive)
+        {
+            if (string.IsNullOrEmpty(drive)) return;
+            s_lastRemovalUtc[drive] = DateTime.UtcNow;
+        }
+
+        // 网络卷的重扫规则：必须见过「移除 -> 到达」配对，或距上次扫描超过阈值，否则视为噪声
+        // network volumes only rescan after a real removal/arrival pair, or when the last scan is older than the threshold
+        private static bool NetworkArrivalAllowed(string drive, DriveRuntime rt, out string why)
+        {
+            why = null;
+            DateTime lastRemoval;
+            if (s_lastRemovalUtc.TryGetValue(drive, out lastRemoval) &&
+                (rt.LastHandledUtc == DateTime.MinValue || lastRemoval > rt.LastHandledUtc))
+            {
+                // 见过移除，说明确实重连过 / a removal was seen, so the volume really reconnected
+                return true;
+            }
+            if (rt.LastHandledUtc == DateTime.MinValue) return true;
+            double hours = (DateTime.UtcNow - rt.LastHandledUtc).TotalHours;
+            if (hours >= s_opt.NetworkRescanHours) return true;
+            why = string.Format(CultureInfo.InvariantCulture,
+                "网络卷既没有移除配对，距上次扫描只有 {0:F1} 小时（阈值 {1:F1} 小时）/ no removal pair and the last scan is only {0:F1}h old (threshold {1:F1}h)",
+                hours, s_opt.NetworkRescanHours);
+            return false;
+        }
+
         private static void OnArrival(VolumeEvent ev)
         {
-            s_heartbeat.LastEventAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
-            s_heartbeat.LastEvent = string.Format(CultureInfo.InvariantCulture, "{0} {1} ({2})",
-                ev.Kind, string.IsNullOrEmpty(ev.Drive) ? "?" : ev.Drive, ev.Source);
-
+            // 心跳的 LastEvent 只在「事件真的被处理」之后写（见方法末尾）。以前在入口处就写，
+            // 于是被去抖或忽略吞掉的重复事件会把心跳标签覆盖成与日志不一致的样子。
+            // The heartbeat LastEvent is written only for events that are actually handled (see the end of this method).
+            // It used to be written on entry, so ignored duplicates overwrote the label and made it disagree with the log.
             if (string.IsNullOrEmpty(ev.Drive))
             {
                 // WMI 有时给不出盘符，用轮询补齐 / WMI sometimes has no drive name; let polling fill the gap
@@ -283,14 +357,55 @@ namespace FastDiskInfo
             }
 
             DriveRuntime rt = GetRuntime(ev.Drive);
-            double ageSec = (DateTime.UtcNow - rt.LastHandledUtc).TotalSeconds;
-            if (rt.LastHandledUtc != DateTime.MinValue && ageSec < s_opt.DebounceSecs)
+
+            // 是否见过「移除 -> 到达」配对：见过就说明这块盘确实离开过又重新出现，绝不能因为
+            // 「轮询快照里它还在」（快照还没来得及刷新）而把它当噪声丢掉——那会把热插拔修死。
+            // Whether a removal/arrival pair was seen: if so the drive really went away and came back, so it must never
+            // be dropped as noise just because the polling snapshot still contains it (that would break hot-plug).
+            DateTime removalAt;
+            bool paired = s_lastRemovalUtc.TryGetValue(ev.Drive, out removalAt) &&
+                          (rt.LastHandledUtc == DateTime.MinValue || removalAt > rt.LastHandledUtc);
+
+            // 修法 1：WMI 的卷级到达事件在 PnP 重枚举时会给所有挂载卷各发一条（网络卷也在内）。
+            // 若该盘符在上一次轮询快照里就已经存在且没有移除记录，说明它根本没有离开过，判为噪声。
+            // Fix 1: WMI volume-level arrival events are broadcast to every mounted volume during PnP re-enumeration.
+            // If the drive was already in the previous snapshot and no removal was seen, it never went away: noise.
+            if (!s_opt.DisablePhantomFilter && !paired &&
+                string.Equals(ev.Source, "wmi", StringComparison.OrdinalIgnoreCase) && s_poll != null && s_poll.IsSteady(ev.Drive))
             {
-                // 去抖：60 秒内重复到达只处理一次 / debounce: one handling per 60 s
-                Log.Info(string.Format(CultureInfo.InvariantCulture,
-                    "[debounce] {0} arrival ignored (scanned {1:F0}s ago, debounce {2}s)",
-                    ev.Drive, ageSec, s_opt.DebounceSecs));
+                Log.Info("[event] " + ev.Drive + " 到达（wmi）判为噪声：该盘在上一次轮询快照里一直存在且没有移除记录，不触发扫描 / " +
+                         "phantom arrival rejected: the drive has been in the polling snapshot all along and no removal was seen");
                 return;
+            }
+            // 修法 3：网络卷额外约束 + 更长的去抖 / Fix 3: extra constraints and a longer debounce for network volumes
+            bool isNetwork;
+            try
+            {
+                isNetwork = new DriveInfo(ev.Drive.Substring(0, 1)).DriveType == DriveType.Network;
+            }
+            catch
+            {
+                isNetwork = false;
+            }
+
+            int debounceSecs = isNetwork ? s_opt.NetworkDebounceSecs : s_opt.DebounceSecs;
+            double ageSec = (DateTime.UtcNow - rt.LastHandledUtc).TotalSeconds;
+            if (rt.LastHandledUtc != DateTime.MinValue && ageSec < debounceSecs)
+            {
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "[debounce] {0} arrival ignored (scanned {1:F0}s ago, debounce {2}s, network={3})",
+                    ev.Drive, ageSec, debounceSecs, isNetwork));
+                return;
+            }
+
+            if (isNetwork)
+            {
+                string why;
+                if (!NetworkArrivalAllowed(ev.Drive, rt, out why))
+                {
+                    Log.Info("[event] " + ev.Drive + " 到达被网络卷规则拦下 / network arrival suppressed: " + why);
+                    return;
+                }
             }
 
             if (rt.Child != null && !rt.Child.HasExited)
@@ -298,6 +413,11 @@ namespace FastDiskInfo
                 Log.Info("[event] " + ev.Drive + " 正在扫描中，忽略重复到达 / already scanning, duplicate arrival ignored");
                 return;
             }
+
+            // 只有真的被处理的事件才写心跳标签 / only handled events update the heartbeat label
+            s_heartbeat.LastEventAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+            s_heartbeat.LastEvent = string.Format(CultureInfo.InvariantCulture, "{0} {1} ({2})",
+                ev.Kind, ev.Drive, ev.Source);
 
             Log.Info(string.Format(CultureInfo.InvariantCulture,
                 "[event] {0} 到达（{1}），安排扫描 / arrival, scheduling a scan", ev.Drive, ev.Source));
