@@ -366,7 +366,7 @@ namespace FastDiskInfo
                         Log.Error("[queue] " + drive + " 连续 " + rt.DeferCount + " 次因 state=running 退避，判定僵死并强制续跑 / stale running state, forcing a resume");
                         st.ScanState = "interrupted";
                         st.LastError = "daemon: state stayed running with no progress; forced resume";
-                        try { st.Save(ScanStateFile.PathFor(s_stateDir, drive.Substring(0, 1).ToUpperInvariant())); } catch { }
+                        try { st.Save(ScanStateFile.PathFor(s_stateDir, VolumeIdentity.Key(drive))); } catch { }
                     }
                 }
                 else if (rt.DeferCount > 0 && st != null && st.ScanState == "complete")
@@ -488,7 +488,7 @@ namespace FastDiskInfo
                 {
                     st.ScanState = "interrupted";
                     st.LastError = "child process was killed after " + (int)alive.TotalMinutes + " minutes without progress";
-                    try { st.Save(ScanStateFile.PathFor(s_stateDir, pair.Key.Substring(0, 1).ToUpperInvariant())); } catch { }
+                    try { st.Save(ScanStateFile.PathFor(s_stateDir, VolumeIdentity.Key(pair.Key))); } catch { }
                 }
                 rt.LastResult = "killed (stuck)";
                 if (!s_queue.Contains(pair.Key)) s_queue.Add(pair.Key);
@@ -625,8 +625,9 @@ namespace FastDiskInfo
 
         private static ScanStateFile LoadState(string drive)
         {
-            string volumeId = drive.Substring(0, 1).ToUpperInvariant();
-            return ScanStateFile.Load(ScanStateFile.PathFor(s_stateDir, volumeId));
+            // 状态文件按 <盘符>_<serial8> 索引，两块的卡不会互相读到对方的状态
+            // the state file is keyed by <letter>_<serial8>, so two cards never read each other's state
+            return ScanStateFile.Load(ScanStateFile.PathFor(s_stateDir, VolumeIdentity.Key(drive)));
         }
 
         // 卷指纹：类型 + 卷标 + 文件系统 + 容量 + 卷序列号

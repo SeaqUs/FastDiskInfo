@@ -363,3 +363,23 @@
 | `--selftest`（不带 `--out`） | `[OUT] C:\FastDiskInfo writable=False` → `[RESULT] FAILED problems=1`，**exit 1** | `[OUT] 未指定 --out，自检使用临时输出根 …` + `writable=True` → `[RESULT] OK problems=0`，**exit 0** |
 | `--selftest --out <可写目录>` | exit 0 | exit 0（不变） |
 | `--selftest --out C:\FastDiskInfo`（不可写） | exit 1 | **exit 1（保持不变，这是真错误）** |
+## 2026-11-15 04:10-05:05 命名方案 A（卷身份带卷序列号）
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 04:20 | 新增 | `VolumeIdentity`：统一给出 `<盘符>_<serial8>` 键与 `<盘符>_<卷标>_<serial8>` 卷标识；取不到序列号写 `na` 并 WARN（每盘一次） | `src\VolumeIdentity.cs`（新建） | +135 行 |
+| 04:25 | 改造 | `VolumeTag()` 委托 `VolumeIdentity.Tag()`，签名不变（`(tag, out volumeDirName)`，两者相同） | `src\Render.cs` | −21 / +11 |
+| 04:30 | 改造 | 状态 / 清单 / 断点队列文件名由「盘符字母」改为 serial 键（`E_6E8BB28F.state.json` 等） | `src\Render.cs`、`src\ScanTask.cs`、`src\Program.cs`、`src\Daemon.cs` | +18 / −8 |
+| 04:35 | 改造 | 校验器的清单反查改为「按卷目录名查 per-volume 清单」，不再由目录名反推盘符字母 | `src\LinkCheck.cs` | +22 / −3 |
+| 04:45 | 修正 | R2-03 换标分支改用 `VolumeIdentity.Serial8`，且只在「serial 相同、tag 不同」时归档；serial 不同是另一块盘，绝不归档对方目录 | `src\Render.cs` | +7 / −4 |
+| 04:40 | 测试设施 | 新增测试钩子 `--fake-serial` / `--fake-label` / `--legacy-tag`（生产不使用） | `src\Args.cs`、`src\Program.cs` | +26 |
+| 05:00 | 文档 | README 输出结构改成新命名并说明为什么带序列号；DESIGN 新增第二十三节 | `README.md`、`DESIGN.md` | +838 / +3033 字节 |
+
+### 红绿证据（`out-test\np1`、`out-test\np2`、`out-test\np-neg`）
+
+| 场景 | 结果 |
+| --- | --- |
+| 两块不同 serial（同盘符 `E:`、同卷标 exFAT） | 目录 `E_exFAT_AAAA1111` 与 `E_exFAT_BBBB2222` 并存，各 38 个 md；`_state` 下两套 state/notes/inventory/queue；入口页 2 行；`--verify-links` 74 文件 480/480、ambiguous=0 |
+| 同一块盘换卷标（serial 不变） | `E_OldLabel_CCCC3333` → `E_NewLabel_CCCC3333`；旧目录归档为 `…stale-20261114-204637`；磁盘 77 个 md 一篇没少；入口页只剩新行 |
+| 负对照（`--legacy-tag` 退回旧命名） | 两次运行都落到同一个 `E_exFAT` → 相撞复现，用例变红 |
+| 真实盘（E: 真实 serial 65383633） | 生成 `E_exFAT_65383633`，旧的 `E_exFAT` 被自动归档为 `E_exFAT.stale-…`，入口页只留一行 |

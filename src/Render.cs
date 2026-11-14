@@ -89,25 +89,13 @@ namespace FastDiskInfo
         private const int MaxNoteDepth = 5;
 
         // 卷目录名与盘标识 / volume directory name and volume tag
+        // 命名方案 A：<盘符>_<清洗后卷标或文件系统>_<serial8>，例如 F_exFAT_6E8BB28F。
+        // 序列号保证同一个读卡器上的两块卡不再同名（只按盘符加卷标会让第二块盘覆盖第一块）。
+        // Naming plan A: <letter>_<sanitized label or filesystem>_<serial8>. The serial number keeps two cards used in
+        // the same reader apart; letter plus label alone made the second card overwrite the first one.
         internal static string VolumeTag(string drive, out string volumeDirName)
         {
-            string letter = drive.Substring(0, 1).ToUpperInvariant();
-            string label = string.Empty;
-            string format = string.Empty;
-            try
-            {
-                var di = new DriveInfo(letter);
-                label = di.VolumeLabel;
-                format = di.DriveFormat;
-            }
-            catch
-            {
-                // 取不到卷信息时退回盘符 / fall back to the drive letter when volume info is unavailable
-            }
-
-            string suffix = !string.IsNullOrWhiteSpace(label) ? label : format;
-            if (string.IsNullOrWhiteSpace(suffix)) suffix = "volume";
-            string tag = letter + "_" + Sanitize(suffix, 24);
+            string tag = VolumeIdentity.Tag(drive);
             volumeDirName = tag;
             return tag;
         }
@@ -414,8 +402,11 @@ namespace FastDiskInfo
             string letter = drive.Substring(0, 1).ToUpperInvariant();
             string volumeRoot = letter + @":\";
             string stateDir = Path.Combine(outRoot, "_state");
-            string inventoryPath = Path.Combine(stateDir, letter + ".inventory.jsonl");
-            string statePath = ScanStateFile.PathFor(stateDir, letter);
+            // 清单 / 状态 / 笔记清单都按 <盘符>_<serial8> 命名，与卷目录名一起构成完整的卷身份
+            // inventory, state and note manifest are all keyed by <letter>_<serial8>
+            string volumeKey = VolumeIdentity.Key(drive);
+            string inventoryPath = Path.Combine(stateDir, volumeKey + ".inventory.jsonl");
+            string statePath = ScanStateFile.PathFor(stateDir, volumeKey);
 
             ScanStateFile state = ScanStateFile.Load(statePath);
             if (state != null && !string.IsNullOrEmpty(state.Root)) volumeRoot = state.Root;
@@ -460,7 +451,7 @@ namespace FastDiskInfo
 
             // R2-02 / R2-10：上一轮「本工具写过的文件」清单
             // R2-02 / R2-10: the previous manifest of files this tool wrote
-            string manifestPath = NoteManifest.PathFor(stateDir, letter);
+            string manifestPath = NoteManifest.PathFor(stateDir, volumeKey);
             NoteManifest previous = NoteManifest.Load(manifestPath);
 
             if (!File.Exists(inventoryPath))
@@ -937,9 +928,12 @@ namespace FastDiskInfo
                 try
                 {
                     if (!Directory.Exists(fragmentDir)) Directory.CreateDirectory(fragmentDir);
-                    // R2-03：片段里带上卷的身份（卷序列号），换卷标时才能认出「同一块盘的旧条目」
-                    // R2-03: the fragment carries the volume identity (serial) so a relabelled volume is detectable
-                    string mySerial = DirectEnumerator.VolumeSerial(ArgParser.DriveRoot(volumeTag.Substring(0, 1) + ":"));
+                    // 命名方案 A：片段记录「卷身份模块给出的序列号」，与目录名、状态文件名同源。
+                    // 换卷标识别只在「序列号相同、卷标不同」时触发；序列号不同就是另一块盘，绝不归档对方目录。
+                    // Naming plan A: the fragment records the serial from the same source as the directory and
+                    // state names. The relabel branch fires only when the serial matches and the tag differs; a
+                    // different serial means a different disk whose directory must never be archived.
+                    string mySerial = VolumeIdentity.Serial8(volumeTag.Substring(0, 1) + ":");
                     string fragBody = "serial=" + mySerial + "\n" + entry + "\n";
                     File.WriteAllText(Path.Combine(fragmentDir, volumeTag + ".frag"), fragBody, new UTF8Encoding(false));
 
