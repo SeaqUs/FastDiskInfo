@@ -727,3 +727,6 @@ FastDiskInfo.exe --daemon
 ### 25.6 顺带修正
 
 `--max-entries` 原先只对直枚举生效，Everything 引擎会忽略它（小样本用例实际会扫整卷）。现在分页循环也检查该上限，便于端到端小样本验证。
+### 25.7 补记：complete 被自己的断言拒了（2026-11-16 真机实测）
+
+上线后发现 C: 全量续跑成功却被判成 `partial`：`WriteEverythingState` 里「写 finishedAt」的改动**静默未命中**（文本替换没校验返回值），而 `Save()` 的断言又按实例上的 `SchemaVersion` 判断（新建状态默认 0 → 断言跳过），两个问题叠加成「首次写出能落 complete 但无时间、再次写出被降级」。修法：收尾写入在 `Save` 之前显式确定 `finishedAt`；断言改为按「即将写出的当前结构」无条件强制。断言本身不放宽——它抓到的正是真问题。新增 `[EVERYTHINGSTATE]` 用例直接调用真实收尾函数，覆盖「Everything 引擎 + 续跑收尾」这条此前没被红绿覆盖的路径。
