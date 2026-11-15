@@ -685,3 +685,45 @@ C:\DeepSeekHarness\FastDiskInfo\FastDiskInfo.exe --daemon --out C:\DeepSeekHarne
 | D 移除配对 | `--include U --simulate-removal U: --simulate-wmi-arrival U:` | 触发扫描（证明网络卷未被修死） | `安排扫描` + `[spawn] U:` |
 
 测试钩子：`--simulate-wmi-arrival`、`--simulate-removal`、`--no-phantom-filter`（生产不使用）。
+---
+
+## 二十五、扫描状态的结构版本与完成判据（2026-11-16）
+
+### 25.1 三个叠加的问题
+
+1. **超时不可配到守护侧**：守护拉起子进程时没有透传 `--timeout`，子进程一律用 `EverythingClient` 的默认 15000 ms。空载够用，有负载时不够（2026-11-12 实测在 offset=440000 处超时退出，整卷重来）。
+2. **续跑只对直枚举 spawn**：`Daemon.TrySpawnChild` 原先只在 `st.Engine == "direct"` 时加 `--resume`，因此 Everything 引擎的卷（C:）一旦中断，守护再拉起时不带续跑参数，从头再来。
+3. **状态文件没有 finishedAt 字段**：`ScanStateFile` 的结构里只有 `startedAt`/`updatedAt`，**没有任何字段表示「正常跑完」**。于是「写成 complete 但其实没跑完」这件事在文件层面完全不可辨——C: 的 2026-11-13 状态就是 `scanState=complete`、`files=1,911,433`（真实约 243 万）、没有任何收尾时间，守护据此永久跳过该卷。
+
+### 25.2 修法
+
+| 项 | 修法 |
+| --- | --- |
+| 超时 | `DaemonOptions.QueryTimeoutMs` 默认 **30000 ms**，并在 `TrySpawnChild` 里显式 `--timeout <ms>` 透传；用户显式给 `--timeout` 时以用户值为准 |
+| 续跑 | spawn 条件改为「状态是 partial/interrupted/running」即续跑，不再限定直枚举；子树参数只在直枚举且状态里记了子树时才带 |
+| 完成判据 | `ScanStateFile` 新增 `schemaVersion` 与 `finishedAt`；`Save()` 里做**硬断言**：schema>=2 且 `scanState=complete` 却没有 `finishedAt` → WARN 并降级为 `partial` |
+
+### 25.3 为什么必须带 schemaVersion（关键）
+
+升级前磁盘上的四个状态文件**全都是「complete 且没有 finishedAt 字段」**（字段本来就不存在）。若直接执行「complete 无 finishedAt 就当未完成重扫」，升级后第一次启动会把 C:（240 万条）与 U:（1.47 TB）全部重扫。因此：
+
+- 读到 **schemaVersion 缺失（= 旧结构）且 `scanState=complete`** → 视为**legacy 合法完成**：把 `updatedAt` 当作收尾时间补写、标记为当前结构版本，**照常判完成、绝不重扫**，只记一条 INFO（`LoadAndAdopt`）。
+- 只有 **schema>=2** 的状态才受硬断言约束；schema>=2 却缺 `finishedAt` 的（只可能来自手工改文件或旧逻辑残留）才降级为 partial 并重扫。
+
+### 25.4 为什么 30000 ms
+
+单页 8000 条，空载实测约 1900-2100 条/秒（4 秒左右一页），15000 ms 已有约 3.7 倍余量；有负载时（Everything 在重建索引、磁盘同时在跑别的扫描）实测会在深偏移处卡住。取 30000 ms = 原有值 2 倍，给到约 7 倍余量，同时把「真卡死」的等待上界压在 30 秒——超过 30 秒基本可判定 Everything 侧正在重建索引，重试也不会更快。
+
+### 25.5 红绿自测
+
+| 场景 | 期望 | 实测 |
+| --- | --- | --- |
+| 守护 spawn 参数（超时） | 新 build 带 `--timeout 30000`；旧 build 不带 | 旧：`...--fingerprint "v2|..."`；新：`...--fingerprint "..." --timeout "30000"` |
+| 守护 spawn 参数（续跑） | Everything 卷的 partial 状态也带 `--resume` | 旧：无 `--resume`；新：`--timeout "30000" --resume` |
+| legacy 状态（无 schemaVersion、complete） | 补写 finishedAt、仍判完成、**不重扫** | `旧结构状态按「legacy 合法完成」收养...不重扫` + `[startup] E: 已完成且卷指纹未变，跳过` |
+| schema2 的坏状态（complete 无 finishedAt） | WARN + 按未完成重扫 | 新 build：`状态写着 complete 但没有 finishedAt，视为未完成，将重新扫描` + 排队扫描；旧 build：**跳过**（错误行为，证明用例能变红） |
+| `--selftest` 的 [STATEGUARD] | 三例全过 | schema2 无 finishedAt→partial OK；schema2 有 finishedAt→complete OK；legacy→complete+adopt OK |
+
+### 25.6 顺带修正
+
+`--max-entries` 原先只对直枚举生效，Everything 引擎会忽略它（小样本用例实际会扫整卷）。现在分页循环也检查该上限，便于端到端小样本验证。
