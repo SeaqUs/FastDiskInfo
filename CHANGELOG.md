@@ -429,3 +429,35 @@
 ### 未实测（如实标注）
 
 `--timeout` 是否真能救回 2026-11-12 那个 offset=440000 的超时，需要一次 C: 全量扫描才能验证；本轮按分工不跑 C: 全量扫描（由协调方执行）。
+## 2026-11-16 04:30-05:00 修「complete 被自己的断言拒了」（自反型缺陷）
+
+真机实测暴露：C: 全量续跑成功（清单 2,495,349 行、exit=0、渲染 5,002 篇），但收尾写状态时 `finishedAt` 为空，
+新加的硬断言把它降级成 `partial` + `lastError=complete rejected: no finishedAt recorded`，于是下次守护重启会再全量重扫 20 分钟。
+
+**根因（两处叠加）**
+
+| # | 位置 | 问题 |
+| --- | --- | --- |
+| 1 | `src\Program.cs` `WriteEverythingState` | 上一轮给这里加 `st.FinishedAt = complete ? ... : ""` 的文本替换**静默未命中**（未校验返回值），实际从未写入 finishingAt。Everything 引擎是唯一走这条收尾路径的引擎，因此「续跑跑完」这条真实路径上永远是空 |
+| 2 | `src\ScanState.cs` `Save()` | 断言条件用的是实例上的 `SchemaVersion`；新建状态默认 0 → 断言被跳过 → 「complete 且无 finishedAt」在**首次写出**时仍能落盘（红用例抓到的第二个漏洞） |
+
+**修法**
+
+- `WriteEverythingState`：在 `Save` 之前显式 `st.FinishedAt = complete ? ScanStateFile.NowUtcIso() : string.Empty;`（只由本次判定决定，不从旧文件继承）
+- `Save()`：断言不再看实例上的 `SchemaVersion`，一律按「即将写出的当前结构」强制；legacy 收养路径已在 `LoadAndAdopt` 里补写时间，不会被误伤
+- **断言保持不放宽**（它抓到的是真问题）
+
+**新增常驻用例 `[EVERYTHINGSTATE]`**：直接调用真实的 `WriteEverythingState(drive, ..., complete: true)`，断言落盘的 state 必须是 `complete` 且 `finishedAt` 非空、`schemaVersion>=2`。这条覆盖的正是「Everything 引擎收尾」这条真实路径——上一轮三组红绿都没覆盖它。
+
+**红绿**
+
+| 版本 | 结果 |
+| --- | --- |
+| 修复前（`tmp\pre-fix.exe`，测试已加、修复缺位） | `everything-terminal-complete -> scanState=complete finishedAt= lastError='' FAIL`，`--selftest` EXIT=1 |
+| 修复后（`tmp\FastDiskInfo.new3.exe`） | `everything-terminal-complete -> scanState=complete finishedAt=2026-11-15T20:29:45Z lastError='' OK`，EXIT=0，四条用例（STATEGUARD 三例 + EVERYTHINGSTATE 一例）全过 |
+
+**CLI 路径复核**（`--once C: --resume`，用小样本上限跑，不动真实卷）
+```
+run1 --max-entries 2500 -> state=partial finishedAt="" lastError="truncated at offset 8000 of 2500379"   （截断就是 partial，空值正确）
+run2 --resume --max-entries 5000 -> 日志 `everything 续跑，从 offset=8000 继续`，清单 8000 -> 16000 行，state 仍为 partial
+```

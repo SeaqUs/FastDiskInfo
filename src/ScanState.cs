@@ -190,8 +190,13 @@ namespace FastDiskInfo
             // Hard assertion: complete must carry a finishedAt. A state that claims completion without ever finishing
             // makes the daemon skip the volume forever (that is exactly how C: turned into a fake-complete index on
             // 2026-11-13), so any such state is downgraded to partial right here.
-            if (SchemaVersion >= CurrentSchemaVersion &&
-                string.Equals(ScanState, "complete", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(FinishedAt))
+            // 按「即将写出的版本」判定：Save 一律写当前结构，因此任何 complete 都必须带 finishedAt。
+            // 旧结构（0）在这里已经被 LoadAndAdopt 补过时间，不会误伤。
+            // judge by the version being written: Save always writes the current schema, so every complete needs a
+            // finishedAt. Legacy states have already been backfilled by LoadAndAdopt, so this cannot over-reach.
+            // 版本闸门只保护 legacy 收养路径：收养时已补写 finishedAt，走不到这里；其余一律按当前结构强制。
+            // the version gate only guards the legacy adoption path, which backfills finishedAt before reaching here.
+            if (string.Equals(ScanState, "complete", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(FinishedAt))
             {
                 Log.Warn("[state] 拒绝写 complete：缺少 finishedAt，降级为 partial / refusing to write complete without a finishedAt, downgrading to partial: " +
                          path);

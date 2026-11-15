@@ -349,6 +349,53 @@ namespace FastDiskInfo
                 try { File.Delete(probePath); } catch { }
             }
 
+            // [EVERYTHINGSTATE] Everything 引擎收尾写状态的常驻用例：complete 时必须写出 finishedAt
+            // [EVERYTHINGSTATE] permanent case for the Everything-engine terminal write: a complete verdict must
+            // persist a finishedAt, otherwise ScanStateFile.Save downgrades it to partial and the volume is rescanned
+            Console.WriteLine("[EVERYTHINGSTATE]");
+            {
+                string probeRoot = Path.Combine(s_options.OutRoot, "_selftest_everything");
+                string probeState = Path.Combine(probeRoot, "_state");
+                if (Directory.Exists(probeRoot)) Directory.Delete(probeRoot, true);
+                Directory.CreateDirectory(probeState);
+
+                // 造一份非空清单：WriteEverythingState 的 FD-01 断言要求清单存在才允许 complete
+                // a non-empty inventory is required by the FD-01 assertion inside WriteEverythingState
+                string probeDrive = s_options.SelfTestDrive;
+                if (string.IsNullOrEmpty(probeDrive)) probeDrive = "C:";
+                string probeKey = VolumeIdentity.Key(probeDrive);
+                string probeInventory = Path.Combine(probeState, probeKey + ".inventory.jsonl");
+                File.WriteAllText(probeInventory, "{\"p\":\"probe\\\\a.txt\",\"d\":0,\"s\":1}\n{\"p\":\"probe\\\\b\",\"d\":1}\n",
+                    new UTF8Encoding(false));
+
+                string savedRoot = s_options.OutRoot;
+                try
+                {
+                    s_options.OutRoot = probeRoot;
+                    // 真实调用点：Everything 引擎的收尾写入，complete=true
+                    // the real call site: the Everything-engine terminal write with complete=true
+                    WriteEverythingState(probeDrive, 2, 2, 1, 1, 100, true);
+                }
+                finally
+                {
+                    s_options.OutRoot = savedRoot;
+                }
+
+                ScanStateFile probe = ScanStateFile.Load(ScanStateFile.PathFor(probeState, probeKey));
+                bool probeOk = probe != null
+                               && string.Equals(probe.ScanState, "complete", StringComparison.OrdinalIgnoreCase)
+                               && !string.IsNullOrEmpty(probe.FinishedAt)
+                               && probe.SchemaVersion >= ScanStateFile.CurrentSchemaVersion;
+                string probeStateText = probe == null ? "(null)" : probe.ScanState;
+                string probeStamp = probe == null ? "(null)" : probe.FinishedAt;
+                string probeLastError = probe == null ? "(null)" : probe.LastError;
+                Console.WriteLine("  everything-terminal-complete -> scanState=" + probeStateText +
+                                  " finishedAt=" + probeStamp + " lastError='" + probeLastError + "'" +
+                                  (probeOk ? " OK" : " FAIL"));
+                if (!probeOk) problems++;
+                try { Directory.Delete(probeRoot, true); } catch { }
+            }
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
@@ -957,6 +1004,9 @@ namespace FastDiskInfo
             st.Subtree = string.Empty;
             st.ScanState = complete ? "complete" : "partial";
             if (string.IsNullOrEmpty(st.StartedAt)) st.StartedAt = ScanStateFile.NowUtcIso();
+            // 收尾时间必须在 Save 之前确定：只由本次判定决定，不从旧文件里继承（否则中断后又变回 complete）
+            // the finish time must be decided BEFORE Save and only from this verdict, never inherited from the old file
+            st.FinishedAt = complete ? ScanStateFile.NowUtcIso() : string.Empty;
             st.Counters.Folders = folders;
             st.Counters.Files = files;
             st.Counters.Bytes = bytes;
