@@ -41,6 +41,9 @@ namespace FastDiskInfo
 
         // 查询超时毫秒 / per query timeout in milliseconds
         internal int QueryTimeoutMs = 15000;
+        // --timeout 是否被显式指定：守护侧要据此决定用 30000 的默认还是用户给的值
+        // whether --timeout was given explicitly: the daemon uses it to choose between its own 30000 default and the value
+        internal bool TimeoutExplicit = false;
 
         // --selftest 时是否跑全量分页计数校验 / whether --selftest runs the full paging count check
         internal bool SelfTestFullCount = false;
@@ -518,6 +521,7 @@ namespace FastDiskInfo
                         return o;
                     }
                     o.QueryTimeoutMs = n;
+                o.TimeoutExplicit = true;
                     continue;
                 }
 

@@ -402,7 +402,11 @@ namespace FastDiskInfo
                         state.JournalBytes = offset;
                         state.FlushCount++;
                         state.ScanState = "running";
-                        state.Save(statePath);
+                        // 只有 complete 才写收尾时间；partial/interrupted 清空，配合 ScanStateFile.Save 的硬断言
+                // only a complete scan records a finish time; partial and interrupted clear it, which pairs with the
+                // hard assertion inside ScanStateFile.Save
+                state.FinishedAt = state.ScanState == "complete" ? ScanStateFile.NowUtcIso() : string.Empty;
+                state.Save(statePath);
                         Log.Info(string.Format(CultureInfo.InvariantCulture,
                             "[flush] dirs={0} secs={1:F1} journal_bytes={2} files={3} folders={4} errors={5}",
                             dirsSinceFlush, secsSinceFlush, offset, counters.Files, counters.Folders, counters.ErrorDirs));
@@ -461,6 +465,10 @@ namespace FastDiskInfo
                     state.LastError = "too many enumeration errors: " + counters.ErrorDirs + " of " + dirsDone + " directories failed";
                     Log.Error("[scan] 枚举错误过多（" + counters.ErrorDirs + "/" + dirsDone + "），判为 interrupted / too many errors, marking interrupted");
                 }
+                // 只有 complete 才写收尾时间；partial/interrupted 清空，配合 ScanStateFile.Save 的硬断言
+                // only a complete scan records a finish time; partial and interrupted clear it, which pairs with the
+                // hard assertion inside ScanStateFile.Save
+                state.FinishedAt = state.ScanState == "complete" ? ScanStateFile.NowUtcIso() : string.Empty;
                 state.Save(statePath);
 
                 result.Counters = counters;
@@ -484,7 +492,11 @@ namespace FastDiskInfo
                 {
                     state.LastError = ex.GetType().Name + ": " + ex.Message;
                     state.ScanState = "interrupted";
-                    state.Save(statePath);
+                    // 只有 complete 才写收尾时间；partial/interrupted 清空，配合 ScanStateFile.Save 的硬断言
+                // only a complete scan records a finish time; partial and interrupted clear it, which pairs with the
+                // hard assertion inside ScanStateFile.Save
+                state.FinishedAt = state.ScanState == "complete" ? ScanStateFile.NowUtcIso() : string.Empty;
+                state.Save(statePath);
                 }
                 catch
                 {

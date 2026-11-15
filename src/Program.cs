@@ -284,6 +284,71 @@ namespace FastDiskInfo
                 }
             }
 
+            // [STATEGUARD] 状态结构版本闸门的常驻用例 / permanent regression cases for the schema gate
+            Console.WriteLine("[STATEGUARD]");
+            {
+                string probeDir = Path.Combine(s_options.OutRoot, "_selftest");
+                if (!Directory.Exists(probeDir)) Directory.CreateDirectory(probeDir);
+                string probePath = Path.Combine(probeDir, "guard.state.json");
+
+                // 1) 新版（schema=2）声明 complete 却没有 finishedAt → Save 必须降级成 partial
+                // 1) a schema=2 state claiming complete without a finishedAt must be downgraded to partial by Save
+                if (File.Exists(probePath)) File.Delete(probePath);
+                var bad = new ScanStateFile();
+                bad.VolumeId = "Z_guard";
+                bad.Root = @"Z:\";
+                bad.SchemaVersion = ScanStateFile.CurrentSchemaVersion;
+                bad.ScanState = "complete";
+                bad.FinishedAt = string.Empty;
+                bad.Save(probePath);
+                ScanStateFile reloaded = ScanStateFile.Load(probePath);
+                bool downgraded = reloaded != null && reloaded.ScanState == "partial";
+                string state1 = reloaded == null ? "(null)" : reloaded.ScanState;
+                Console.WriteLine("  schema2-complete-without-finishedAt -> scanState=" + state1 + (downgraded ? " OK" : " FAIL"));
+                if (!downgraded) problems++;
+
+                // 2) 新版带 finishedAt 的 complete 必须原样保留（断言不得误伤正常状态）
+                // 2) a schema=2 complete state carrying a finishedAt must be preserved (the assertion must not over-reach)
+                var good = new ScanStateFile();
+                good.VolumeId = "Z_guard";
+                good.Root = @"Z:\";
+                good.SchemaVersion = ScanStateFile.CurrentSchemaVersion;
+                good.ScanState = "complete";
+                good.FinishedAt = ScanStateFile.NowUtcIso();
+                good.Save(probePath);
+                ScanStateFile kept = ScanStateFile.Load(probePath);
+                bool preserved = kept != null && kept.ScanState == "complete" && kept.FinishedAt == good.FinishedAt;
+                string state2 = kept == null ? "(null)" : kept.ScanState;
+                string stamp2 = kept == null ? "(null)" : kept.FinishedAt;
+                Console.WriteLine("  schema2-complete-with-finishedAt -> scanState=" + state2 +
+                                  " finishedAt=" + stamp2 + (preserved ? " OK" : " FAIL"));
+                if (!preserved) problems++;
+
+                // 3) legacy（无 schemaVersion、写着 complete）升级后必须仍判 complete、且被收养补写 finishedAt
+                // 3) a legacy state (no schemaVersion, says complete) must stay complete after the upgrade and get its
+                //    finishedAt backfilled by the adoption path, never downgraded to a rescan
+                string legacyJson = "{\n  \"volumeId\": \"Z_legacy\",\n  \"root\": \"Z:\\\\\",\n  \"engine\": \"everything\",\n" +
+                                    "  \"subtree\": \"\",\n  \"scanState\": \"complete\",\n  \"startedAt\": \"2026-11-13T15:33:33Z\",\n" +
+                                    "  \"updatedAt\": \"2026-11-13T15:42:42Z\",\n  \"timeZone\": \"UTC\",\n  \"lastError\": \"\",\n" +
+                                    "  \"fingerprint\": \"legacy\",\n  \"files\": 10,\n  \"folders\": 2,\n  \"bytes\": 100,\n" +
+                                    "  \"journalBytes\": 0,\n  \"flushDirs\": 500,\n  \"flushSecs\": 10,\n  \"flushCount\": 0\n}";
+                File.WriteAllText(probePath, legacyJson, new UTF8Encoding(false));
+                bool adoptedFlag;
+                ScanStateFile legacy = ScanStateFile.LoadAndAdopt(probePath, out adoptedFlag);
+                bool legacyOk = legacy != null
+                                && string.Equals(legacy.ScanState, "complete", StringComparison.OrdinalIgnoreCase)
+                                && !string.IsNullOrEmpty(legacy.FinishedAt)
+                                && legacy.SchemaVersion >= ScanStateFile.CurrentSchemaVersion
+                                && adoptedFlag;
+                string state3 = legacy == null ? "(null)" : legacy.ScanState;
+                string stamp3 = legacy == null ? "(null)" : legacy.FinishedAt;
+                string schema3 = legacy == null ? "(null)" : legacy.SchemaVersion.ToString(CultureInfo.InvariantCulture);
+                Console.WriteLine("  legacy-complete -> scanState=" + state3 + " finishedAt=" + stamp3 +
+                                  " schemaVersion=" + schema3 + " adopted=" + adoptedFlag + (legacyOk ? " OK" : " FAIL"));
+                if (!legacyOk) problems++;
+                try { File.Delete(probePath); } catch { }
+            }
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
@@ -698,6 +763,16 @@ namespace FastDiskInfo
 
                     if (offset >= total) break;
                     if (seen > total + 100000L) break;
+                    // --max-entries 对 Everything 引擎同样生效：此前只对直枚举生效，导致「小样本」用例实际会跑整卷
+                    // --max-entries must also cap the Everything engine: it only applied to the direct engine before,
+                    // so "small sample" test runs actually paged the whole volume
+                    if (s_options.MaxEntries > 0 && seen >= s_options.MaxEntries)
+                    {
+                        Console.WriteLine("[ONCE] 达到 --max-entries 上限（" + s_options.MaxEntries + "），提前结束 / stopping early at the --max-entries limit");
+                        Log.Info("[once] 达到 --max-entries 上限提前结束 / stopped early at --max-entries=" + s_options.MaxEntries +
+                                 " offset=" + offset + " total=" + total);
+                        break;
+                    }
                     // 诊断用页数上限，便于小样本端到端验证 / page cap for small end-to-end checks
                     if (s_options.MaxPages > 0 && (offset / (long)Math.Max(1, page.NumItems)) >= s_options.MaxPages)
                     {
@@ -915,6 +990,9 @@ namespace FastDiskInfo
             opt.ChildStuckSeconds = s_options.ChildStuckSeconds;
             opt.SimulateWmiArrival = s_options.SimulateWmiArrival;
             opt.SimulateRemoval = s_options.SimulateRemoval;
+            // 用户显式给了 --timeout 就用它，否则用守护自己的 30000 ms 默认
+            // honour an explicit --timeout, otherwise use the daemon default of 30000 ms
+            opt.QueryTimeoutMs = s_options.TimeoutExplicit ? s_options.QueryTimeoutMs : opt.QueryTimeoutMs;
             opt.NetworkDebounceSecs = s_options.NetworkDebounceSecs;
             opt.NetworkRescanHours = s_options.NetworkRescanHours;
             opt.DisablePhantomFilter = s_options.DisablePhantomFilter;
