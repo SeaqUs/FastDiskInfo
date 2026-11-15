@@ -402,3 +402,30 @@
 | B 负对照（+`--no-phantom-filter`） | `安排扫描` + `[spawn] U:` + 心跳 `Arrival U: (wmi)` —— 用例可证伪 |
 | C 本地盘（`--simulate-arrival E:`） | `安排扫描` + `[spawn] E:`，第二次到达被 60s 去抖拦住 |
 | D 移除配对（`--simulate-removal U:` + WMI 到达） | `安排扫描` + `[spawn] U:` —— 网络卷没有被修死 |
+## 2026-11-16 02:25-03:30 C: 三件套修正（超时透传 / 续跑解禁 / 完成判据带结构版本）
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 02:40 | ① 超时 | `DaemonOptions.QueryTimeoutMs = 30000`，`TrySpawnChild` 显式透传 `--timeout`；`--timeout` 是否显式给出由 `Args.TimeoutExplicit` 记录 | `src\Daemon.cs`、`src\Args.cs`、`src\Program.cs` | +22 / −1 |
+| 02:50 | ② 续跑 | spawn 条件去掉 `st.Engine == "direct"` 限制，partial/interrupted/running 一律带 `--resume`；子树只在直枚举且状态记录了子树时携带 | `src\Daemon.cs` | +12 / −9 |
+| 03:00 | ③ 结构 | `ScanStateFile` 新增 `schemaVersion`（当前 = 2）与 `finishedAt`；`Save()` 增加硬断言（schema>=2 且 complete 无 finishedAt → WARN + 降级 partial） | `src\ScanState.cs` | +48 |
+| 03:05 | ③ 收养 | 新增 `LoadAndAdopt`：旧结构（无 schemaVersion）的 complete 状态补写 `finishedAt = updatedAt` 并升级到当前结构，**照常判完成、不触发重扫** | `src\ScanState.cs`、`src\Daemon.cs` | +34 |
+| 03:10 | ③ 判据 | 守护跳过条件改为「complete **且** 有 finishedAt **且** 指纹一致」；缺 finishedAt 的记 WARN 并重扫；原因文案区分 `complete-without-finishedAt` 与 `fingerprint changed` | `src\Daemon.cs` | +14 / −4 |
+| 03:15 | ③ 收尾 | 直枚举扫描收尾时按终态写/清 `finishedAt` | `src\ScanTask.cs` | +5 |
+| 03:18 | 顺带 | `--max-entries` 对 Everything 引擎生效（此前只对直枚举生效，小样本用例实际扫整卷） | `src\Program.cs` | +11 |
+| 03:20 | 用例 | `--selftest` 新增 [STATEGUARD] 三例（schema2 无 finishedAt→partial / schema2 有→complete / legacy→收养） | `src\Program.cs` | +52 |
+| 03:28 | 文档 | DESIGN 新增第二十五节 | `DESIGN.md` | 约 +4.5 KB |
+
+### 红绿对照（旧 build = `tmp\red.exe`，新 build = `bin\FastDiskInfo.exe`）
+
+| 场景 | 旧 build | 新 build |
+| --- | --- | --- |
+| 守护 spawn 参数 | `--once "E:" --out ... --fingerprint "v2\|Removable\|\|exFAT\|127831900160\|87654321"`（无 `--timeout`） | 同上 + `--timeout "30000"` |
+| Everything 卷续跑 | `--once "C:" --out ... --fingerprint ...`（无 `--resume`） | 同上 + `--timeout "30000" --resume` |
+| legacy 状态（complete、无 schemaVersion） | `[startup] E: 已完成且卷指纹未变，跳过`（碰巧正确） | `[state] 旧结构状态按「legacy 合法完成」收养，补写 finishedAt，不重扫` + 跳过（**显式保证不重扫**） |
+| schema2 坏状态（complete、无 finishedAt） | `已完成且卷指纹未变，跳过`（**错误行为**） | `[WARN] 状态写着 complete 但没有 finishedAt，视为未完成，将重新扫描` + 排队 |
+| `--selftest` STATEGUARD | 不适用（没有该字段） | 三例全 OK，EXIT=0 |
+
+### 未实测（如实标注）
+
+`--timeout` 是否真能救回 2026-11-12 那个 offset=440000 的超时，需要一次 C: 全量扫描才能验证；本轮按分工不跑 C: 全量扫描（由协调方执行）。

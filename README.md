@@ -65,7 +65,7 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 <out>\
 ├── _全部存储设备.md                 全局入口（多卷合并）
 ├── _state\                          扫描状态、断点队列、清单、心跳（非笔记）
-│   ├── <盘符>_<serial8>.state.json   扫描状态 + 卷指纹（如 E_6E8BB28F.state.json）
+│   ├── <盘符>_<serial8>.state.json   扫描状态 + 卷指纹 + 结构版本/收尾时间（如 E_6E8BB28F.state.json）
 │   ├── <盘符>_<serial8>.queue.jsonl  断点队列（push/done 追加日志）
 │   ├── <盘符>_<serial8>.inventory.jsonl  条目清单（渲染输入）
 │   ├── <盘符>_<serial8>.notes.json   本工具写过的笔记清单（清理与自检的唯一依据）

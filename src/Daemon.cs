@@ -26,6 +26,13 @@ namespace FastDiskInfo
         internal string RulesPath;
         internal List<string> Include = new List<string>();   // 空 = 全部卷 / empty means every volume
         internal int PollSecs = 15;
+        // 子进程单次查询超时：空载 15000 够用，有负载时不够（2026-11-12 实测在 offset=440000 处超时退出）。
+        // 守护默认给 30000 ms：是原来的 2 倍，单页 8000 条在 15 秒内约 2000 条/秒的余量下再留一倍冗余，
+        // 又不至于让一次真的卡死的查询等太久（超过 30 秒基本可判定 Everything 侧在重建索引）。
+        // per-query timeout for the child process: 15000 is enough when idle but not under load (measured timeout at
+        // offset 440000 on 2026-11-12). The daemon default is 30000 ms: twice the old value, which keeps a full page of
+        // 8000 entries at about 2000/s with a 2x headroom, without letting a truly stuck query hang much longer.
+        internal int QueryTimeoutMs = 30000;
         internal int HeartbeatSecs = 10;
         internal int DebounceSecs = 60;
         // 测试钩子：子进程僵死判定阈值（秒），0 = 使用默认 45 分钟 / test hook: stuck-child threshold in seconds
@@ -285,7 +292,19 @@ namespace FastDiskInfo
                 ScanStateFile st = LoadState(drive);
                 string fp = Fingerprint(drive);
 
-                if (st != null && st.ScanState == "complete" && !string.IsNullOrEmpty(st.Fingerprint) && st.Fingerprint == fp)
+                // complete 必须带 finishedAt 才算真的完成：状态文件里 complete 却没有收尾时间的（C: 2026-11-13 那种），
+                // 一律当作未完成重新扫描，这就是「自动治愈」既有坏状态的入口
+                // a complete state only counts when it carries a finishedAt; a state that claims completion without ever
+                // finishing (the C: case of 2026-11-13) is treated as unfinished and rescanned, which self-heals old state files
+                bool stateComplete = st != null && st.ScanState == "complete";
+                bool stateDated = stateComplete && !string.IsNullOrEmpty(st.FinishedAt);
+                if (stateComplete && !stateDated)
+                {
+                    Log.Warn("[startup] " + drive + " 状态写着 complete 但没有 finishedAt，视为未完成，将重新扫描 / " +
+                             "state claims complete without a finishedAt, treating it as unfinished and rescanning");
+                    rt.LastResult = "rescan(complete-without-finishedAt)";
+                }
+                if (stateDated && !string.IsNullOrEmpty(st.Fingerprint) && st.Fingerprint == fp)
                 {
                     Log.Info(string.Format(CultureInfo.InvariantCulture,
                         "[startup] {0} 已完成且卷指纹未变，跳过 / already complete with unchanged fingerprint, skip (fingerprint={1})", drive, fp));
@@ -489,7 +508,7 @@ namespace FastDiskInfo
                         try { st.Save(ScanStateFile.PathFor(s_stateDir, VolumeIdentity.Key(drive))); } catch { }
                     }
                 }
-                else if (rt.DeferCount > 0 && st != null && st.ScanState == "complete")
+                else if (rt.DeferCount > 0 && st != null && st.ScanState == "complete" && !string.IsNullOrEmpty(st.FinishedAt))
                 {
                     rt.DeferCount = 0;
                 }
@@ -519,16 +538,23 @@ namespace FastDiskInfo
                 }
                 args.Add("--fingerprint");
                 args.Add(Fingerprint(drive));
-                // 上次没扫完且是直枚举 → 续跑 / resume a previous unfinished direct scan
-                if (st != null && st.Engine == "direct" &&
-                    (st.ScanState == "partial" || st.ScanState == "interrupted" || st.ScanState == "running"))
+                // 单次查询超时透传给子进程：不传的话子进程用 15000，有负载时会在深偏移处超时退出
+                // forward the per-query timeout to the child: without it the child uses 15000 and dies on deep offsets under load
+                args.Add("--timeout");
+                args.Add(s_opt.QueryTimeoutMs.ToString(CultureInfo.InvariantCulture));
+                // 续跑：everything 引擎也有续跑能力（按清单行数当锚点），因此不再只对直枚举续跑；
+                // 否则 C: 这种整卷 2.5M 条的卷一旦中断就只能从头再来
+                // resume: the Everything engine resumes too (the inventory line count is the anchor), so do not restrict it
+                // to the direct engine any more; otherwise a 2.5M-entry volume like C: restarts from zero on every interrupt
+                // 上次没扫完 → 续跑（两个引擎都支持；子树只对直枚举有意义）
+                if (st != null && (st.ScanState == "partial" || st.ScanState == "interrupted" || st.ScanState == "running"))
                 {
                     args.Add("--resume");
-                    // R2-06：续跑必须带上状态里记录的子树，否则子进程会用整卷根重算相对路径
-                    // R2-06: a resumed run must carry the subtree recorded in the state, otherwise the child would
-                    // recompute relative paths from the volume root and mix two baselines into one inventory
-                    if (!string.IsNullOrEmpty(st.Subtree)) args.Add("--subtree");
-                    if (!string.IsNullOrEmpty(st.Subtree)) args.Add(st.Subtree);
+                    if (st.Engine == "direct" && !string.IsNullOrEmpty(st.Subtree))
+                    {
+                        args.Add("--subtree");
+                        args.Add(st.Subtree);
+                    }
                 }
 
                 var psi = new ProcessStartInfo();
@@ -747,7 +773,11 @@ namespace FastDiskInfo
         {
             // 状态文件按 <盘符>_<serial8> 索引，两块的卡不会互相读到对方的状态
             // the state file is keyed by <letter>_<serial8>, so two cards never read each other's state
-            return ScanStateFile.Load(ScanStateFile.PathFor(s_stateDir, VolumeIdentity.Key(drive)));
+            // 用收养版：旧结构（无 schemaVersion）的 complete 状态会被补写 finishedAt 并保持完成，绝不触发误重扫
+            // use the adopting loader: a legacy (no schemaVersion) complete state gets a finishedAt backfilled and stays
+            // complete, so the upgrade never triggers a spurious full rescan
+            bool adopted;
+            return ScanStateFile.LoadAndAdopt(ScanStateFile.PathFor(s_stateDir, VolumeIdentity.Key(drive)), out adopted);
         }
 
         // 卷指纹：类型 + 卷标 + 文件系统 + 容量 + 卷序列号

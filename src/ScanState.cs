@@ -40,7 +40,20 @@ namespace FastDiskInfo
         internal string Engine = "direct";
         internal string Subtree = string.Empty;
         internal string ScanState = "running";   // running / complete / partial / interrupted / failed
+        // 状态文件结构版本。0 = 升级前写的旧文件（那时根本没有 finishedAt 字段），2 = 当前结构。
+        // 只有 >= 2 的状态才受「complete 必须带 finishedAt」的硬断言约束；旧文件按「legacy 合法完成」收养，
+        // 否则升级后第一次启动会把所有旧状态判成未完成，触发全量重扫（C: 240 万条 / U: 1.47 TB）。
+        // Schema version of the state file. 0 means the legacy layout written before finishedAt existed and 2 is the
+        // current layout. Only >= 2 states are subject to the "complete needs a finishedAt" assertion; legacy files are
+        // adopted as legitimately complete, otherwise the first start after the upgrade would treat every old state as
+        // unfinished and rescan everything (2.4M entries on C:, 1.47 TB on U:).
+        internal int SchemaVersion;
+        // 当前结构版本常量 / current schema version constant
+        internal const int CurrentSchemaVersion = 2;
         internal string StartedAt = string.Empty;
+        // 正常跑完的收尾时间。空 = 从来没有正常跑完过（中断、异常、被强杀都落不到这里）
+        // completion timestamp. Empty means the scan never finished normally (interrupt, exception and SIGKILL all skip it)
+        internal string FinishedAt = string.Empty;
         internal string UpdatedAt = string.Empty;
         internal string LastError = string.Empty;
 
@@ -121,7 +134,9 @@ namespace FastDiskInfo
             s.Engine = Json.GetString(text, "engine", s.Engine);
             s.Subtree = Json.GetString(text, "subtree", s.Subtree);
             s.ScanState = Json.GetString(text, "scanState", s.ScanState);
+            s.SchemaVersion = (int)Json.GetLong(text, "schemaVersion", 0);
             s.StartedAt = Json.GetString(text, "startedAt", s.StartedAt);
+            s.FinishedAt = Json.GetString(text, "finishedAt", s.FinishedAt);
             s.UpdatedAt = Json.GetString(text, "updatedAt", s.UpdatedAt);
             s.LastError = Json.GetString(text, "lastError", s.LastError);
             s.Fingerprint = Json.GetString(text, "fingerprint", s.Fingerprint);
@@ -136,6 +151,33 @@ namespace FastDiskInfo
             s.FlushCount = Json.GetLong(text, "flushCount", 0);
             return s;
         }
+        // legacy 收养：升级前写的状态既没有 schemaVersion 也没有 finishedAt 字段。若它已经写着 complete，
+        // 就按「确实正常跑完过」处理：把 updatedAt 当作收尾时间补上、标成当前结构版本，然后照常判完成。
+        // 这样升级不会把四个卷全判成未完成（那会触发 C: 240 万条 + U: 1.47 TB 的全量重扫）。
+        // Legacy adoption: states written before the upgrade carry neither schemaVersion nor finishedAt. A legacy state
+        // that already says complete is treated as having finished normally (its updatedAt becomes the finish time) and
+        // is stamped with the current schema, so the upgrade never downgrades every volume to unfinished and rescans
+        // everything (2.4M entries on C: plus 1.47 TB on U:).
+        internal static ScanStateFile LoadAndAdopt(string path, out bool adopted)
+        {
+            adopted = false;
+            ScanStateFile s = Load(path);
+            if (s == null) return null;
+            if (s.SchemaVersion >= CurrentSchemaVersion) return s;
+            if (string.Equals(s.ScanState, "complete", StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrEmpty(s.FinishedAt))
+                {
+                    s.FinishedAt = string.IsNullOrEmpty(s.UpdatedAt) ? NowUtcIso() : s.UpdatedAt;
+                }
+                Log.Info("[state] 旧结构状态按「legacy 合法完成」收养，补写 finishedAt，不重扫 / " +
+                         "legacy complete state adopted without a rescan: " + path + " finishedAt=" + s.FinishedAt);
+                s.Save(path);
+                adopted = true;
+            }
+            return s;
+        }
+
 
         // 原子写状态：先写临时文件再替换；沙箱下 File.Replace 可能被 ACL 拒绝，逐级降级
         // atomic save: write a temp file then replace; File.Replace may be denied by the sandbox ACL, so degrade step by step
@@ -143,6 +185,21 @@ namespace FastDiskInfo
         {
             // FD-19：时间一律用 UTC + ISO-8601（Z 后缀），避免与心跳的 UTC 混用、避免 DST/改表造成判活偏差
             // FD-19: timestamps are UTC ISO-8601 (Z suffix) so they never mix with the heartbeat clock or DST changes
+            // 硬断言：complete 必须带 finishedAt。没有收尾时间却自称完成的状态文件，会让守护此后永久跳过该卷
+            // （C 盘 2026-11-13 就是这么变成「缺 52 万文件的假完整」的），所以这里一律降级成 partial。
+            // Hard assertion: complete must carry a finishedAt. A state that claims completion without ever finishing
+            // makes the daemon skip the volume forever (that is exactly how C: turned into a fake-complete index on
+            // 2026-11-13), so any such state is downgraded to partial right here.
+            if (SchemaVersion >= CurrentSchemaVersion &&
+                string.Equals(ScanState, "complete", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(FinishedAt))
+            {
+                Log.Warn("[state] 拒绝写 complete：缺少 finishedAt，降级为 partial / refusing to write complete without a finishedAt, downgrading to partial: " +
+                         path);
+                ScanState = "partial";
+                if (string.IsNullOrEmpty(LastError)) LastError = "complete rejected: no finishedAt recorded";
+            }
+            // 落盘的一律是当前结构版本 / anything written from now on carries the current schema version
+            SchemaVersion = CurrentSchemaVersion;
             UpdatedAt = NowUtcIso();
             var sb = new StringBuilder();
             sb.Append("{\n");
@@ -151,8 +208,10 @@ namespace FastDiskInfo
             sb.Append("  \"root\": ").Append(Json.Quote(Root)).Append(",\n");
             sb.Append("  \"engine\": ").Append(Json.Quote(Engine)).Append(",\n");
             sb.Append("  \"subtree\": ").Append(Json.Quote(Subtree)).Append(",\n");
+            sb.Append("  \"schemaVersion\": ").Append(CurrentSchemaVersion.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"scanState\": ").Append(Json.Quote(ScanState)).Append(",\n");
             sb.Append("  \"startedAt\": ").Append(Json.Quote(StartedAt)).Append(",\n");
+            sb.Append("  \"finishedAt\": ").Append(Json.Quote(FinishedAt)).Append(",\n");
             sb.Append("  \"updatedAt\": ").Append(Json.Quote(UpdatedAt)).Append(",\n");
             sb.Append("  \"timeZone\": \"UTC\",\n");
             sb.Append("  \"lastError\": ").Append(Json.Quote(LastError)).Append(",\n");
