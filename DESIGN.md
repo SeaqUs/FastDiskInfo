@@ -730,3 +730,54 @@ FastDiskInfo.exe --daemon
 ### 25.7 补记：complete 被自己的断言拒了（2026-11-16 真机实测）
 
 上线后发现 C: 全量续跑成功却被判成 `partial`：`WriteEverythingState` 里「写 finishedAt」的改动**静默未命中**（文本替换没校验返回值），而 `Save()` 的断言又按实例上的 `SchemaVersion` 判断（新建状态默认 0 → 断言跳过），两个问题叠加成「首次写出能落 complete 但无时间、再次写出被降级」。修法：收尾写入在 `Save` 之前显式确定 `finishedAt`；断言改为按「即将写出的当前结构」无条件强制。断言本身不放宽——它抓到的正是真问题。新增 `[EVERYTHINGSTATE]` 用例直接调用真实收尾函数，覆盖「Everything 引擎 + 续跑收尾」这条此前没被红绿覆盖的路径。
+---
+
+## 二十六、空 NTFS 卷建不出索引（2026-11-19）
+
+### 26.1 现象
+
+插入 6 个 U 盘，只有 F 正常建索引，G/H/I/J/K 全部失败，状态都是
+
+```
+[WARN ] [scan] 目录枚举失败 dir='K:\System Volume Information' err=5 (拒绝访问)
+[ERROR] [scan] 枚举错误过多（1/2），判为 interrupted
+[ERROR] [render] 扫描未完成（state=interrupted），本次不渲染
+```
+
+### 26.2 根因（两个缺陷叠加）
+
+1. **已知保护目录被当成错误**：全新空 NTFS 盘根下只有 Windows 自建的 `System Volume Information`（还有 `$RECYCLE.BIN`、`found.000` 这类）。遍历它们必然 `E_ACCESSDENIED`，而旧代码把它计入 `ErrorDirs`。
+2. **错误率规则没有最小样本门**：旧规则是 `ErrorDirs * 10 >= dirsDone`。空盘只有 2 个目录（根 + SVI），1 个失败即 50% ≥ 10%，立刻判 `interrupted`，于是索引永远建不出来——这是**比例在小样本上失去意义**的经典误用。
+
+### 26.3 修法
+
+新增 `src\ScanPolicy.cs`，把两个判定抽成纯函数（便于表驱动自测）：
+
+| 函数 | 规则 |
+| --- | --- |
+| `IsKnownProtectedDir(name)` | 精确匹配 `System Volume Information` / `$RECYCLE.BIN` / `found.000`（大小写不敏感、容忍路径与尾部分隔符）。**只认这几个名字** |
+| `IsErrorRateTooHigh(errorDirs, dirsDone)` | `dirsDone < 20` 时**一律返回 false**（样本不足不启用规则）；否则仍按 `errorDirs * 10 >= dirsDone` |
+
+扫描侧对应改动：枚举失败且 `err == 5` 且目录名命中保护目录时，`SystemSkippedDirs++` 并记 INFO，**不计 `ErrorDirs`**；其他任何拒绝访问仍然计入 `ErrorDirs`——真实权限问题绝不能被「跳过」掩盖。新增计数 `systemSkippedDirs` 落进状态文件，便于事后核对「跳过几个、错几个」。
+
+### 26.4 空盘的预期终态
+
+| 量 | 值 | 说明 |
+| --- | --- | --- |
+| dirsDone | 2 | 根 + SVI |
+| errorDirs | 0 | SVI 走跳过通道 |
+| systemSkippedDirs | 1 | 就是 SVI |
+| files / folders | 0 / 1 | SVI 在根枚举时已计入「文件夹」1 个 |
+| 条目总数 | 1 | 不触发 R2-13 的「0 条目判 partial」 |
+| **终态** | **complete** | 错误率规则因样本不足不启用 → 渲染正常产出索引 |
+
+### 26.5 红绿自测
+
+纯函数表驱动（`--selftest` 的 `[ERRORRATE]`）：修复前 9 个问题全红（含 `IsErrorRateTooHigh(1,2)` 误判为 true、保护目录全部识别失败），修复后 5 组全绿。
+
+真机等效端到端（本机真实被拒目录 `C:\System Volume Information`，同一命令跑新旧两版）：
+
+| 版本 | 日志与状态 |
+| --- | --- |
+| 旧 | `目录枚举失败 dir='C:\System Volume Information' err=5` → `枚举错误过多（1/1）` → `scanState=interrupted`、`errorDirs=1` |
+| 新 | `已知保护目录，跳过 ... 累计跳过=1` → 无「错误过多」 → `scanState=partial`（仅因 0 条目）、`errorDirs=0`、`systemSkippedDirs=1` |

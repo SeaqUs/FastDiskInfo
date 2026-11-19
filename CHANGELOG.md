@@ -461,3 +461,22 @@
 run1 --max-entries 2500 -> state=partial finishedAt="" lastError="truncated at offset 8000 of 2500379"   （截断就是 partial，空值正确）
 run2 --resume --max-entries 5000 -> 日志 `everything 续跑，从 offset=8000 继续`，清单 8000 -> 16000 行，state 仍为 partial
 ```
+## 2026-11-19 12:10-12:40 修「空 NTFS 卷建不出索引」（保护目录跳过 + 错误率最小样本门）
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 12:15 | 新增 | `ScanPolicy.IsKnownProtectedDir` / `IsErrorRateTooHigh` 两个纯函数（保护目录精确匹配；错误率规则要求 dirsDone>=20） | `src\ScanPolicy.cs`（新建） | +80 行 |
+| 12:20 | 计数 | `ScanCounters.SystemSkippedDirs` + 状态文件 `systemSkippedDirs` 持久化 | `src\ScanState.cs` | +6 |
+| 12:25 | 扫描 | 枚举失败且 err==5 且命中保护目录 → 记跳过、不计 ErrorDirs；其余拒绝访问行为不变 | `src\ScanTask.cs` | +18 |
+| 12:28 | 规则 | 错误率判定改走 `ScanPolicy.IsErrorRateTooHigh`（带最小样本门） | `src\ScanTask.cs` | +3 / −1 |
+| 12:30 | 用例 | `--selftest` 新增 `[ERRORRATE]`（保护目录表 + 空盘 + 小样本 + 真高错误率 + 低错误率） | `src\Program.cs` | +62 |
+| 12:35 | 修正 | 叶子名提取补 `TrimEnd('\\','/')`——自测抓到 `K:\X\` 会取成空串 | `src\ScanPolicy.cs` | +3 |
+| 12:38 | 文档 | DESIGN 第二十六节 / CHANGELOG 本小节 / README 说明 | `DESIGN.md`、`CHANGELOG.md`、`README.md` | — |
+
+### 红绿对照
+
+| 场景 | 旧实现 | 新实现 |
+| --- | --- | --- |
+| `--selftest [ERRORRATE]` | 9 problems（`IsErrorRateTooHigh(1,2)=True` 误判、保护目录全 false） | 5 组全 OK，EXIT=0 |
+| 真机真目录 `C:\System Volume Information` | `errorDirs=1` → `枚举错误过多（1/1）` → `interrupted` | `errorDirs=0`、`systemSkippedDirs=1` → `partial`（仅因 0 条目），无「错误过多」 |
+| 空盘算术（dirsDone=2） | 判 interrupted | 判 complete（规则因样本不足不启用） |

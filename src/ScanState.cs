@@ -18,16 +18,20 @@ namespace FastDiskInfo
         internal long Bytes;
         internal long ErrorDirs;
         internal long JunctionDirs;
+        // 已知 Windows 保护目录（System Volume Information 等）被跳过的次数：不计入 ErrorDirs
+        // how many known Windows protected directories were skipped; never counted as an enumeration error
+        internal long SystemSkippedDirs;
 
         internal void Reset()
         {
-            Files = 0; Folders = 0; Bytes = 0; ErrorDirs = 0; JunctionDirs = 0;
+            Files = 0; Folders = 0; Bytes = 0; ErrorDirs = 0; JunctionDirs = 0; SystemSkippedDirs = 0;
         }
 
         internal ScanCounters Clone()
         {
             var c = new ScanCounters();
             c.Files = Files; c.Folders = Folders; c.Bytes = Bytes; c.ErrorDirs = ErrorDirs; c.JunctionDirs = JunctionDirs;
+            c.SystemSkippedDirs = SystemSkippedDirs;
             return c;
         }
     }
@@ -145,6 +149,7 @@ namespace FastDiskInfo
             s.Counters.Bytes = Json.GetLong(text, "bytes", 0);
             s.Counters.ErrorDirs = Json.GetLong(text, "errorDirs", 0);
             s.Counters.JunctionDirs = Json.GetLong(text, "junctionDirs", 0);
+            s.Counters.SystemSkippedDirs = Json.GetLong(text, "systemSkippedDirs", 0);
             s.JournalBytes = Json.GetLong(text, "journalBytes", 0);
             s.FlushDirs = (int)Json.GetLong(text, "flushDirs", 500);
             s.FlushSecs = (int)Json.GetLong(text, "flushSecs", 10);
@@ -226,6 +231,7 @@ namespace FastDiskInfo
             sb.Append("  \"bytes\": ").Append(Counters.Bytes.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"errorDirs\": ").Append(Counters.ErrorDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"junctionDirs\": ").Append(Counters.JunctionDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"systemSkippedDirs\": ").Append(Counters.SystemSkippedDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"journalBytes\": ").Append(JournalBytes.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"flushDirs\": ").Append(FlushDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"flushSecs\": ").Append(FlushSecs.ToString(CultureInfo.InvariantCulture)).Append(",\n");

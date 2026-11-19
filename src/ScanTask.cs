@@ -318,12 +318,28 @@ namespace FastDiskInfo
                     DirectEnumerator.EnumerateChildren(dir, buffer, out err);
                     if (err != 0)
                     {
-                        counters.ErrorDirs++;
-                        if (counters.ErrorDirs <= 20 || counters.ErrorDirs % 100 == 0)
+                        // 已知 Windows 保护目录（System Volume Information 等）在空盘上必然 E_ACCESSDENIED：
+                        // 它们本来就不该被遍历，因此只记跳过、不计错误。判定只认精确目录名，
+                        // 其他任何拒绝访问都仍然计入 ErrorDirs（不能让真实权限问题被「跳过」掩盖）。
+                        // Known Windows protected directories always fail with E_ACCESSDENIED on an empty volume. They are
+                        // not meant to be walked, so they count as skipped and never as an error. Only the exact directory
+                        // names qualify; any other denial still counts towards ErrorDirs so real permission problems can
+                        // never be hidden as a skip.
+                        if (err == 5 && ScanPolicy.IsKnownProtectedDir(dir))
                         {
-                            Log.Warn(string.Format(CultureInfo.InvariantCulture,
-                                "[scan] 目录枚举失败 dir='{0}' err={1} ({2}) 累计={3}",
-                                dir, err, DirectEnumerator.DescribeError(err), counters.ErrorDirs));
+                            counters.SystemSkippedDirs++;
+                            Log.Info("[scan] 已知保护目录，跳过 / known protected directory skipped: dir='" + dir +
+                                     "' err=5 (拒绝访问 / access denied) 累计跳过 / skipped so far=" + counters.SystemSkippedDirs);
+                        }
+                        else
+                        {
+                            counters.ErrorDirs++;
+                            if (counters.ErrorDirs <= 20 || counters.ErrorDirs % 100 == 0)
+                            {
+                                Log.Warn(string.Format(CultureInfo.InvariantCulture,
+                                    "[scan] 目录枚举失败 dir='{0}' err={1} ({2}) 累计={3}",
+                                    dir, err, DirectEnumerator.DescribeError(err), counters.ErrorDirs));
+                            }
                         }
                     }
 
@@ -459,7 +475,9 @@ namespace FastDiskInfo
                     state.LastError = "scan produced 0 entries (volume empty, unreadable or not ready)";
                     Log.Error("[scan] 扫描到 0 个条目，判为 partial 而不是 complete / zero entries, marking partial instead of complete");
                 }
-                if (counters.ErrorDirs > 0 && dirsDone > 0 && counters.ErrorDirs * 10 >= dirsDone)
+                // 错误率规则带最小样本门：空盘只有 2 个目录，样本不足时比例没有意义（详见 ScanPolicy）
+                // the error-rate rule needs a minimum sample: an empty volume has two directories and the ratio is noise
+                if (ScanPolicy.IsErrorRateTooHigh((int)counters.ErrorDirs, (int)dirsDone))
                 {
                     state.ScanState = "interrupted";
                     state.LastError = "too many enumeration errors: " + counters.ErrorDirs + " of " + dirsDone + " directories failed";
