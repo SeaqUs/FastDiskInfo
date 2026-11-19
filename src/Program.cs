@@ -396,6 +396,89 @@ namespace FastDiskInfo
                 try { Directory.Delete(probeRoot, true); } catch { }
             }
 
+            // [ERRORRATE] 空 NTFS 卷与错误率规则的常驻用例（保护目录跳过 + 最小样本门）
+            // [ERRORRATE] permanent cases for empty NTFS volumes: protected-directory skips and the minimum-sample gate
+            Console.WriteLine("[ERRORRATE]");
+            {
+                int errorRateProblems = 0;
+
+                // 1) 已知保护目录必须被识别（大小写不敏感、可带路径、只认精确名）
+                // 1) known protected directories must be recognised (case-insensitive, path tolerant, exact names only)
+                string[] protectedNames = new string[]
+                {
+                    "System Volume Information",
+                    "system volume information",
+                    @"K:\System Volume Information",
+                    @"K:\System Volume Information\",
+                    "$RECYCLE.BIN",
+                    @"K:\$RECYCLE.BIN\",
+                    "found.000",
+                };
+                string[] ordinaryNames = new string[]
+                {
+                    "用户隐私目录",
+                    "System Volume Information2",
+                    "Documents",
+                    "found.001",
+                    "",
+                };
+                foreach (string n in protectedNames)
+                {
+                    if (!ScanPolicy.IsKnownProtectedDir(n))
+                    {
+                        Console.WriteLine("  protected-dir '" + n + "' -> expected true, got false FAIL");
+                        errorRateProblems++;
+                    }
+                }
+                foreach (string n in ordinaryNames)
+                {
+                    if (ScanPolicy.IsKnownProtectedDir(n))
+                    {
+                        Console.WriteLine("  ordinary-dir '" + n + "' -> expected false, got true FAIL");
+                        errorRateProblems++;
+                    }
+                }
+                Console.WriteLine("  protected-dir table -> " + protectedNames.Length + " protected / " +
+                                  ordinaryNames.Length + " ordinary checked" +
+                                  (errorRateProblems == 0 ? " OK" : " FAIL"));
+
+                // 2) 空盘场景：2 个目录、0 个真实错误（保护目录已跳过）→ 不得判 interrupted
+                // 2) empty-volume scenario: 2 directories and zero real errors (protected ones skipped) must not be interrupted
+                bool emptyVolumeOk = !ScanPolicy.IsErrorRateTooHigh(0, 2) && !ScanPolicy.IsErrorRateTooHigh(1, 2);
+                Console.WriteLine("  empty-volume   -> IsErrorRateTooHigh(0,2)=" + ScanPolicy.IsErrorRateTooHigh(0, 2) +
+                                  " IsErrorRateTooHigh(1,2)=" + ScanPolicy.IsErrorRateTooHigh(1, 2) +
+                                  (emptyVolumeOk ? " OK" : " FAIL"));
+                if (!emptyVolumeOk) errorRateProblems++;
+
+                // 3) 小样本一律不启用规则（1/2、3/19 都不该触发）
+                // 3) the rule stays off for every small sample (1 of 2, 3 of 19)
+                bool smallSampleOk = !ScanPolicy.IsErrorRateTooHigh(3, 19);
+                Console.WriteLine("  small-sample   -> IsErrorRateTooHigh(3,19)=" + ScanPolicy.IsErrorRateTooHigh(3, 19) +
+                                  (smallSampleOk ? " OK" : " FAIL"));
+                if (!smallSampleOk) errorRateProblems++;
+
+                // 4) 样本足够时真高错误率仍必须被抓住（不能为了修空盘把规则废掉）
+                // 4) a genuinely high error rate must still be caught once the sample is large enough
+                bool highRateCaught = ScanPolicy.IsErrorRateTooHigh(30, 100) && ScanPolicy.IsErrorRateTooHigh(2, 20);
+                Console.WriteLine("  high-rate      -> IsErrorRateTooHigh(30,100)=" + ScanPolicy.IsErrorRateTooHigh(30, 100) +
+                                  " IsErrorRateTooHigh(2,20)=" + ScanPolicy.IsErrorRateTooHigh(2, 20) +
+                                  (highRateCaught ? " OK" : " FAIL"));
+                if (!highRateCaught) errorRateProblems++;
+
+                // 5) 样本足够时低错误率不得误判
+                // 5) a low error rate on a large sample must not trip the rule
+                bool lowRateOk = !ScanPolicy.IsErrorRateTooHigh(1, 100);
+                Console.WriteLine("  low-rate       -> IsErrorRateTooHigh(1,100)=" + ScanPolicy.IsErrorRateTooHigh(1, 100) +
+                                  (lowRateOk ? " OK" : " FAIL"));
+                if (!lowRateOk) errorRateProblems++;
+
+                if (errorRateProblems > 0)
+                {
+                    Console.WriteLine("  ERRORRATE problems=" + errorRateProblems);
+                    problems += errorRateProblems;
+                }
+            }
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
