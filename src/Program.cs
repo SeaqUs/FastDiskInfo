@@ -479,6 +479,96 @@ namespace FastDiskInfo
                 }
             }
 
+            // [FINGERPRINT] 指纹比较的表驱动用例（重点：容量为 0 视为未知，其余字段仍须一致）
+            // [FINGERPRINT] table-driven cases for the fingerprint comparison: a zero capacity means unknown, every
+            // other field must still match exactly
+            Console.WriteLine("[FINGERPRINT]");
+            {
+                int fpProblems = 0;
+                string realSize = "v2|Network|P123|CloudFS|26285199851520|00000000";
+                string zeroSize = "v2|Network|P123|CloudFS|0|00000000";
+
+                // 1) 一侧容量为 0（网盘未就绪）必须视为同一块盘，两个方向都要成立
+                // 1) a zero capacity on either side must count as the same disk, in both directions
+                bool fpZero = ScanPolicy.FingerprintEqual(zeroSize, realSize) &&
+                              ScanPolicy.FingerprintEqual(realSize, zeroSize);
+                Console.WriteLine("  zero-vs-real   -> " + ScanPolicy.FingerprintEqual(zeroSize, realSize) + " / " +
+                                  ScanPolicy.FingerprintEqual(realSize, zeroSize) + (fpZero ? " OK" : " FAIL"));
+                if (!fpZero) fpProblems++;
+
+                // 2) 两侧都为 0 相同；完全相同的串相同
+                // 2) both zero means equal, and an identical string is equal
+                bool fpBothZero = ScanPolicy.FingerprintEqual(zeroSize, zeroSize) &&
+                                  ScanPolicy.FingerprintEqual(realSize, realSize);
+                Console.WriteLine("  same-string    -> " + fpBothZero + (fpBothZero ? " OK" : " FAIL"));
+                if (!fpBothZero) fpProblems++;
+
+                // 3) 两侧非 0 且容量不同 = 换了盘，必须不等（换盘识别不能丢）
+                // 3) two non-zero but different capacities mean a different disk and must compare unequal
+                bool fpDiffSize = !ScanPolicy.FingerprintEqual(
+                    "v2|Network|P123|CloudFS|100000000000|00000000",
+                    "v2|Network|P123|CloudFS|200000000000|00000000");
+                Console.WriteLine("  diff-size      -> " + fpDiffSize + (fpDiffSize ? " OK" : " FAIL"));
+                if (!fpDiffSize) fpProblems++;
+
+                // 4) 序列号不同必须不等（容量都是 0 也一样）
+                // 4) a different serial must compare unequal, even when both capacities are zero
+                bool fpDiffSerial = !ScanPolicy.FingerprintEqual(zeroSize, "v2|Network|P123|CloudFS|0|11111111") &&
+                                    !ScanPolicy.FingerprintEqual(realSize, "v2|Network|P123|CloudFS|26285199851520|11111111");
+                Console.WriteLine("  diff-serial    -> " + fpDiffSerial + (fpDiffSerial ? " OK" : " FAIL"));
+                if (!fpDiffSerial) fpProblems++;
+
+                // 5) 类型 / 卷标 / 文件系统任一不同都必须不等
+                // 5) a different type, label or filesystem must compare unequal
+                bool fpDiffField =
+                    !ScanPolicy.FingerprintEqual("v2|Removable|2|NTFS|0|CA83EDE9", "v2|Network|2|NTFS|0|CA83EDE9") &&
+                    !ScanPolicy.FingerprintEqual("v2|Removable|2|NTFS|0|CA83EDE9", "v2|Removable|3|NTFS|0|CA83EDE9") &&
+                    !ScanPolicy.FingerprintEqual("v2|Removable|2|NTFS|0|CA83EDE9", "v2|Removable|2|exFAT|0|CA83EDE9") &&
+                    !ScanPolicy.FingerprintEqual("v2|Removable|2|NTFS|0|CA83EDE9", "v3|Removable|2|NTFS|0|CA83EDE9");
+                Console.WriteLine("  diff-field     -> " + fpDiffField + (fpDiffField ? " OK" : " FAIL"));
+                if (!fpDiffField) fpProblems++;
+
+                // 6) 容量一侧为 0 的 U 盘场景同样成立（容错不能只对网络盘生效）
+                // 6) the same tolerance holds for removable media, it is not network-only
+                bool fpRemovable = ScanPolicy.FingerprintEqual(
+                    "v2|Removable|2|NTFS|0|CA83EDE9", "v2|Removable|2|NTFS|2466246656|CA83EDE9");
+                Console.WriteLine("  removable-zero -> " + fpRemovable + (fpRemovable ? " OK" : " FAIL"));
+                if (!fpRemovable) fpProblems++;
+
+                // 7) 段数不对 / 空串 / 垃圾串：必须不等且不抛异常
+                // 7) wrong field count, empty and garbage strings must compare unequal without throwing
+                bool fpMalformed = false;
+                try
+                {
+                    fpMalformed = !ScanPolicy.FingerprintEqual("", realSize) &&
+                                  !ScanPolicy.FingerprintEqual(realSize, "") &&
+                                  !ScanPolicy.FingerprintEqual(null, null) &&
+                                  !ScanPolicy.FingerprintEqual("v2|Network|P123", realSize) &&
+                                  !ScanPolicy.FingerprintEqual("garbage", "garbage2") &&
+                                  !ScanPolicy.FingerprintEqual(realSize, "v2|Network|P123|CloudFS|x|00000000") &&
+                                  !ScanPolicy.FingerprintEqual("v2|Network|P123|CloudFS|x|00000000", realSize);
+                }
+                catch (Exception)
+                {
+                    fpMalformed = false;
+                }
+                Console.WriteLine("  malformed      -> " + fpMalformed + (fpMalformed ? " OK" : " FAIL"));
+                if (!fpMalformed) fpProblems++;
+
+                // 8) 非数字容量字段两侧完全相同 -> 相等（逐字比较的回退分支）
+                // 8) an identical non-numeric capacity field compares equal through the literal fallback
+                bool fpLiteral = ScanPolicy.FingerprintEqual("v2|Network|P123|CloudFS|x|00000000",
+                                                             "v2|Network|P123|CloudFS|x|00000000");
+                Console.WriteLine("  literal-field  -> " + fpLiteral + (fpLiteral ? " OK" : " FAIL"));
+                if (!fpLiteral) fpProblems++;
+
+                if (fpProblems > 0)
+                {
+                    Console.WriteLine("  FINGERPRINT problems=" + fpProblems);
+                    problems += fpProblems;
+                }
+            }
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);

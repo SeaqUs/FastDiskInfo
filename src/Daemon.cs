@@ -304,7 +304,11 @@ namespace FastDiskInfo
                              "state claims complete without a finishedAt, treating it as unfinished and rescanning");
                     rt.LastResult = "rescan(complete-without-finishedAt)";
                 }
-                if (stateDated && !string.IsNullOrEmpty(st.Fingerprint) && st.Fingerprint == fp)
+                                // 指纹比较统一走 ScanPolicy.FingerprintEqual：容量字段为 0（网盘未就绪）时该字段不计入比较，
+                // 否则「上次 0 / 这次真实容量」会被判成换了盘而白扫（详见 ScanPolicy 注释）
+                // fingerprint comparison goes through ScanPolicy.FingerprintEqual so a zero capacity (network volume not
+                // ready) is ignored instead of looking like a different disk
+                if (stateDated && ScanPolicy.FingerprintEqual(st.Fingerprint, fp))
                 {
                     Log.Info(string.Format(CultureInfo.InvariantCulture,
                         "[startup] {0} 已完成且卷指纹未变，跳过 / already complete with unchanged fingerprint, skip (fingerprint={1})", drive, fp));
