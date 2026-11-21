@@ -480,3 +480,24 @@ run2 --resume --max-entries 5000 -> 日志 `everything 续跑，从 offset=8000 
 | `--selftest [ERRORRATE]` | 9 problems（`IsErrorRateTooHigh(1,2)=True` 误判、保护目录全 false） | 5 组全 OK，EXIT=0 |
 | 真机真目录 `C:\System Volume Information` | `errorDirs=1` → `枚举错误过多（1/1）` → `interrupted` | `errorDirs=0`、`systemSkippedDirs=1` → `partial`（仅因 0 条目），无「错误过多」 |
 | 空盘算术（dirsDone=2） | 判 interrupted | 判 complete（规则因样本不足不启用） |
+## 2026-11-21 17:00-17:40 修 U: 网盘指纹循环（容量字段为 0 视为未知）
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 17:10 | 纯函数 | 新增 `ScanPolicy.FingerprintEqual`：任一侧容量为 0 → 该字段不参与比较；其余字段仍须一致；两侧非 0 且不同仍判不等 | `src\ScanPolicy.cs` | +60 行 |
+| 17:20 | 接线 | `Daemon.cs` 启动跳过判定改用该函数 | `src\Daemon.cs` | +6 / −1 |
+| 17:22 | 接线 | `ScanTask.cs` 续跑拒绝判定改用该函数 | `src\ScanTask.cs` | +4 / −1 |
+| 17:25 | 用例 | `--selftest` 新增 `[FINGERPRINT]` 8 组表驱动用例 | `src\Program.cs` | +83 |
+| 17:35 | 文档 | DESIGN 第二十七节 / README 指纹说明 / 本小节 | `DESIGN.md`、`README.md`、`CHANGELOG.md` | — |
+
+### 红绿
+
+| 用例 | 旧实现 | 新实现 |
+| --- | --- | --- |
+| `0` vs 真实容量 | False（红） | True |
+| 真实容量 vs `0` | False（红） | True |
+| 可移动盘 `\|0\|` vs 真实容量 | False（红） | True |
+| 两侧都 0 / 完全相同 / 两侧非 0 且不同 / 序列号不同 / 类型卷标格式不同 / 垃圾串 | 符合预期 | 符合预期 |
+| 合计 | 2 problems，EXIT=1 | 8 组全 OK，EXIT=0 |
+
+守护启动路径另做行为对照：旧版 `需要扫描（fingerprint changed）` 并起子进程，新版 `已完成且卷指纹未变，跳过`。
