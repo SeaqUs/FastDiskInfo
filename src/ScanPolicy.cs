@@ -9,6 +9,7 @@
 //   enumeration errors and applied a ">= 10% errors means interrupted" rule, so dirsDone=2 / errorDirs=1 (50%)
 //   marked every empty volume interrupted and its index could never be built.
 using System;
+using System.Globalization;
 
 namespace FastDiskInfo
 {
@@ -59,6 +60,59 @@ namespace FastDiskInfo
             if (errorDirs <= 0) return false;
             if (dirsDone < MinDirsForErrorRate) return false;
             return errorDirs * 10 >= dirsDone;
+        }
+
+        // 卷指纹的字段数：v2|类型|卷标|文件系统|总容量|序列号
+        // field count of a volume fingerprint: v2|type|label|filesystem|totalSize|serial
+        internal const int FingerprintFields = 6;
+
+        // 指纹里「总容量」字段的下标 / index of the total-size field inside a fingerprint
+        private const int FingerprintSizeIndex = 4;
+
+        // 比较两个卷指纹是否代表同一块盘。
+        // 关键例外：网络盘（CloudDrive/WinFsp 之类）未就绪时 TotalSize 读出来是 0，就绪后变成真实容量，
+        // 于是「上次存 0、这次是 26 TB」被判成换了盘，白扫一遍 1.46 TB（实测 2026-11-20、11-21 各一次）。
+        // 因此任一侧容量字段为 0 时该字段视为「未知」、不参与比较，其余字段仍必须完全一致；
+        // 两侧都非 0 且容量不同 = 真的换了盘，仍然必须重扫，换盘识别不能丢。
+        // Compares two volume fingerprints to decide whether they describe the same disk.
+        // Key exception: a network volume (CloudDrive/WinFsp and the like) reports TotalSize 0 while it is not ready and
+        // its real capacity once it is, so "0 stored last time, 26 TB now" looked like a different disk and wasted a
+        // 1.46 TB rescan (measured 2026-11-20 and 2026-11-21). A zero on either side therefore means "unknown" for that
+        // one field; every other field must still match exactly. Two non-zero capacities that differ mean a genuinely
+        // different disk and still force a rescan, so swap detection is not weakened.
+        internal static bool FingerprintEqual(string stored, string current)
+        {
+            // 任一侧缺失一律按「无法证明相同」处理：宁可多扫一次，也不要用空指纹跳过该卷
+            // a missing side cannot prove equality: a rescan is cheaper than skipping a volume on an empty fingerprint
+            if (string.IsNullOrEmpty(stored) || string.IsNullOrEmpty(current)) return false;
+            if (string.Equals(stored, current, StringComparison.Ordinal)) return true;
+
+            string[] a = stored.Split('|');
+            string[] b = current.Split('|');
+            if (a.Length != FingerprintFields || b.Length != FingerprintFields) return false;
+
+            for (int i = 0; i < FingerprintFields; i++)
+            {
+                if (i == FingerprintSizeIndex)
+                {
+                    long sizeA;
+                    long sizeB;
+                    bool parsedA = long.TryParse(a[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out sizeA);
+                    bool parsedB = long.TryParse(b[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out sizeB);
+                    // 解析不出来就退回逐字比较：垃圾串不能被当成「未知」而放过
+                    // fall back to a literal comparison when the field is not numeric; garbage must not count as unknown
+                    if (!parsedA || !parsedB)
+                    {
+                        if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
+                        continue;
+                    }
+                    if (sizeA == 0 || sizeB == 0) continue;   // 容量未知，跳过该字段 / capacity unknown, skip this field
+                    if (sizeA != sizeB) return false;
+                    continue;
+                }
+                if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
+            }
+            return true;
         }
     }
 }

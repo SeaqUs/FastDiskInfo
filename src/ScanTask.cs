@@ -151,8 +151,10 @@ namespace FastDiskInfo
                     // R2-12: keep the fingerprint the daemon passes in; a changed volume must not reuse the old queue
                     if (!string.IsNullOrEmpty(opt.Fingerprint))
                     {
+                                                // 同样走 ScanPolicy.FingerprintEqual：网盘未就绪时容量为 0 不该拒绝续跑
+                        // same helper: a zero capacity while a network volume is not ready must not refuse the resume
                         if (!string.IsNullOrEmpty(loaded.Fingerprint) &&
-                            !string.Equals(loaded.Fingerprint, opt.Fingerprint, StringComparison.Ordinal))
+                            !ScanPolicy.FingerprintEqual(loaded.Fingerprint, opt.Fingerprint))
                         {
                             Log.Error("[resume] 卷指纹变化（'" + loaded.Fingerprint + "' -> '" + opt.Fingerprint +
                                       "'），拒绝续跑 / volume fingerprint changed, refusing to resume");
