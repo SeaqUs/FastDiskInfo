@@ -781,3 +781,57 @@ FastDiskInfo.exe --daemon
 | --- | --- |
 | 旧 | `目录枚举失败 dir='C:\System Volume Information' err=5` → `枚举错误过多（1/1）` → `scanState=interrupted`、`errorDirs=1` |
 | 新 | `已知保护目录，跳过 ... 累计跳过=1` → 无「错误过多」 → `scanState=partial`（仅因 0 条目）、`errorDirs=0`、`systemSkippedDirs=1` |
+---
+
+## 二十七、指纹比较容忍 TotalSize=0（2026-11-21）
+
+### 27.1 现象
+
+网络盘 `U:` 每次重启都可能被判「指纹变了」而白扫 1.46 TB（约 90 分钟），2026-11-20 与 11-21 各发生一次：
+
+```
+[startup] U: 需要扫描（fingerprint changed）
+  --fingerprint "v2|Network|P123|CloudFS|0|00000000"           <- 网盘未就绪时 TotalSize 读出 0
+  存旧指纹 "v2|Network|P123|CloudFS|26285199851520|00000000"    <- 盘就绪时的真实容量
+```
+
+因果链：某次扫描时网盘未就绪 → 存下 `|0|` → 下次就绪报真实容量 → 字符串不等 → 再扫一遍，且这个循环可以无限重复。
+
+### 27.2 规则
+
+`ScanPolicy.FingerprintEqual(stored, current)`：
+
+| 情况 | 结果 |
+| --- | --- |
+| 任一侧为空 | **不等**（宁可多扫一次，不用空指纹跳过该卷） |
+| 两串完全相同 | 相等 |
+| 段数不等于 6 | 不等 |
+| 容量字段任一侧为 **0** | 该字段视为「未知」，不参与比较；其余字段仍须逐字相等 |
+| 容量字段非数字 | 退回逐字比较（垃圾串不能被当成「未知」放过） |
+| 两侧容量都非 0 且不同 | **不等**（换盘识别不能丢） |
+| 类型 / 卷标 / 文件系统 / 序列号任一不同 | 不等 |
+
+### 27.3 比较点（全仓 grep 确认只有两处，均改用该函数）
+
+| 位置 | 用途 |
+| --- | --- |
+| `Daemon.cs` 启动跳过判定 | `stateDated && ScanPolicy.FingerprintEqual(st.Fingerprint, fp)` → 决定「已完成且指纹未变，跳过」还是重扫 |
+| `ScanTask.cs` 续跑门 | `!ScanPolicy.FingerprintEqual(loaded.Fingerprint, opt.Fingerprint)` → 决定是否拒绝续跑 |
+
+其余出现 `fingerprint` 的地方都是**写入**（守护算指纹传给子进程、状态文件落盘）或**日志打印**，不参与判定。
+
+### 27.4 红绿自测
+
+`--selftest` 的 `[FINGERPRINT]` 表驱动 8 组：`zero-vs-real`（双向）、`same-string`、`diff-size`、`diff-serial`、`diff-field`（类型/卷标/格式/版本）、`removable-zero`、`malformed`（空串/段数不足/垃圾串/non-numeric 容量）、`literal-field`。
+
+| 版本 | 结果 |
+| --- | --- |
+| 旧（严格逐字比较） | `zero-vs-real -> False / False FAIL`、`removable-zero -> False FAIL`，2 problems，EXIT=1 |
+| 新 | 8 组全 OK，EXIT=0 |
+
+守护启动路径的行为对照（构造「存储容量为 0、当前真实容量」的 E: 状态）：
+
+| 版本 | 日志 |
+| --- | --- |
+| 旧 | `[startup] E: 需要扫描（fingerprint changed）` + 起子进程重扫 |
+| 新 | `[startup] E: 已完成且卷指纹未变，跳过（fingerprint=v2|Removable||exFAT|127831900160|87654321）` |
