@@ -501,3 +501,23 @@ run2 --resume --max-entries 5000 -> 日志 `everything 续跑，从 offset=8000 
 | 合计 | 2 problems，EXIT=1 | 8 组全 OK，EXIT=0 |
 
 守护启动路径另做行为对照：旧版 `需要扫描（fingerprint changed）` 并起子进程，新版 `已完成且卷指纹未变，跳过`。
+## 2026-11-22 15:40-16:40 新增 --max-age-hours（固定盘 / 可移动盘定期刷新）
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 15:50 | 纯函数 | `ScanPolicy.IsScanDueForAge` / `IsScanDueForAgeIso` / `TryGetScanAgeHours` / `IsAgeRefreshScope` | `src\ScanPolicy.cs` | +70 行 |
+| 16:00 | 参数 | `--max-age-hours <N>`（0..8760，默认 0=禁用）+ 帮助文本 + `Options.MaxAgeHours` | `src\Args.cs` | +18 行 |
+| 16:10 | 守护 | `DaemonOptions.MaxAgeHours/MaxAgeCheckSecs`、启动判定分支、`AgeRefreshPass()` 每小时检查、离线卷汇总 | `src\Daemon.cs` | +105 行 |
+| 16:12 | 接线 | 把选项交给守护 | `src\Program.cs` | +4 行 |
+| 16:20 | 用例 | `--selftest` 新增 `[MAXAGE]` 7 组表驱动 | `src\Program.cs` | +78 行 |
+| 16:30 | 文档 | DESIGN 第二十八节 / README 参数表 / 本小节 | `DESIGN.md`、`README.md`、`CHANGELOG.md` | — |
+
+### 红绿
+
+| 场景 | 旧 | 新 |
+| --- | --- | --- |
+| `[MAXAGE]` 表驱动 | 边界与 ISO 路径 FAIL（`360=False`、`iso-path -> False`），2 problems，EXIT=1 | 7 组全 OK，EXIT=0 |
+| 旧二进制收到 `--max-age-hours` | `参数错误：无法识别的参数`，EXIT=64 | 正常解析 |
+| 守护启动（E: 状态 20 天前、指纹一致） | 跳过 | `需要扫描（距上次扫描 20.0 天，超过阈值 15.0 天）` 并入队 |
+| 守护启动（不加参数 / 阈值 1000） | 跳过 | 跳过（行为不变） |
+| 5 个离线盘（G/H/I/J/K 状态 30 天前） | 不适用 | `到期 0 个卷，纳入范围但当前不在线 5 个`，spawn 行数 = 0 |
