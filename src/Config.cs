@@ -1,0 +1,427 @@
+// Config.cs - 常驻盘配置的数据层 / data layer for the persistent volume configuration
+// 为什么需要它 / why this exists:
+//   程序此前对任何插上来的盘一视同仁：插上就比对指纹、决定扫不扫。管理员要求「用户首次使用时手动勾选哪些盘常驻」，
+//   之后可以通过 UI 修改。本文件只放数据模型与存取（不含任何交互 UI），向导与托盘两处 UI 都按这里的接口编码。
+//   Until now every volume was treated the same: plug it in, compare the fingerprint, decide whether to scan. The
+//   administrator asked for an explicit opt-in list of persistent volumes that the user picks on first run and can edit
+//   later through a UI. This file holds only the model and the store (no interactive UI); the wizard and the tray both
+//   code against the interfaces defined here.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace FastDiskInfo
+{
+    // 一块常驻盘 / one persistent volume
+    internal sealed class PersistentVolume
+    {
+        // 卷序列号（8 位十六进制），身份主键 / volume serial (8 hex digits), the identity key
+        public string Serial = string.Empty;
+        // 卷标，仅用于显示 / volume label, display only
+        public string Label = string.Empty;
+        // 最近一次见到的盘符，仅作提示 / the drive letter seen last time, a hint only
+        public string Letter = string.Empty;
+        // Fixed / Removable / Network（与 DriveInfo.DriveType 同名）/ same names as DriveInfo.DriveType
+        public string DriveType = string.Empty;
+        // 加入时间，ISO8601 UTC / when it was added, ISO8601 UTC
+        public string AddedAt = string.Empty;
+
+        internal PersistentVolume Clone()
+        {
+            var c = new PersistentVolume();
+            c.Serial = Serial;
+            c.Label = Label;
+            c.Letter = Letter;
+            c.DriveType = DriveType;
+            c.AddedAt = AddedAt;
+            return c;
+        }
+    }
+
+    // 配置文件内容 / configuration file contents
+    internal sealed class VolumeConfig
+    {
+        public int Version = 1;
+        public List<PersistentVolume> PersistentVolumes = new List<PersistentVolume>();
+
+        // 某个序列号是否在常驻清单里（大小写不敏感；空序列号一律 false）
+        // whether a serial number is in the persistent list (case-insensitive; an empty serial is always false)
+        public bool IsPersistent(string serial)
+        {
+            return Find(serial) != null;
+        }
+
+        // 按序列号查找；找不到或序列号为空返回 null
+        // find by serial number; returns null when missing or when the serial is empty
+        public PersistentVolume Find(string serial)
+        {
+            if (string.IsNullOrEmpty(serial)) return null;
+            string want = serial.Trim();
+            if (want.Length == 0) return null;
+            for (int i = 0; i < PersistentVolumes.Count; i++)
+            {
+                PersistentVolume v = PersistentVolumes[i];
+                if (v == null || string.IsNullOrEmpty(v.Serial)) continue;
+                if (string.Equals(v.Serial.Trim(), want, StringComparison.OrdinalIgnoreCase)) return v;
+            }
+            return null;
+        }
+
+        // 加入一块常驻盘；同一序列号已存在时返回 false 且不产生重复项
+        // add a persistent volume; returns false and adds nothing when the serial is already present
+        public bool Add(PersistentVolume v)
+        {
+            if (v == null || string.IsNullOrEmpty(v.Serial)) return false;
+            string serial = v.Serial.Trim();
+            if (serial.Length == 0) return false;
+            if (IsPersistent(serial)) return false;
+            PersistentVolume copy = v.Clone();
+            copy.Serial = serial;
+            if (string.IsNullOrEmpty(copy.AddedAt)) copy.AddedAt = ScanStateFile.NowUtcIso();
+            PersistentVolumes.Add(copy);
+            return true;
+        }
+
+        // 按序列号移除；不存在时返回 false / remove by serial; returns false when it is not there
+        public bool Remove(string serial)
+        {
+            if (string.IsNullOrEmpty(serial)) return false;
+            string want = serial.Trim();
+            for (int i = 0; i < PersistentVolumes.Count; i++)
+            {
+                PersistentVolume v = PersistentVolumes[i];
+                if (v == null || string.IsNullOrEmpty(v.Serial)) continue;
+                if (string.Equals(v.Serial.Trim(), want, StringComparison.OrdinalIgnoreCase))
+                {
+                    PersistentVolumes.RemoveAt(i);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 序列号清单，便于日志与自检打印 / serial list, used for logging and self tests
+        public List<string> Serials()
+        {
+            var list = new List<string>();
+            for (int i = 0; i < PersistentVolumes.Count; i++)
+            {
+                if (PersistentVolumes[i] != null && !string.IsNullOrEmpty(PersistentVolumes[i].Serial))
+                {
+                    list.Add(PersistentVolumes[i].Serial);
+                }
+            }
+            return list;
+        }
+    }
+
+    // 配置读写 / configuration store
+    internal static class ConfigStore
+    {
+        // 默认路径：<outRoot>\config.json / default path: <outRoot>\config.json
+        public static string DefaultPath(string outRoot)
+        {
+            string root = string.IsNullOrEmpty(outRoot) ? @"C:\FastDiskInfo" : outRoot;
+            return Path.Combine(root, "config.json");
+        }
+
+        // 读取配置：文件不存在返回 null（等于「首次运行」）；损坏时记 ERROR 并返回空配置，绝不抛异常
+        // load the configuration: a missing file returns null (which means "first run"); a corrupt file logs an ERROR and
+        // returns an empty configuration, and never throws
+        public static VolumeConfig Load(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                string text = File.ReadAllText(path, new UTF8Encoding(false));
+                if (string.IsNullOrEmpty(text) || text.Trim().Length == 0)
+                {
+                    Log.Error("[config] 配置文件为空，按空配置处理 / the configuration file is empty, treating it as empty: " + path);
+                    return new VolumeConfig();
+                }
+
+                VolumeConfig cfg = Parse(text);
+                if (cfg == null)
+                {
+                    Log.Error("[config] 配置文件结构非法，按空配置处理（不会因为配置坏了就起不来）/ the configuration file is " +
+                              "structurally invalid, treating it as empty so a broken file can never stop the program: " + path);
+                    return new VolumeConfig();
+                }
+                Log.Info("[config] 已读取配置 / configuration loaded: " + path + " version=" + cfg.Version +
+                         " persistent=" + cfg.PersistentVolumes.Count);
+                return cfg;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[config] 读取配置失败，按空配置处理 / cannot read the configuration, treating it as empty: " +
+                          path + " error=" + ex.GetType().Name + ": " + ex.Message);
+                return new VolumeConfig();
+            }
+        }
+
+        // 原子写：先写 .tmp，成功后再替换目标文件，避免中途崩溃留下半个文件
+        // atomic write: write a .tmp first and replace the target afterwards, so a crash never leaves a half written file
+        public static void Save(string path, VolumeConfig cfg)
+        {
+            if (string.IsNullOrEmpty(path)) throw new ArgumentNullException("path");
+            if (cfg == null) cfg = new VolumeConfig();
+
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+            string tmp = path + ".tmp";
+            string text = Serialize(cfg);
+
+            // 先落盘 .tmp（此期间目标文件保持原样）/ write the .tmp first, the target stays untouched meanwhile
+            File.WriteAllText(tmp, text, new UTF8Encoding(false));
+
+            // 再替换：目标存在用 File.Replace（原子替换），不存在直接移动
+            // then replace: File.Replace is atomic when the target exists, otherwise move the new file into place
+            if (File.Exists(path))
+            {
+                try
+                {
+                    File.Replace(tmp, path, null);
+                }
+                catch (Exception)
+                {
+                    // 某些文件系统不支持 Replace，退化为「删除 + 移动」（仍在 .tmp 写完之后）
+                    // some filesystems do not support Replace, fall back to delete plus move (still after the .tmp write)
+                    File.Delete(path);
+                    File.Move(tmp, path);
+                }
+            }
+            else
+            {
+                File.Move(tmp, path);
+            }
+            Log.Info("[config] 已保存配置 / configuration saved: " + path + " persistent=" + cfg.PersistentVolumes.Count);
+        }
+
+        // 是否交互式环境（有控制台且未被重定向）；服务 / 守护后台 / 重定向都算非交互
+        // whether this is an interactive environment (a console that is not redirected); services, the background daemon
+        // and redirected output all count as non-interactive
+        internal static bool IsInteractive()
+        {
+            try
+            {
+                if (Console.IsOutputRedirected || Console.IsInputRedirected) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // 首次运行判定与处理：返回 true 表示本次是首次运行（配置原本不存在）
+        // 交互环境只提示不创建；非交互环境写一份空配置，行为等同「没有常驻盘」
+        // First-run detection and handling: returns true when this run is the first one (the configuration did not exist).
+        // An interactive run only prints a hint and creates nothing; a non-interactive run writes an empty configuration,
+        // which behaves exactly like "no persistent volumes".
+        internal static bool HandleFirstRun(string path)
+        {
+            if (File.Exists(path)) return false;
+
+            if (IsInteractive())
+            {
+                Console.WriteLine("首次运行，请用 --config 进行常驻盘配置 / first run: use --config to pick the persistent volumes");
+                Log.Info("[config] 首次运行（配置不存在），交互环境下只提示不创建 / first run, interactive: hint only, nothing created: " + path);
+                return true;
+            }
+
+            var empty = new VolumeConfig();
+            try
+            {
+                Save(path, empty);
+                Log.Info("[config] 首次运行（配置不存在），非交互环境写入空配置（等同没有常驻盘）/ first run, non-interactive: " +
+                         "wrote an empty configuration, equivalent to having no persistent volumes: " + path);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[config] 首次运行写入空配置失败（继续运行）/ cannot write the empty configuration on first run, " +
+                          "continuing anyway: " + path + " error=" + ex.GetType().Name + ": " + ex.Message);
+            }
+            return true;
+        }
+
+        // 供 --config 只读打印用：把配置渲染成便于人工核对的文本
+        // used by the read-only --config output: renders the configuration as text that is easy to check by eye
+        internal static string Describe(string path, VolumeConfig cfg)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("[config] path=" + path);
+            if (cfg == null)
+            {
+                sb.AppendLine("[config] 配置文件不存在（首次运行）/ the configuration file does not exist (first run)");
+                return sb.ToString();
+            }
+            sb.AppendLine("[config] version=" + cfg.Version.ToString(CultureInfo.InvariantCulture) +
+                          " persistent=" + cfg.PersistentVolumes.Count.ToString(CultureInfo.InvariantCulture));
+            for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
+            {
+                PersistentVolume v = cfg.PersistentVolumes[i];
+                if (v == null) continue;
+                sb.AppendLine("  [" + (i + 1).ToString(CultureInfo.InvariantCulture) + "] serial=" + v.Serial +
+                              " label='" + v.Label + "' letter='" + v.Letter + "' type=" + v.DriveType +
+                              " addedAt=" + v.AddedAt);
+            }
+            return sb.ToString();
+        }
+
+        // ---- 序列化 / serialization ----
+
+        internal static string Serialize(VolumeConfig cfg)
+        {
+            if (cfg == null) cfg = new VolumeConfig();
+            var sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append("  \"version\": ").Append(cfg.Version.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"persistentVolumes\": [");
+            for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
+            {
+                PersistentVolume v = cfg.PersistentVolumes[i];
+                if (v == null) continue;
+                sb.Append(i == 0 ? "\n" : ",\n");
+                sb.Append("    { \"serial\": ").Append(Json.Quote(v.Serial));
+                sb.Append(", \"label\": ").Append(Json.Quote(v.Label));
+                sb.Append(", \"letter\": ").Append(Json.Quote(v.Letter));
+                sb.Append(", \"driveType\": ").Append(Json.Quote(v.DriveType));
+                sb.Append(", \"addedAt\": ").Append(Json.Quote(v.AddedAt));
+                sb.Append(" }");
+            }
+            if (cfg.PersistentVolumes.Count > 0) sb.Append("\n  ");
+            sb.Append("]\n");
+            sb.Append("}\n");
+            return sb.ToString();
+        }
+
+        // 解析；结构非法返回 null（由调用方按空配置处理）
+        // parse; returns null when the structure is invalid, and the caller then treats it as an empty configuration
+        internal static VolumeConfig Parse(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            int pos = 0;
+            int version = 1;
+
+            int vpos = text.IndexOf("\"version\"", StringComparison.Ordinal);
+            if (vpos >= 0)
+            {
+                string raw = Json.GetString(text, "version", null);
+                // version 是数字不是字符串，GetString 取不到，这里直接按数字解析
+                // version is a number rather than a string, so GetString misses it and it is parsed as a number here
+                int colon = text.IndexOf(':', vpos);
+                if (colon > 0)
+                {
+                    int p = colon + 1;
+                    var digits = new StringBuilder();
+                    while (p < text.Length && (char.IsDigit(text[p]) || text[p] == '-'))
+                    {
+                        digits.Append(text[p]);
+                        p++;
+                    }
+                    int parsedVersion;
+                    if (digits.Length > 0 && int.TryParse(digits.ToString(), NumberStyles.Integer,
+                                                          CultureInfo.InvariantCulture, out parsedVersion))
+                    {
+                        version = parsedVersion;
+                    }
+                }
+                if (raw != null) { /* GetString 只用于确认键存在 / only used to confirm the key exists */ }
+            }
+
+            int arrayStart = text.IndexOf("\"persistentVolumes\"", StringComparison.Ordinal);
+            if (arrayStart < 0) return null;
+            int lb = text.IndexOf('[', arrayStart);
+            if (lb < 0) return null;
+            int rb = FindMatchingBracket(text, lb);
+            if (rb < 0) return null;   // 截断的 JSON 会走到这里 / a truncated JSON lands here
+
+            var cfg = new VolumeConfig();
+            cfg.Version = version;
+
+            // 逐个对象提取（花括号配对，容忍字符串里的花括号）
+            // extract object by object using brace matching, tolerating braces inside strings
+            pos = lb + 1;
+            while (pos < rb)
+            {
+                int ob = text.IndexOf('{', pos);
+                if (ob < 0 || ob > rb) break;
+                int oe = FindMatchingBrace(text, ob);
+                if (oe < 0 || oe > rb) return null;
+                string obj = text.Substring(ob, oe - ob + 1);
+                PersistentVolume v = ParseVolume(obj);
+                if (v == null) return null;
+                if (!string.IsNullOrEmpty(v.Serial)) cfg.PersistentVolumes.Add(v);
+                pos = oe + 1;
+            }
+            return cfg;
+        }
+
+        private static PersistentVolume ParseVolume(string obj)
+        {
+            var v = new PersistentVolume();
+            v.Serial = Json.GetString(obj, "serial", string.Empty);
+            v.Label = Json.GetString(obj, "label", string.Empty);
+            v.Letter = Json.GetString(obj, "letter", string.Empty);
+            v.DriveType = Json.GetString(obj, "driveType", string.Empty);
+            v.AddedAt = Json.GetString(obj, "addedAt", string.Empty);
+            if (string.IsNullOrEmpty(v.Serial)) return null;
+            return v;
+        }
+
+        // 从 '[' 找到配对的 ']'；跳过字符串内的括号。找不到返回 -1
+        // find the matching ']' for a '[' while skipping brackets inside strings; returns -1 when unbalanced
+        private static int FindMatchingBracket(string s, int open)
+        {
+            int depth = 0;
+            bool inString = false;
+            for (int i = open; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (inString)
+                {
+                    if (c == '\\') { i++; continue; }
+                    if (c == '"') inString = false;
+                    continue;
+                }
+                if (c == '"') { inString = true; continue; }
+                if (c == '[') depth++;
+                else if (c == ']')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        // 从 '{' 找到配对的 '}'；跳过字符串内的括号。找不到返回 -1
+        // find the matching '}' for a '{' while skipping braces inside strings; returns -1 when unbalanced
+        private static int FindMatchingBrace(string s, int open)
+        {
+            int depth = 0;
+            bool inString = false;
+            for (int i = open; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (inString)
+                {
+                    if (c == '\\') { i++; continue; }
+                    if (c == '"') inString = false;
+                    continue;
+                }
+                if (c == '"') { inString = true; continue; }
+                if (c == '{') depth++;
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+    }
+}

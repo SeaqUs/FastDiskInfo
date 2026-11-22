@@ -893,3 +893,70 @@ E/F/G/H/I/J/K 这些 U 盘平时是**拔掉**的，但它们的 `finishedAt` 会
 [max-age] 定期检查完成：到期 0 个卷，纳入范围但当前不在线 5 个（不产生任何扫描）
 spawn 行数=0
 ```
+
+---
+
+## 二十九、常驻盘配置模型与首次运行判定（2026-11-22）
+
+### 29.1 为什么要有配置
+
+此前程序对所有卷一视同仁：插上就比对指纹、决定扫不扫，固定盘则永久不重扫。管理员要求「用户首次使用时手动勾选哪些盘常驻」，之后可通过 UI 修改，形态为 **A+B 混合**（B：首次运行控制台向导；A：日常托盘设置窗口）。本轮只做**地基**：数据层 + 守护接线 + 首次运行判定，交互 UI 由另外两个会话按本文契约实现。
+
+### 29.2 数据模型（`src\Config.cs`）
+
+```
+PersistentVolume  { Serial, Label, Letter, DriveType, AddedAt }
+VolumeConfig      { Version=1, List<PersistentVolume> PersistentVolumes,
+                    IsPersistent(serial), Add(v), Remove(serial), Find(serial) }
+ConfigStore       { DefaultPath(outRoot), Load(path), Save(path, cfg) }
+```
+
+- 身份主键是 **8 位十六进制卷序列号**（复用 `VolumeIdentity.Serial8`），盘符与卷标只作显示/提示，换盘符不影响身份。
+- `IsPersistent` / `Remove` / `Find` 一律大小写不敏感；`serial` 为空一律 false。
+- `Add` 对已存在的序列号返回 false 且不产生重复项，并自动补 `AddedAt`。
+
+### 29.3 存取的健壮性
+
+| 场景 | 行为 |
+| --- | --- |
+| 文件不存在 | `Load` 返回 **null**（= 首次运行） |
+| 空文件 / 截断 JSON / 结构非法 | **不抛异常**，记 ERROR，返回空配置（`PersistentVolumes` 为空），程序照常运行 |
+| 正常写 | **原子写**：先写 `config.json.tmp`，再 `File.Replace` 替换（不支持时退化为删除+移动）。写 `.tmp` 期间目标文件保持旧内容 |
+| 序列化 | 复用既有的手写 `Json.Quote` / `Json.GetString`，不引入新依赖；对象用花括号配对提取，容忍字符串内的括号 |
+
+### 29.4 首次运行判定
+
+判据只有一个：`config.json` **不存在**。
+
+| 环境 | 行为 |
+| --- | --- |
+| 交互（`Console` 可用且未重定向） | 打印「首次运行，请用 `--config` 进行常驻盘配置」，**不阻塞、不自动创建** |
+| 非交互（服务 / 重定向 / `--daemon` 后台） | 写一份 `{ "version": 1, "persistentVolumes": [] }` 并记 INFO，行为等同「没有常驻盘」，照常运行 |
+
+### 29.5 常驻 vs 未勾选的语义（关键，别搞反）
+
+| 卷 | 行为 |
+| --- | --- |
+| **勾选**（在 `PersistentVolumes` 里） | 守护启动时参与检查；**受 `--max-age-hours` 定期刷新管辖** |
+| **未勾选** | 维持今天的现有行为：插入到达 → 指纹比对 → 决定是否扫。**不因未勾选就完全不理** |
+| 网络盘 | 两种情况下都仍走 `--network-rescan-hours`（默认 6 小时），不受 `--max-age-hours` 影响 |
+
+因此 `--max-age-hours` 的生效范围从「所有 Fixed/Removable」**收窄为「仅常驻盘」**：`IsAgeRefreshCandidate` 里增加了 `s_config.IsPersistent(VolumeIdentity.Serial8(drive))` 闸门。
+
+### 29.6 守护接线与可观测性
+
+- 启动时加载配置，并打印一次来源与清单：`[config] 配置路径 / config path: ... 常驻盘 / persistent=N`，逐个 `[config] 常驻盘 / persistent volume [i] serial=... label=... letter=... type=... addedAt=...`。
+- 每小时的定期检查汇总附带常驻盘数：`[max-age] 定期检查完成：常驻 2 个卷，到期 0 个，纳入范围但当前不在线 1 个`。
+
+### 29.7 红绿自测
+
+`--selftest` 的 `[CONFIG]` 7 组：缺失文件返回 null / 读写往返 / 大小写不敏感 / Add 去重与 Remove 不存在 / 五种损坏配置不抛异常 / 原子写期间目标不变 / 常驻闸门。
+
+守护路径行为对照（E: 状态 20 天前、`--max-age-hours 360`）：
+
+| 场景 | 旧（无常驻闸门） | 新 |
+| --- | --- | --- |
+| 配置里勾的是**别的盘** | `[startup] E: 需要扫描（距上次扫描 20.0 天…）` → 起子进程 | `[startup] E: 已完成且卷指纹未变，跳过` |
+| 配置里**勾了 E:** | 重扫 | 重扫（`距上次扫描 20.0 天，超过阈值 15.0 天`） |
+| 无配置文件（守护非交互） | — | 自动写空配置，`常驻 0 个卷`，跳过 |
+

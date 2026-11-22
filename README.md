@@ -50,7 +50,8 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 | `--no-inventory` / `--no-render` | 不写清单 / 扫描后不渲染 |
 | `--rules <文件>` | 指定三态规则文件 |
 | `--include <盘符,...>` | 守护只管理指定卷 |
-| `--max-age-hours <N>` | 固定盘/可移动盘定期刷新阈值（小时），`0`=禁用（默认）；网络盘不受影响，仍走 `--network-rescan-hours` |
+| `--max-age-hours <N>` | **常驻盘**的定期刷新阈值（小时），`0`=禁用（默认）；网络盘不受影响，仍走 `--network-rescan-hours` |
+| `--config [路径]` | 常驻盘配置文件，默认 `<out>\\config.json`；**不带参数值**时只打印当前配置并退出（只读，不做交互编辑） |
 | `--poll-secs` / `--heartbeat-secs` / `--debounce-secs` | 守护轮询、心跳、去抖，默认 15 / 10 / 60 秒 |
 | `--startup-delay <N>` / `--no-startup-scan` / `--no-wmi` | 守护启动行为 |
 | `--child` | 由守护拉起的子进程（内部使用） |
@@ -80,6 +81,8 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 ```
 
 **空盘与已知保护目录**：全新空 NTFS 卷根下只有 Windows 自建的 `System Volume Information`（以及 `.BIN`、`found.000`），遍历它们必然拒绝访问。这类目录按名字精确识别后**只记跳过、不计枚举错误**（状态文件里的 `systemSkippedDirs`），且错误率规则要求目录样本 ≥ 20 才启用，因此空盘会正常判为完成并建出索引。其他任何拒绝访问仍严格计入 `errorDirs`，不会掩盖真实权限问题。
+
+**常驻盘配置（config.json）**：程序只对用户**显式勾选**的常驻盘做定期刷新；配置文件默认 `<out>\\config.json`，结构为 `{ "version": 1, "persistentVolumes": [ { "serial": "12345678", "label": "OS", "letter": "C:", "driveType": "Fixed", "addedAt": "...Z" } ] }`，身份主键是 8 位十六进制卷序列号。**首次运行**（文件不存在）时：交互环境只提示用 `--config` 配置、不自动创建；非交互环境（守护后台）写一份空配置并继续运行。**未勾选的盘保持原行为**（插入到达 → 指纹比对 → 决定是否扫），只是不参与定期刷新。配置文件损坏不会导致启动失败：只记 ERROR 并按空配置继续。查看当前配置用 `--config`（只读打印）。
 
 **卷指纹与网盘就绪**：卷指纹是 `v2|类型|卷标|文件系统|总容量|序列号`。网络盘未就绪时总容量会读成 0，因此比较指纹时**任一侧容量为 0 就视为未知、不参与比较**，其余字段仍必须一致（两侧都非 0 且不同仍判换了盘）。这条避免了「未就绪时存 0、就绪后容量不同」导致每次重启白扫 1.4 TB。
 

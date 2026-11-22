@@ -15,7 +15,8 @@ namespace FastDiskInfo
         OnceScan = 3,
         Daemon = 4,
         Render = 5,
-        VerifyLinks = 6
+        VerifyLinks = 6,
+        PrintConfig = 7
     }
 
     internal sealed class Options
@@ -101,6 +102,11 @@ namespace FastDiskInfo
         // periodic refresh threshold in hours for fixed and removable volumes, 0 = disabled; network volumes keep
         // NetworkRescanHours and are unaffected
         internal double MaxAgeHours = 0.0;
+        // 常驻盘配置路径；null 表示用默认 <out>\\config.json；ShowConfigOnly 为 --config 不带值时只读打印
+        // persistent volume configuration path; null means the default <out>\\config.json. ShowConfigOnly is set when
+        // --config is given without a value, which only prints the current configuration
+        internal string ConfigPath = null;
+        internal bool ShowConfigOnly = false;
         internal int SimulateDelaySecs = 15;
 
         // 预留：只跑谷时窗口（本轮不实现语义，仅记录）/ reserved: off-peak only flag, logged but not enforced
@@ -144,6 +150,9 @@ namespace FastDiskInfo
             sb.AppendLine("  --no-render         扫描后不做渲染 / skip rendering after a scan");
             sb.AppendLine("  --max-age-hours <N> 固定盘/可移动盘定期刷新阈值（小时，0=禁用，默认 0）；网络盘不受影响");
             sb.AppendLine("                      periodic refresh for fixed/removable volumes in hours, 0 disables it, network excluded");
+            sb.AppendLine("  --config [路径]     常驻盘配置文件，默认 <out>\\config.json；不带参数时只打印当前配置");
+            sb.AppendLine("                      persistent volume config file, defaults to <out>\\config.json; without a value it only");
+            sb.AppendLine("                      prints the current configuration");
             sb.AppendLine("  --offpeak-only      预留开关（本轮不改变行为）/ reserved flag, no behaviour change yet");
             return sb.ToString();
         }
@@ -326,7 +335,21 @@ namespace FastDiskInfo
                     o.NetworkDebounceSecs = n;
                     continue;
                 }
-                if (string.Equals(key, "--max-age-hours", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(key, "--config", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 不带值 = 只读打印当前配置并退出；带值 = 覆盖配置路径
+                    // no value means "print the current configuration and exit"; a value overrides the configuration path
+                    if (i + 1 >= args.Length || (args[i + 1] != null && args[i + 1].TrimStart().StartsWith("--")))
+                    {
+                        o.ShowConfigOnly = true;
+                        o.Mode = RunMode.PrintConfig;
+                        continue;
+                    }
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--config 需要一个路径 / --config requires a path"; return o; }
+                    o.ConfigPath = v;
+                    continue;
+                }                if (string.Equals(key, "--max-age-hours", StringComparison.OrdinalIgnoreCase))
                 {
                     string v = NextValue(args, ref i);
                     double d;
