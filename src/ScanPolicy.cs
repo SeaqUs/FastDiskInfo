@@ -10,6 +10,7 @@
 //   marked every empty volume interrupted and its index could never be built.
 using System;
 using System.Globalization;
+using System.IO;
 
 namespace FastDiskInfo
 {
@@ -113,6 +114,60 @@ namespace FastDiskInfo
                 if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
             }
             return true;
+        }
+
+        // 固定盘 / 可移动盘的定期刷新：上次扫描收尾时间距现在超过阈值小时数即到期。
+        // 语义要点（与需求严格对齐）：maxAgeHours<=0 表示禁用、恒为 false；finishedAt 缺失表示「不是一次完成的扫描」，
+        // 交给现有的「非 complete 就扫」逻辑判断，这里不重复判；finishedAt 落在未来（时钟回拨或脏数据）一律视为未到期，
+        // 否则时间异常会导致无限重扫。边界取「大于等于」：差 360 小时、阈值 360 小时即到期。
+        // Periodic refresh for fixed and removable volumes: the scan is due once finishedAt is older than the threshold.
+        // Contract: maxAgeHours<=0 disables the rule and always returns false; a missing finishedAt means "not a completed
+        // scan" and is left to the existing "not complete means scan" path; a finishedAt in the future (clock skew or dirty
+        // data) never counts as due, otherwise a broken clock would loop rescans forever. The comparison is inclusive, so
+        // exactly 360 hours against a 360 hour threshold is due.
+        internal static bool IsScanDueForAge(DateTime finishedAtUtc, DateTime nowUtc, double maxAgeHours)
+        {
+            if (maxAgeHours <= 0) return false;
+            if (finishedAtUtc == DateTime.MinValue) return false;
+            if (finishedAtUtc > nowUtc) return false;
+            return (nowUtc - finishedAtUtc).TotalHours >= maxAgeHours;
+        }
+
+        // 同上，输入是状态文件里的 ISO 时间字符串；解析不了按「未到期」处理，绝不因为脏数据就触发重扫
+        // Same rule with the ISO string from the state file; an unparsable value counts as "not due" so dirty data cannot
+        // trigger a rescan
+        internal static bool IsScanDueForAgeIso(string finishedAtIso, DateTime nowUtc, double maxAgeHours)
+        {
+            double hours;
+            if (!TryGetScanAgeHours(finishedAtIso, nowUtc, out hours)) return false;
+            return hours >= maxAgeHours;
+        }
+
+        // 把 ISO 收尾时间换算成「距今多少小时」；空串、解析失败、未来时间一律返回 false（调用方按未到期处理）
+        // Converts the ISO finish time into age hours; empty, unparsable or future values return false so callers treat
+        // them as not due
+        internal static bool TryGetScanAgeHours(string finishedAtIso, DateTime nowUtc, out double hours)
+        {
+            hours = 0;
+            if (string.IsNullOrEmpty(finishedAtIso)) return false;
+            DateTime parsed;
+            if (!DateTime.TryParse(finishedAtIso, CultureInfo.InvariantCulture,
+                                   DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out parsed))
+            {
+                return false;
+            }
+            if (parsed > nowUtc) return false;
+            hours = (nowUtc - parsed).TotalHours;
+            return true;
+        }
+
+        // 定期刷新只作用于固定盘与可移动盘：网络盘仍走 NetworkRescanHours（默认 6 小时），
+        // 把 15 天阈值套到网盘上反而比现有的 6 小时更慢，所以这里显式排除
+        // The periodic refresh applies to fixed and removable volumes only. Network volumes keep NetworkRescanHours
+        // (6 hours by default); a 15 day threshold would refresh them less often than today, so they are excluded here.
+        internal static bool IsAgeRefreshScope(DriveType type)
+        {
+            return type == DriveType.Fixed || type == DriveType.Removable;
         }
     }
 }
