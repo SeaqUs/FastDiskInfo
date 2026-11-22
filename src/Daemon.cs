@@ -50,6 +50,8 @@ namespace FastDiskInfo
         internal double NetworkRescanHours = 6.0;
         // 固定盘 / 可移动盘定期刷新阈值（小时），0 = 禁用 / periodic refresh threshold in hours, 0 disables it
         internal double MaxAgeHours = 0.0;
+        // 常驻盘配置文件路径；null 用默认 <out>\\config.json / configuration path, null means the default <out>\\config.json
+        internal string ConfigPath = null;
         // 定期刷新的检查间隔：每小时查一次就够，不必跟着 15 秒的轮询跑
         // how often the age refresh is evaluated: once an hour is enough, no need to follow the 15 second poll
         internal int MaxAgeCheckSecs = 3600;
@@ -83,6 +85,9 @@ namespace FastDiskInfo
         // 上一次定期到期检查的时间，用于把检查频率限制为每小时一次
         // timestamp of the last periodic due check, used to throttle it to once an hour
         private static DateTime s_lastAgeCheckUtc = DateTime.MinValue;
+        // 当前生效的常驻盘配置；null 表示未加载（此时不做定期刷新）
+        // the active persistent volume configuration; null means not loaded, in which case no periodic refresh happens
+        private static VolumeConfig s_config;
         private static readonly Dictionary<string, DriveRuntime> s_runtime = new Dictionary<string, DriveRuntime>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<string> s_queue = new List<string>();
         // FD-04：WMI 回调与主循环之间的唯一通道（线程安全队列，只有主线程从里面取）
@@ -111,6 +116,33 @@ namespace FastDiskInfo
         internal static int Run(DaemonOptions opt)
         {
             s_opt = opt;
+            // 常驻盘配置：首次运行（文件不存在）在非交互环境写空配置；交互环境只提示
+            // persistent volume configuration: a first run writes an empty file when non-interactive and only prints a
+            // hint when interactive
+            string cfgPath = string.IsNullOrEmpty(opt.ConfigPath) ? ConfigStore.DefaultPath(opt.OutRoot) : opt.ConfigPath;
+            ConfigStore.HandleFirstRun(cfgPath);
+            s_config = ConfigStore.Load(cfgPath);
+            if (s_config == null) s_config = new VolumeConfig();
+            // 打印一次配置来源与常驻盘清单，让人一眼看出「它认了哪些盘」
+            // print the configuration source and the persistent volume list once, so it is obvious which volumes it honours
+            Log.Info("[config] 配置路径 / config path: " + cfgPath + " 常驻盘 / persistent=" + s_config.PersistentVolumes.Count);
+            if (s_config.PersistentVolumes.Count == 0)
+            {
+                Log.Info("[config] 尚无常驻盘：定期刷新不会作用于任何盘（未勾选的盘仍按插拔事件与指纹决定是否扫描）/ " +
+                         "no persistent volume yet: the periodic refresh applies to nothing, while arrival plus " +
+                         "fingerprint still decide scans for every other volume");
+            }
+            else
+            {
+                for (int ci = 0; ci < s_config.PersistentVolumes.Count; ci++)
+                {
+                    PersistentVolume pv = s_config.PersistentVolumes[ci];
+                    if (pv == null) continue;
+                    Log.Info("[config] 常驻盘 / persistent volume [" + (ci + 1) + "] serial=" + pv.Serial +
+                             " label=" + pv.Label + " letter=" + pv.Letter + " type=" + pv.DriveType +
+                             " addedAt=" + pv.AddedAt);
+                }
+            }
             if (opt.ChildStuckSeconds > 0)
             {
                 // 测试钩子同时缩短「状态停滞」阈值，便于用几秒钟验证回收逻辑
@@ -304,6 +336,10 @@ namespace FastDiskInfo
             why = null;
             if (s_opt == null || s_opt.MaxAgeHours <= 0) return false;
             if (st == null || st.ScanState != "complete" || string.IsNullOrEmpty(st.FinishedAt)) return false;
+            // 定期刷新只作用于「用户勾选的常驻盘」：未勾选的盘维持既有行为（插入到达 -> 指纹比对 -> 决定是否扫）
+            // the periodic refresh only applies to volumes the user marked persistent; everything else keeps the current
+            // behaviour: arrival, fingerprint comparison, then a decision whether to scan
+            if (s_config == null || !s_config.IsPersistent(VolumeIdentity.Serial8(drive))) return false;
             DriveType type;
             if (!TryGetDriveType(drive, out type)) return false;
             if (!ScanPolicy.IsAgeRefreshScope(type)) return false;
@@ -365,8 +401,8 @@ namespace FastDiskInfo
             // 每次检查都留一条汇总：让运维能确认「到期几个、离线几个」，离线卷不会产生任何 spawn
             // one summary per check so operators can confirm "how many due, how many offline"; offline volumes never spawn
             Log.Info(string.Format(CultureInfo.InvariantCulture,
-                "[max-age] 定期检查完成：到期 {0} 个卷，纳入范围但当前不在线 {1} 个（不产生任何扫描）/ check done: {0} due, {1} included but offline (never scanned)",
-                due, CountIncludedOffline()));
+                "[max-age] 定期检查完成：常驻 {0} 个卷，到期 {1} 个，纳入范围但当前不在线 {2} 个 / check done: {0} persistent, {1} due, {2} offline",
+                s_config == null ? 0 : s_config.PersistentVolumes.Count, due, CountIncludedOffline()));
         }
 
         // 统计「纳入范围但当前不在线」的卷数量，仅供日志汇总，不触发任何动作

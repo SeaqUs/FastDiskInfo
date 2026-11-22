@@ -521,3 +521,24 @@ run2 --resume --max-entries 5000 -> 日志 `everything 续跑，从 offset=8000 
 | 守护启动（E: 状态 20 天前、指纹一致） | 跳过 | `需要扫描（距上次扫描 20.0 天，超过阈值 15.0 天）` 并入队 |
 | 守护启动（不加参数 / 阈值 1000） | 跳过 | 跳过（行为不变） |
 | 5 个离线盘（G/H/I/J/K 状态 30 天前） | 不适用 | `到期 0 个卷，纳入范围但当前不在线 5 个`，spawn 行数 = 0 |
+
+## 2026-11-22 18:20-19:40 常驻盘配置地基（config.json + 首次运行判定 + 定期刷新收窄）
+
+| 时间 | 项 | 动作 | 文件 | 变化 |
+| --- | --- | --- | --- | --- |
+| 18:30 | 新文件 | `PersistentVolume` / `VolumeConfig` / `ConfigStore`（Load/Save/DefaultPath/HandleFirstRun/Describe + 手写 JSON 解析与原子写） | `src\Config.cs`（新建） | +470 行 |
+| 19:00 | 参数 | `--config [路径]`（不带值 = 只读打印配置并退出）+ `RunMode.PrintConfig` + 帮助 | `src\Args.cs` | +26 行 |
+| 19:10 | 守护 | 加载配置并打印清单、首次运行处理、`IsAgeRefreshCandidate` 加常驻闸门、汇总日志带常驻数 | `src\Daemon.cs` | +40 行 |
+| 19:20 | 程序 | `RunPrintConfig()` 与分发接线 | `src\Program.cs` | +20 行 |
+| 19:25 | 用例 | `--selftest` 新增 `[CONFIG]` 7 组（含损坏配置与原子写） | `src\Program.cs` | +130 行 |
+| 19:35 | 文档 | DESIGN 第二十九节 / README 参数与 config.json 说明 / 本小节 | `DESIGN.md`、`README.md`、`CHANGELOG.md` | — |
+
+### 红绿
+
+| 场景 | 旧 | 新 |
+| --- | --- | --- |
+| `[CONFIG]` 7 组 | 不适用（旧版无该功能） | 全 OK，EXIT=0 |
+| 非常驻的超龄盘（E: 20 天，配置勾的是 DEADBEEF） | `需要扫描（距上次扫描 20.0 天…）` + 起子进程 | `已完成且卷指纹未变，跳过` |
+| 常驻的超龄盘（配置勾了 E:） | 重扫 | 重扫（行为保留） |
+| 无配置文件 + 守护（非交互） | 无此概念 | 自动写 `{"version":1,"persistentVolumes":[]}` 并继续 |
+

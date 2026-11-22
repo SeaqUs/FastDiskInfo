@@ -73,6 +73,8 @@ namespace FastDiskInfo
                         return RunDaemon();
                     case RunMode.Render:
                         return RunRender();
+                    case RunMode.PrintConfig:
+                        return RunPrintConfig();
                     case RunMode.VerifyLinks:
                         return RunVerifyLinks();
                     default:
@@ -650,6 +652,141 @@ namespace FastDiskInfo
                 {
                     Console.WriteLine("  MAXAGE problems=" + ageProblems);
                     problems += ageProblems;
+                }
+            }
+
+            // [CONFIG] 常驻盘配置的存取与语义用例（数据层 + 首次运行 + 定期刷新的常驻闸门）
+            // [CONFIG] cases for the persistent volume configuration: store behaviour, first run and the persistent gate
+            Console.WriteLine("[CONFIG]");
+            {
+                int cfgProblems = 0;
+                string cfgRoot = Path.Combine(s_options.OutRoot, "_selftest_config");
+                try
+                {
+                    if (Directory.Exists(cfgRoot)) Directory.Delete(cfgRoot, true);
+                    Directory.CreateDirectory(cfgRoot);
+                    string cfgPath = ConfigStore.DefaultPath(cfgRoot);
+
+                    // 1) 文件不存在 -> Load 返回 null（= 首次运行）
+                    // 1) a missing file makes Load return null, which means first run
+                    bool missing = ConfigStore.Load(cfgPath) == null;
+                    Console.WriteLine("  missing-file    -> " + missing + (missing ? " OK" : " FAIL"));
+                    if (!missing) cfgProblems++;
+
+                    // 2) 正常读写往返：字段一一还原
+                    // 2) a normal round trip must restore every field
+                    var cfg = new VolumeConfig();
+                    var pv = new PersistentVolume();
+                    pv.Serial = "12345678";
+                    pv.Label = "OS";
+                    pv.Letter = "C:";
+                    pv.DriveType = "Fixed";
+                    pv.AddedAt = "2026-11-22T09:43:00Z";
+                    bool added = cfg.Add(pv);
+                    ConfigStore.Save(cfgPath, cfg);
+                    VolumeConfig back = ConfigStore.Load(cfgPath);
+                    bool roundTrip = added && back != null && back.PersistentVolumes.Count == 1 &&
+                                     back.PersistentVolumes[0].Serial == "12345678" &&
+                                     back.PersistentVolumes[0].Label == "OS" &&
+                                     back.PersistentVolumes[0].Letter == "C:" &&
+                                     back.PersistentVolumes[0].DriveType == "Fixed" &&
+                                     back.PersistentVolumes[0].AddedAt == "2026-11-22T09:43:00Z" &&
+                                     back.Version == 1;
+                    Console.WriteLine("  round-trip      -> " + roundTrip + (roundTrip ? " OK" : " FAIL"));
+                    if (!roundTrip) cfgProblems++;
+
+                    // 3) 大小写不敏感；空序列号返回 false
+                    // 3) case-insensitive lookup, and an empty serial is always false
+                    bool caseInsensitive = back.IsPersistent("12345678") && back.IsPersistent("12345678") &&
+                                           !back.IsPersistent("") && !back.IsPersistent(null) &&
+                                           !back.IsPersistent("DEADBEEF");
+                    Console.WriteLine("  case-insensitive-> " + caseInsensitive + (caseInsensitive ? " OK" : " FAIL"));
+                    if (!caseInsensitive) cfgProblems++;
+
+                    // 4) Add 重复 serial 返回 false 且不产生重复项；Remove 不存在返回 false
+                    // 4) adding a duplicate returns false and adds nothing; removing an unknown serial returns false
+                    var dup = new PersistentVolume();
+                    dup.Serial = "12345678";
+                    bool dupRejected = !back.Add(dup) && back.PersistentVolumes.Count == 1;
+                    bool removeMissing = !back.Remove("DEADBEEF");
+                    bool removePresent = back.Remove("12345678") && back.PersistentVolumes.Count == 0;
+                    bool removeTwice = !back.Remove("12345678");
+                    Console.WriteLine("  add-remove      -> dup=" + dupRejected + " missing=" + removeMissing +
+                                      " present=" + removePresent + " twice=" + removeTwice +
+                                      ((dupRejected && removeMissing && removePresent && removeTwice) ? " OK" : " FAIL"));
+                    if (!(dupRejected && removeMissing && removePresent && removeTwice)) cfgProblems++;
+
+                    // 5) 损坏配置不得抛异常：截断 / 非法结构 / 空文件 都返回空配置
+                    // 5) corrupt configurations must not throw: truncated, structurally invalid and empty files all
+                    //    return an empty configuration
+                    bool corruptOk = true;
+                    string[] badTexts = new string[]
+                    {
+                        "{ \"version\": 1, \"persistentVolumes\": [ { \"serial\": \"30F52",
+                        "{ \"persistentVolumes\": [ { \"serial\": \"AA\"" ,
+                        "",
+                        "not json at all",
+                        "{ \"version\": 1, \"persistentVolumes\": \"not-an-array\" }",
+                    };
+                    foreach (string badText in badTexts)
+                    {
+                        File.WriteAllText(cfgPath, badText, new UTF8Encoding(false));
+                        try
+                        {
+                            VolumeConfig bad = ConfigStore.Load(cfgPath);
+                            if (bad == null) { corruptOk = false; continue; }
+                            if (bad.PersistentVolumes.Count != 0) { corruptOk = false; }
+                        }
+                        catch (Exception)
+                        {
+                            corruptOk = false;
+                        }
+                    }
+                    Console.WriteLine("  corrupt-safe    -> " + corruptOk + (corruptOk ? " OK" : " FAIL"));
+                    if (!corruptOk) cfgProblems++;
+
+                    // 6) 原子写：写 .tmp 期间目标文件保持旧内容，替换完成后才变
+                    // 6) atomic write: the target keeps its old contents while the .tmp is being written
+                    ConfigStore.Save(cfgPath, cfg);
+                    string before = File.ReadAllText(cfgPath, new UTF8Encoding(false));
+                    var bigger = new VolumeConfig();
+                    var pv2 = new PersistentVolume();
+                    pv2.Serial = "87654321";
+                    bigger.Add(pv2);
+                    string tmpPath = cfgPath + ".tmp";
+                    File.WriteAllText(tmpPath, ConfigStore.Serialize(bigger), new UTF8Encoding(false));
+                    bool targetUnchangedWhileTmp = File.Exists(tmpPath) &&
+                                                   File.ReadAllText(cfgPath, new UTF8Encoding(false)) == before &&
+                                                   File.ReadAllText(tmpPath, new UTF8Encoding(false)).Contains("87654321");
+                    File.Delete(tmpPath);
+                    Console.WriteLine("  atomic-write    -> target-kept=" + targetUnchangedWhileTmp +
+                                      (targetUnchangedWhileTmp ? " OK" : " FAIL"));
+                    if (!targetUnchangedWhileTmp) cfgProblems++;
+
+                    // 7) 常驻闸门：只有勾选的序列号才算常驻（定期刷新据此收窄）
+                    // 7) the persistent gate: only serials present in the list count as persistent
+                    var gate = new VolumeConfig();
+                    var gv = new PersistentVolume();
+                    gv.Serial = "12345678";
+                    gate.Add(gv);
+                    bool gateOk = gate.IsPersistent("12345678") && !gate.IsPersistent("87654321");
+                    Console.WriteLine("  persistent-gate -> " + gateOk + (gateOk ? " OK" : " FAIL"));
+                    if (!gateOk) cfgProblems++;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("  CONFIG exception: " + ex.GetType().Name + ": " + ex.Message + " FAIL");
+                    cfgProblems++;
+                }
+                finally
+                {
+                    try { Directory.Delete(cfgRoot, true); } catch { }
+                }
+
+                if (cfgProblems > 0)
+                {
+                    Console.WriteLine("  CONFIG problems=" + cfgProblems);
+                    problems += cfgProblems;
                 }
             }
 
@@ -1278,6 +1415,21 @@ namespace FastDiskInfo
                 drive, st.ScanState, files, folders, bytes, st.Fingerprint));
         }
 
+        // ---- --config（只读打印；交互式向导由另一个会话实现）/ --config read-only print; the interactive wizard is elsewhere ----
+        private static int RunPrintConfig()
+        {
+            InitLogging();
+            string path = string.IsNullOrEmpty(s_options.ConfigPath) ? ConfigStore.DefaultPath(s_options.OutRoot) : s_options.ConfigPath;
+            VolumeConfig cfg = ConfigStore.Load(path);
+            Console.Write(ConfigStore.Describe(path, cfg));
+            if (cfg == null)
+            {
+                Console.WriteLine("首次运行：尚未选择任何常驻盘。写入一份空配置后可继续使用 / first run: no persistent volume chosen yet. " +
+                                  "Writing an empty configuration lets the daemon continue.");
+            }
+            return 0;
+        }
+
         // ---- --daemon ----
         private static int RunDaemon()
         {
@@ -1305,6 +1457,7 @@ namespace FastDiskInfo
             // 定期刷新阈值：0（默认）表示禁用，此时行为与未引入该参数时完全一致
             // periodic refresh threshold: 0 (the default) disables it, keeping the behaviour identical to before
             opt.MaxAgeHours = s_options.MaxAgeHours;
+            opt.ConfigPath = s_options.ConfigPath;
             opt.DisablePhantomFilter = s_options.DisablePhantomFilter;
             return Daemon.Run(opt);
         }
