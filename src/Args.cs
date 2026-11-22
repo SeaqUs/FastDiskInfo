@@ -16,7 +16,9 @@ namespace FastDiskInfo
         Daemon = 4,
         Render = 5,
         VerifyLinks = 6,
-        PrintConfig = 7
+        PrintConfig = 7,
+        // --config-wizard：交互式常驻盘配置向导 / interactive persistent volume configuration wizard
+        ConfigWizard = 8
     }
 
     internal sealed class Options
@@ -153,6 +155,8 @@ namespace FastDiskInfo
             sb.AppendLine("  --config [路径]     常驻盘配置文件，默认 <out>\\config.json；不带参数时只打印当前配置");
             sb.AppendLine("                      persistent volume config file, defaults to <out>\\config.json; without a value it only");
             sb.AppendLine("                      prints the current configuration");
+            sb.AppendLine("  --config-wizard     交互式勾选常驻盘（需要交互式控制台）/ interactively choose the persistent volumes");
+            sb.AppendLine("                      (needs an interactive console; nothing is pre-ticked on first run)");
             sb.AppendLine("  --offpeak-only      预留开关（本轮不改变行为）/ reserved flag, no behaviour change yet");
             return sb.ToString();
         }
@@ -333,6 +337,12 @@ namespace FastDiskInfo
                         o.ParseError = "--network-debounce-secs 需要 0..86400 的整数"; return o;
                     }
                     o.NetworkDebounceSecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--config-wizard", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 无值开关：进入交互式常驻盘向导 / a valueless switch that enters the interactive persistent volume wizard
+                    o.Mode = RunMode.ConfigWizard;
                     continue;
                 }
                 if (string.Equals(key, "--config", StringComparison.OrdinalIgnoreCase))
