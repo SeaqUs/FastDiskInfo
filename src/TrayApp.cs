@@ -9,9 +9,13 @@
 //   1) 无交互式桌面会话（后台 / Session 0）时创建窗口会抛异常：捕获后打印「需要交互式桌面会话」并返回 64。
 //      Without an interactive desktop session (background or session 0) creating a window throws: the exception is
 //      caught, "an interactive desktop session is required" is printed and the exit code is 64.
-//   2) 图标不依赖任何外部文件，直接用 SystemIcons.Application，部署时不会因为缺文件而失败。
-//      The icon depends on no external file; SystemIcons.Application is used directly so a missing file can never
-//      break the deployment.
+//   2) 图标不依赖任何外部图片文件：全部由 TrayIconLogic 用 GDI+ 代码绘制（盘片 + 扫描弧，未配置时常驻盘时再叠一个
+//      黄色警告三角），部署时不会因为缺文件而失败。每 2 秒复检一次状态（配置 + _state 目录），只有状态真的变了才换
+//      图标，换下来的旧 Icon 立即 Dispose，避免 GDI 句柄泄漏。
+//      The icon depends on no external image file: TrayIconLogic draws it with GDI+ (a platter plus a scan arc, with a
+//      yellow warning triangle layered on top when no persistent volume is configured), so a missing file can never break
+//      the deployment. The state (configuration plus the _state directory) is re-checked every two seconds and the icon
+//      is swapped only when it really changed; the replaced Icon is disposed right away to avoid leaking GDI handles.
 //   3) 退出时先把 NotifyIcon 置为不可见再 Dispose，避免通知区域里残留一个死图标。
 //      On exit the NotifyIcon is made invisible before being disposed, so no dead icon is left in the notification area.
 using System;
@@ -89,7 +93,7 @@ namespace FastDiskInfo
             {
                 try
                 {
-                    exitCode = RunMessageLoop(configPath);
+                    exitCode = RunMessageLoop(configPath, opt.OutRoot);
                 }
                 catch (Exception ex)
                 {
@@ -106,11 +110,11 @@ namespace FastDiskInfo
         }
 
         // 真正跑消息循环 / actually run the message loop
-        private static int RunMessageLoop(string configPath)
+        private static int RunMessageLoop(string configPath, string outRoot)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var context = new TrayContext(configPath))
+            using (var context = new TrayContext(configPath, outRoot))
             {
                 Application.Run(context);
             }
@@ -118,18 +122,34 @@ namespace FastDiskInfo
         }
     }
 
-    // 托盘上下文：持有 NotifyIcon 与菜单，负责三件事（设置 / 查看配置 / 退出）
-    // the tray context: owns the NotifyIcon and its menu and handles the three actions (settings, show config, exit)
+    // 托盘上下文：持有 NotifyIcon 与菜单，负责三件事（设置 / 查看配置 / 退出），并每 2 秒复检图标状态
+    // the tray context: owns the NotifyIcon and its menu and handles the three actions (settings, show config, exit);
+    // it also re-checks the icon state every two seconds
     internal sealed class TrayContext : ApplicationContext
     {
+        // 状态复检间隔（毫秒）/ the state re-check interval in milliseconds
+        private const int PollIntervalMs = 2000;
+
         private readonly string _configPath;
+        // 输出根：用来探测 <out>\_state\*.state.json 是否在扫描 / the output root used to probe <out>\_state for running scans
+        private readonly string _outRoot;
         private NotifyIcon _icon;
         private ContextMenuStrip _menu;
         private VolumeConfig _cfg;
+        // 状态复检定时器（WinForms 定时器，跑在 UI 线程，因此可以直接换图标）
+        // the re-check timer; a WinForms timer ticks on the UI thread, so it may swap the icon directly
+        private System.Windows.Forms.Timer _poll;
+        // 当前图标状态与常驻盘数量；-1 表示尚未画过任何图标 / the current state and persistent count; -1 means no icon drawn yet
+        private TrayIconState _state = (TrayIconState)(-1);
+        private int _persistentCount = -1;
+        // 当前图标按哪个像素尺寸绘制（跟随系统小图标尺寸，避免被外壳缩放而发糊）
+        // the pixel size the current icon was drawn at; it follows the system small icon size so the shell never scales it
+        private int _iconPixelSize;
 
-        internal TrayContext(string configPath)
+        internal TrayContext(string configPath, string outRoot)
         {
             _configPath = configPath ?? string.Empty;
+            _outRoot = outRoot ?? string.Empty;
             _cfg = ConfigStore.Load(_configPath);   // null = 配置不存在（首次运行）/ null means the file does not exist yet
 
             _menu = new ContextMenuStrip();
@@ -139,13 +159,20 @@ namespace FastDiskInfo
             _menu.Items.Add("退出托盘", null, delegate { ExitTray(); });
 
             _icon = new NotifyIcon();
-            _icon.Icon = SystemIcons.Application;
-            _icon.Text = TrayLogic.BuildTooltip(_cfg);
             _icon.ContextMenuStrip = _menu;
-            _icon.Visible = true;
             _icon.DoubleClick += delegate { OpenSettings(); };
+            _icon.Visible = true;
 
-            Log.Info("[tray] 托盘已启动 / tray started: config=" + _configPath + " tooltip='" + _icon.Text + "'");
+            // 先按当前状态画一次图标，再启动复检 / draw the icon once, then start re-checking
+            RefreshState(true);
+
+            _poll = new System.Windows.Forms.Timer();
+            _poll.Interval = PollIntervalMs;
+            _poll.Tick += delegate { RefreshState(false); };
+            _poll.Start();
+
+            Log.Info("[tray] 托盘已启动 / tray started: config=" + _configPath +
+                     " state=" + _state.ToString() + " tooltip='" + (_icon == null ? string.Empty : _icon.Text) + "'");
         }
 
         // 打开设置窗口；保存成功后重新读盘并刷新提示 / open the settings window and reload the configuration after a save
@@ -161,8 +188,10 @@ namespace FastDiskInfo
                     DialogResult result = form.ShowDialog();
                     if (result == DialogResult.OK)
                     {
-                        _cfg = ConfigStore.Load(_configPath);
-                        RefreshTooltip();
+                        // 配置变了：立即复检一次（force = true 让图标无条件重画，设置窗口里可能同时改了层数/目录）
+                        // the configuration changed: re-check right away, forcing a redraw because the settings window may
+                        // also have changed the index directory or the depth
+                        RefreshState(true);
                         Log.Info("[tray] 设置已保存 / settings saved: persistent=" +
                                  (_cfg == null ? 0 : _cfg.PersistentVolumes.Count).ToString(CultureInfo.InvariantCulture));
                     }
@@ -204,18 +233,131 @@ namespace FastDiskInfo
             }
         }
 
-        private void RefreshTooltip()
+        // ---- 图标状态复检 / icon state re-checking ----
+
+        // 复检：重读配置 + 探测 _state 目录，状态或常驻盘数变了才换图标；force 为真时无条件重画
+        // re-check: reload the configuration and probe the _state directory; the icon is swapped only when the state or
+        // the persistent count changed, unless force is set, which always redraws
+        private void RefreshState(bool force)
+        {
+            int persistentCount = 0;
+            TrayIconState state;
+            try
+            {
+                _cfg = ConfigStore.Load(_configPath);
+                persistentCount = _cfg == null ? 0 : _cfg.Serials().Count;
+                bool running = TrayIconLogic.AnyScanRunning(_outRoot);
+                state = TrayIconLogic.ResolveState(_cfg, running);
+            }
+            catch (Exception ex)
+            {
+                // 复检失败不能让托盘消失：保持原状，只记一条日志
+                // a failed re-check must never make the tray disappear: keep the current icon and just log it
+                try { Log.Warn("[tray] 状态复检失败 / the state re-check failed: " + ex.GetType().Name + ": " + ex.Message); } catch { }
+                return;
+            }
+
+            if (_icon == null) return;
+
+            // 系统小图标尺寸变化（换到不同 DPI 的显示器）时也要重画，否则外壳会把图标缩放得发糊
+            // a change of the system small icon size (moving to a display with another DPI) also forces a redraw, otherwise
+            // the shell would scale the icon and blur it
+            int pixelSize = SmallIconSize();
+            bool sizeChanged = pixelSize != _iconPixelSize;
+
+            if (!force && !sizeChanged && state == _state && persistentCount == _persistentCount) return;
+
+            _state = state;
+            _persistentCount = persistentCount;
+
+            try
+            {
+                _icon.Text = TrayIconLogic.BuildTooltip(state, persistentCount);
+            }
+            catch (Exception ex)
+            {
+                try { Log.Warn("[tray] 设置提示文本失败 / cannot set the tooltip: " + ex.Message); } catch { }
+            }
+
+            SwapIcon(state, pixelSize, force || sizeChanged);
+
+            try
+            {
+                Log.Info("[tray] 图标状态 / icon state: " + state.ToString() +
+                         " persistent=" + persistentCount.ToString(CultureInfo.InvariantCulture) +
+                         " px=" + pixelSize.ToString(CultureInfo.InvariantCulture));
+            }
+            catch { }
+        }
+
+        // 系统托盘小图标的像素尺寸（100% 缩放通常是 16，150% 是 24，200% 是 32）
+        // the pixel size the shell uses for a tray icon (16 at 100% scaling, 24 at 150%, 32 at 200%)
+        private static int SmallIconSize()
+        {
+            try
+            {
+                Size size = SystemInformation.SmallIconSize;
+                if (size.Width >= 8 && size.Width <= 64) return size.Width;
+            }
+            catch { }
+            return 16;
+        }
+
+        // 换图标：先建新的，再换，最后释放旧的（旧 Icon 必须 Dispose，否则每 2 秒泄漏一个 GDI 句柄）
+        // swap the icon: build the new one, assign it, then dispose the old one, which must be released or the process
+        // would leak one GDI handle per two-second tick
+        private void SwapIcon(TrayIconState state, int pixelSize, bool redraw)
         {
             if (_icon == null) return;
-            try { _icon.Text = TrayLogic.BuildTooltip(_cfg); } catch { }
+            if (!redraw && _icon.Icon != null) return;
+
+            Icon next = null;
+            try
+            {
+                next = TrayIconLogic.BuildIcon(state, pixelSize);
+            }
+            catch (Exception ex)
+            {
+                try { Log.Error("[tray] 绘制图标失败 / cannot draw the icon: " + ex.GetType().Name + ": " + ex.Message); } catch { }
+                return;
+            }
+
+            Icon previous = null;
+            try
+            {
+                previous = _icon.Icon;
+                _icon.Icon = next;
+                _iconPixelSize = pixelSize;
+            }
+            catch (Exception ex)
+            {
+                try { Log.Error("[tray] 设置图标失败 / cannot assign the icon: " + ex.GetType().Name + ": " + ex.Message); } catch { }
+                try { next.Dispose(); } catch { }
+                return;
+            }
+
+            if (previous != null)
+            {
+                try { previous.Dispose(); } catch { }
+            }
         }
 
         // 退出：先隐藏再释放图标，最后结束消息循环 / exit: hide then dispose the icon, then end the message loop
         private void ExitTray()
         {
             Log.Info("[tray] 用户选择退出托盘 / the user chose to exit the tray");
+            DisposePoll();
             DisposeIcon();
             ExitThread();
+        }
+
+        private void DisposePoll()
+        {
+            System.Windows.Forms.Timer timer = _poll;
+            _poll = null;
+            if (timer == null) return;
+            try { timer.Stop(); } catch { }
+            try { timer.Dispose(); } catch { }
         }
 
         private void DisposeIcon()
@@ -224,13 +366,22 @@ namespace FastDiskInfo
             _icon = null;
             if (icon == null) return;
             try { icon.Visible = false; } catch { }
+            // NotifyIcon.Dispose 不负责释放 Icon：自己换上去的图标要自己释放
+            // NotifyIcon.Dispose does not release the Icon, so the one assigned above has to be released here
+            Icon own = null;
+            try { own = icon.Icon; } catch { }
             try { icon.Dispose(); } catch { }
+            if (own != null)
+            {
+                try { own.Dispose(); } catch { }
+            }
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                DisposePoll();
                 DisposeIcon();
                 ContextMenuStrip menu = _menu;
                 _menu = null;

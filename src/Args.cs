@@ -20,7 +20,10 @@ namespace FastDiskInfo
         // --config-wizard：交互式常驻盘配置向导 / interactive persistent volume configuration wizard
         ConfigWizard = 8,
         // --tray：系统托盘 + 常驻盘设置窗口 / system tray plus the persistent volume settings window
-        Tray = 9
+        Tray = 9,
+        // --export-tray-icons：把三态托盘图标导出成 PNG 供人工目视（不参与运行时逻辑）
+        // --export-tray-icons: export the three-state tray icons as PNG files for human inspection, not part of the runtime
+        ExportTrayIcons = 10
     }
 
     internal sealed class Options
@@ -117,6 +120,9 @@ namespace FastDiskInfo
         internal bool OffPeakOnly = false;
 
         internal string ParseError = null;
+
+        // --export-tray-icons 的目标目录（内部诊断用，不进正式帮助）/ the target directory of --export-tray-icons
+        internal string ExportIconDir = null;
     }
 
     internal static class ArgParser
@@ -209,6 +215,16 @@ namespace FastDiskInfo
                 if (string.Equals(key, "--tray", StringComparison.OrdinalIgnoreCase))
                 {
                     o.Mode = RunMode.Tray;
+                    continue;
+                }
+                if (string.Equals(key, "--export-tray-icons", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 内部诊断用：把三态 x 三尺寸的图标导出成 PNG，供人工目视检查清晰度
+                    // internal diagnostic: export the three states at three sizes as PNG files for a visual clarity check
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--export-tray-icons 需要一个目录参数 / requires a directory argument"; return o; }
+                    o.ExportIconDir = v;
+                    o.Mode = RunMode.ExportTrayIcons;
                     continue;
                 }
                 if (string.Equals(key, "--once", StringComparison.OrdinalIgnoreCase))

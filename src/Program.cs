@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -81,6 +82,8 @@ namespace FastDiskInfo
                         return RunVerifyLinks();
                     case RunMode.Tray:
                         return TrayApp.Run(s_options);
+                    case RunMode.ExportTrayIcons:
+                        return RunExportTrayIcons();
                     default:
                         Console.Write(ArgParser.Usage());
                         return 0;
@@ -1293,10 +1296,206 @@ namespace FastDiskInfo
                 }
             }
 
+            // [TRAYICON] 三态图标：状态判定 / 徽标 / 配色 / 提示文本 / 状态文件探测 / 绘制
+            // [TRAYICON] the three-state tray icon: state decision, badge, colours, tooltip, scan-state probe and drawing
+            Console.WriteLine("[TRAYICON]");
+            {
+                int iconProblems = 0;
+                try
+                {
+                    // 1) 三态判定：null 配置与空清单都是「未配置」
+                    // 1) state decision: a null configuration and an empty list both mean "not configured"
+                    var cfgEmpty = new VolumeConfig();
+                    bool case1 = TrayIconLogic.ResolveState(null, false) == TrayIconState.NoConfig &&
+                                 TrayIconLogic.ResolveState(null, true) == TrayIconState.NoConfig &&
+                                 TrayIconLogic.ResolveState(cfgEmpty, false) == TrayIconState.NoConfig &&
+                                 TrayIconLogic.ResolveState(cfgEmpty, true) == TrayIconState.NoConfig;
+                    Console.WriteLine("  state-noconfig  -> null=" + TrayIconLogic.ResolveState(null, false) +
+                                      " nullScan=" + TrayIconLogic.ResolveState(null, true) +
+                                      " empty=" + TrayIconLogic.ResolveState(cfgEmpty, false) +
+                                      " emptyScan=" + TrayIconLogic.ResolveState(cfgEmpty, true) + (case1 ? " OK" : " FAIL"));
+                    if (!case1) iconProblems++;
+
+                    // 2) 有常驻盘：没扫描是待命，有扫描是扫描中
+                    // 2) with a persistent volume: no scan means idle, a running scan means scanning
+                    var cfgOne = new VolumeConfig();
+                    var pvOne = new PersistentVolume();
+                    pvOne.Serial = "AAAA1111";
+                    pvOne.Label = "DATA";
+                    cfgOne.Add(pvOne);
+                    bool case2 = TrayIconLogic.ResolveState(cfgOne, false) == TrayIconState.Idle &&
+                                 TrayIconLogic.ResolveState(cfgOne, true) == TrayIconState.Scanning;
+                    Console.WriteLine("  state-idle-scan -> idle=" + TrayIconLogic.ResolveState(cfgOne, false) +
+                                      " scan=" + TrayIconLogic.ResolveState(cfgOne, true) + (case2 ? " OK" : " FAIL"));
+                    if (!case2) iconProblems++;
+
+                    // 3) 无常驻盘但有扫描在跑：仍然判「未配置」（优先级 未配置 > 扫描中）
+                    // 3) no persistent volume while a scan runs: still "not configured", the priority is no-config above scanning
+                    var cfgNoSerial = new VolumeConfig();
+                    var pvNoSerial = new PersistentVolume();
+                    pvNoSerial.Serial = string.Empty;
+                    cfgNoSerial.PersistentVolumes.Add(pvNoSerial);
+                    bool case3 = TrayIconLogic.ResolveState(cfgNoSerial, true) == TrayIconState.NoConfig;
+                    Console.WriteLine("  state-priority  -> scanButNoVolume=" + TrayIconLogic.ResolveState(cfgNoSerial, true) +
+                                      (case3 ? " OK" : " FAIL"));
+                    if (!case3) iconProblems++;
+
+                    // 4) 只有「未配置」需要警告三角 / only the not-configured state needs the warning triangle
+                    bool case4 = TrayIconLogic.NeedsWarningBadge(TrayIconState.NoConfig) &&
+                                 !TrayIconLogic.NeedsWarningBadge(TrayIconState.Idle) &&
+                                 !TrayIconLogic.NeedsWarningBadge(TrayIconState.Scanning);
+                    Console.WriteLine("  badge           -> noconfig=" + TrayIconLogic.NeedsWarningBadge(TrayIconState.NoConfig) +
+                                      " idle=" + TrayIconLogic.NeedsWarningBadge(TrayIconState.Idle) +
+                                      " scanning=" + TrayIconLogic.NeedsWarningBadge(TrayIconState.Scanning) +
+                                      (case4 ? " OK" : " FAIL"));
+                    if (!case4) iconProblems++;
+
+                    // 5) 三态颜色互不相同，且与约定值一致 / the three colours differ and match the agreed values
+                    Color cNo = TrayIconLogic.StateColor(TrayIconState.NoConfig);
+                    Color cIdle = TrayIconLogic.StateColor(TrayIconState.Idle);
+                    Color cScan = TrayIconLogic.StateColor(TrayIconState.Scanning);
+                    bool distinct = cNo != cIdle && cNo != cScan && cIdle != cScan;
+                    bool exact = cNo.R == 140 && cNo.G == 140 && cNo.B == 145 &&
+                                 cIdle.R == 0 && cIdle.G == 200 && cIdle.B == 220 &&
+                                 cScan.R == 240 && cScan.G == 180 && cScan.B == 60;
+                    bool case5 = distinct && exact;
+                    Console.WriteLine("  colors          -> noconfig=" + ColorText(cNo) + " idle=" + ColorText(cIdle) +
+                                      " scanning=" + ColorText(cScan) + " distinct=" + distinct +
+                                      " exact=" + exact + (case5 ? " OK" : " FAIL"));
+                    if (!case5) iconProblems++;
+
+                    // 6) 三态提示文本 / the tooltip of each state
+                    string tipNo = TrayIconLogic.BuildTooltip(TrayIconState.NoConfig, 0);
+                    string tipIdle = TrayIconLogic.BuildTooltip(TrayIconState.Idle, 2);
+                    string tipScan = TrayIconLogic.BuildTooltip(TrayIconState.Scanning, 2);
+                    bool case6 = tipNo == "FastDiskInfo - 未配置常驻盘" &&
+                                 tipIdle == "FastDiskInfo - 2 个常驻盘" &&
+                                 tipScan == "FastDiskInfo - 正在扫描 (2 个常驻盘)";
+                    Console.WriteLine("  tooltip         -> '" + tipNo + "' / '" + tipIdle + "' / '" + tipScan + "'" +
+                                      (case6 ? " OK" : " FAIL"));
+                    if (!case6) iconProblems++;
+
+                    // 7) 状态文件探测：真写两个状态文件（running / complete），看能否只挑出 running
+                    // 7) the scan-state probe: write two real state files (running and complete) and pick the running one only
+                    string probeRoot = Path.Combine(s_options.OutRoot, "_selftest_trayicon");
+                    string probeState = Path.Combine(probeRoot, "_state");
+                    try
+                    {
+                        if (Directory.Exists(probeRoot)) Directory.Delete(probeRoot, true);
+                        Directory.CreateDirectory(probeState);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("  probe-setup     -> " + ex.GetType().Name + ": " + ex.Message + " FAIL");
+                        iconProblems++;
+                    }
+
+                    bool noStateDirEmpty = !TrayIconLogic.AnyScanRunning(Path.Combine(probeRoot, "no-such-root"));
+                    bool emptyDirIdle = !TrayIconLogic.AnyScanRunning(probeRoot);
+
+                    string fileComplete = Path.Combine(probeState, "C_11111111.state.json");
+                    string fileRunning = Path.Combine(probeState, "F_22222222.state.json");
+                    File.WriteAllText(fileComplete,
+                        "{\n  \"scanState\": \"complete\",\n  \"root\": \"C:\\\\\"\n}\n", new UTF8Encoding(false));
+                    bool onlyCompleteIdle = !TrayIconLogic.AnyScanRunning(probeRoot);
+                    File.WriteAllText(fileRunning,
+                        "{\n  \"scanState\": \"running\",\n  \"root\": \"F:\\\\\"\n}\n", new UTF8Encoding(false));
+                    bool withRunning = TrayIconLogic.AnyScanRunning(probeRoot);
+                    bool parsedRunning = string.Equals(TrayIconLogic.ReadScanState(fileRunning), "running",
+                                                       StringComparison.OrdinalIgnoreCase);
+                    bool parsedComplete = string.Equals(TrayIconLogic.ReadScanState(fileComplete), "complete",
+                                                        StringComparison.OrdinalIgnoreCase);
+                    bool case7 = noStateDirEmpty && emptyDirIdle && onlyCompleteIdle && withRunning &&
+                                 parsedRunning && parsedComplete;
+                    Console.WriteLine("  scan-probe      -> noDir=" + noStateDirEmpty + " emptyDir=" + emptyDirIdle +
+                                      " completeOnly=" + onlyCompleteIdle + " withRunning=" + withRunning +
+                                      " parses=" + parsedRunning + "/" + parsedComplete + (case7 ? " OK" : " FAIL"));
+                    if (!case7) iconProblems++;
+
+                    // 8) 绘制：每个尺寸都能画出来，且位图尺寸就等于请求的尺寸（4 倍超采样后缩回）
+                    // 8) drawing: every size renders and the bitmap really has the requested size after the 4x downscale
+                    bool case8 = true;
+                    var detail8 = new StringBuilder();
+                    foreach (int size in TrayIconLogic.IconSizes)
+                    {
+                        using (Bitmap bmp = TrayIconLogic.DrawBitmap(TrayIconState.NoConfig, size))
+                        {
+                            bool okSize = bmp.Width == size && bmp.Height == size;
+                            bool hasPixel = false;
+                            // 抽查中心与右下角：中心应有盘片、右下角应有警告三角（都不是全透明）
+                            // sample the centre and the lower right: the platter and the warning triangle must both be opaque
+                            try
+                            {
+                                Color centre = bmp.GetPixel(size / 2 - 1, size / 2 - 1);
+                                Color corner = bmp.GetPixel(Math.Max(0, size - 2), Math.Max(0, size - 2));
+                                hasPixel = centre.A > 0 && corner.A > 0;
+                                if (size == 16)
+                                {
+                                    detail8.Append(" centre=" + ColorText(centre) + " corner=" + ColorText(corner));
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                detail8.Append(" pixel-error=" + ex.GetType().Name);
+                                hasPixel = false;
+                            }
+                            if (!okSize || !hasPixel) case8 = false;
+                        }
+                    }
+                    Console.WriteLine("  draw-sizes      -> sizes=" + TrayIconLogic.IconSizes.Length +
+                                      detail8.ToString() + (case8 ? " OK" : " FAIL"));
+                    if (!case8) iconProblems++;
+
+                    // 9) 三态各能生成并释放 Icon，且尺寸正确（顺带验证 GDI 句柄没有明显泄漏）
+                    // 9) each state builds and disposes an Icon at the right size, which also exercises handle release
+                    bool case9 = true;
+                    var detail9 = new StringBuilder();
+                    foreach (TrayIconState st in new TrayIconState[] { TrayIconState.NoConfig, TrayIconState.Idle, TrayIconState.Scanning })
+                    {
+                        try
+                        {
+                            using (Icon icon = TrayIconLogic.BuildIcon(st, 32))
+                            {
+                                bool okSize = icon.Width == 32 && icon.Height == 32;
+                                if (!okSize) case9 = false;
+                                detail9.Append(" " + st + "=" + icon.Width + "x" + icon.Height);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            case9 = false;
+                            detail9.Append(" " + st + "-error=" + ex.GetType().Name);
+                        }
+                    }
+                    Console.WriteLine("  build-icon      ->" + detail9.ToString() + (case9 ? " OK" : " FAIL"));
+                    if (!case9) iconProblems++;
+
+                    // 清理探测目录 / clean the probe tree up
+                    try { if (Directory.Exists(probeRoot)) Directory.Delete(probeRoot, true); } catch { }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("  TRAYICON exception: " + ex.GetType().Name + ": " + ex.Message + " FAIL");
+                    iconProblems++;
+                }
+
+                if (iconProblems > 0)
+                {
+                    Console.WriteLine("  TRAYICON problems=" + iconProblems);
+                    problems += iconProblems;
+                }
+            }
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
             return problems == 0 ? 0 : 1;
+        }
+
+        // 颜色文本：RGB(r,g,b) 加 alpha，便于自检输出逐项核对 / colour text with RGB plus alpha, easy to verify in the output
+        private static string ColorText(Color c)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "RGB({0},{1},{2})A{3}", c.R, c.G, c.B, c.A);
         }
 
         // 用分页把整卷拉一遍，只做计数与速率统计，不保留条目 / page the whole volume counting only
@@ -1970,6 +2169,40 @@ namespace FastDiskInfo
             opt.ConfigPath = s_options.ConfigPath;
             opt.DisablePhantomFilter = s_options.DisablePhantomFilter;
             return Daemon.Run(opt);
+        }
+
+        // ---- --export-tray-icons（导出三态图标预览，内部诊断用）/ export the three-state icon previews, internal only ----
+        // 只写 PNG，不碰配置、不碰索引：让管理员能在没有托盘的环境里目视检查 16/32/48 三个尺寸的清晰度。
+        // It only writes PNG files and touches neither the configuration nor the index, so an administrator can check the
+        // clarity of the 16/32/48 pixel renderings even in an environment without a tray.
+        private static int RunExportTrayIcons()
+        {
+            InitLogging();
+            string dir = s_options.ExportIconDir;
+            if (string.IsNullOrEmpty(dir))
+            {
+                Console.Error.WriteLine("--export-tray-icons 需要一个目录 / requires a directory");
+                return 64;
+            }
+            try
+            {
+                string full = Path.GetFullPath(dir);
+                List<string> written = TrayIconLogic.ExportPreviews(full);
+                foreach (string path in written)
+                {
+                    long bytes = 0;
+                    try { bytes = new FileInfo(path).Length; } catch { }
+                    Console.WriteLine("[ICON] " + path + " bytes=" + bytes.ToString(CultureInfo.InvariantCulture));
+                }
+                Console.WriteLine("[ICON] exported=" + written.Count.ToString(CultureInfo.InvariantCulture) + " dir=" + full);
+                return written.Count == 9 ? 0 : 1;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("导出图标预览失败 / cannot export the icon previews: " + ex.GetType().Name + ": " + ex.Message);
+                Log.Error("[icon] export failed: " + ex.GetType().Name + ": " + ex.Message);
+                return 8;
+            }
         }
 
         // ---- --render ----
