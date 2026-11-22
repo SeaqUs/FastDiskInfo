@@ -97,6 +97,10 @@ namespace FastDiskInfo
         internal bool DisablePhantomFilter = false;
         internal int NetworkDebounceSecs = 600;
         internal double NetworkRescanHours = 6.0;
+        // 固定盘 / 可移动盘的定期刷新阈值（小时），0 = 禁用；不影响网络盘（网络盘仍走 NetworkRescanHours）
+        // periodic refresh threshold in hours for fixed and removable volumes, 0 = disabled; network volumes keep
+        // NetworkRescanHours and are unaffected
+        internal double MaxAgeHours = 0.0;
         internal int SimulateDelaySecs = 15;
 
         // 预留：只跑谷时窗口（本轮不实现语义，仅记录）/ reserved: off-peak only flag, logged but not enforced
@@ -138,6 +142,8 @@ namespace FastDiskInfo
             sb.AppendLine("  --verify-links      机械校验所有 Obsidian 双链 / mechanically verify every wiki link");
             sb.AppendLine("  --rules <文件>      指定规则文件 / use a specific rules file");
             sb.AppendLine("  --no-render         扫描后不做渲染 / skip rendering after a scan");
+            sb.AppendLine("  --max-age-hours <N> 固定盘/可移动盘定期刷新阈值（小时，0=禁用，默认 0）；网络盘不受影响");
+            sb.AppendLine("                      periodic refresh for fixed/removable volumes in hours, 0 disables it, network excluded");
             sb.AppendLine("  --offpeak-only      预留开关（本轮不改变行为）/ reserved flag, no behaviour change yet");
             return sb.ToString();
         }
@@ -320,7 +326,18 @@ namespace FastDiskInfo
                     o.NetworkDebounceSecs = n;
                     continue;
                 }
-                if (string.Equals(key, "--network-rescan-hours", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(key, "--max-age-hours", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    double d;
+                    if (v == null || !double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d) || d < 0 || d > 8760)
+                    {
+                        o.ParseError = "--max-age-hours 需要 0..8760 的数字（0 表示禁用）/ needs a number in 0..8760, 0 disables it";
+                        return o;
+                    }
+                    o.MaxAgeHours = d;
+                    continue;
+                }                if (string.Equals(key, "--network-rescan-hours", StringComparison.OrdinalIgnoreCase))
                 {
                     string v = NextValue(args, ref i);
                     double d;
