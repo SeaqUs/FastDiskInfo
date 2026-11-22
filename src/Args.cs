@@ -154,8 +154,8 @@ namespace FastDiskInfo
             sb.AppendLine("  --verify-links      机械校验所有 Obsidian 双链 / mechanically verify every wiki link");
             sb.AppendLine("  --rules <文件>      指定规则文件 / use a specific rules file");
             sb.AppendLine("  --no-render         扫描后不做渲染 / skip rendering after a scan");
-            sb.AppendLine("  --max-age-hours <N> 固定盘/可移动盘定期刷新阈值（小时，0=禁用，默认 0）；网络盘不受影响");
-            sb.AppendLine("                      periodic refresh for fixed/removable volumes in hours, 0 disables it, network excluded");
+            sb.AppendLine("  --max-age-hours <N> 常驻盘定期刷新阈值（小时，0=禁用，默认 0）；网络盘不受影响");
+            sb.AppendLine("                      periodic refresh for persistent volumes in hours, 0 disables it, network excluded");
             sb.AppendLine("  --config [路径]     常驻盘配置文件，默认 <out>\\config.json；不带参数时只打印当前配置");
             sb.AppendLine("                      persistent volume config file, defaults to <out>\\config.json; without a value it only");
             sb.AppendLine("                      prints the current configuration");
