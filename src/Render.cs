@@ -86,7 +86,25 @@ namespace FastDiskInfo
             foreach (DirNode child in node.Dirs) count += CountPlannedNotes(child);
             return count;
         }
-        private const int MaxNoteDepth = 5;
+        // 笔记层数（折叠方案 A）：真实深度 1..s_maxNoteDepth 的目录才有独立笔记；默认 5
+        // 层数可由三处决定，优先级：--depth 显式给出 > config.json 的 indexDepth > 内置默认 5
+        // the note depth (folding plan A): only directories at a real depth of 1..s_maxNoteDepth get their own note.
+        // Three places decide it, in this priority: an explicit --depth, then indexDepth from config.json, then the
+        // built-in default of five.
+        private static int s_maxNoteDepth = ConfigStore.DefaultIndexDepth;
+
+        // 设置层数（越界一律夹到 1..5，保证任何调用路径都拿不到非法值）
+        // set the depth; anything out of range is clamped into 1..5 so no call path can install an illegal value
+        internal static void SetMaxNoteDepth(int depth)
+        {
+            s_maxNoteDepth = ConfigStore.ClampIndexDepth(depth);
+        }
+
+        // 当前生效的层数（自检与日志用）/ the depth currently in effect, used by the self test and the logs
+        internal static int CurrentMaxNoteDepth()
+        {
+            return s_maxNoteDepth;
+        }
 
         // 卷目录名与盘标识 / volume directory name and volume tag
         // 命名方案 A：<盘符>_<清洗后卷标或文件系统>_<serial8>，例如 F_exFAT_6E8BB28F。
@@ -288,11 +306,11 @@ namespace FastDiskInfo
         //        loop until the name is deterministically unique
         internal static void AssignNoteNames(DirNode node, string volumeTag, HashSet<string> used, int[] collisions)
         {
-            // 折叠方案 A：只有 FULL 且真实深度 1..MaxNoteDepth 的目录才有独立笔记；
+            // 折叠方案 A：只有 FULL 且真实深度 1..s_maxNoteDepth 的目录才有独立笔记；
             // SUMMARY / SKIP 目录不单独成篇，内容收进最近的非折叠祖先笔记。
-            // folding plan A: only FULL nodes with a real depth of 1..MaxNoteDepth get their own note;
+            // folding plan A: only FULL nodes with a real depth of 1..s_maxNoteDepth get their own note;
             // SUMMARY / SKIP directories never get one, their content belongs to the nearest non-folded ancestor.
-            bool needsNote = node.Depth >= 1 && node.Depth <= MaxNoteDepth && node.Mode == RenderMode.Full;
+            bool needsNote = node.Depth >= 1 && node.Depth <= s_maxNoteDepth && node.Mode == RenderMode.Full;
             if (needsNote)
             {
                 if (node.NoteName == null)

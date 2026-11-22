@@ -53,6 +53,13 @@ namespace FastDiskInfo
         // whether --timeout was given explicitly: the daemon uses it to choose between its own 30000 default and the value
         internal bool TimeoutExplicit = false;
 
+        // --depth：笔记层数 1..5，默认 5 / --depth: the note depth, 1..5, five by default
+        // DepthExplicit 区分「显式给了」与「默认值」，据此决定优先级：命令行 > config.json > 内置默认
+        // DepthExplicit tells "given explicitly" apart from "still the default", which decides the priority:
+        // command line first, then config.json, then the built-in default
+        internal int IndexDepth = ConfigStore.DefaultIndexDepth;
+        internal bool DepthExplicit = false;
+
         // --selftest 时是否跑全量分页计数校验 / whether --selftest runs the full paging count check
         internal bool SelfTestFullCount = false;
 
@@ -149,6 +156,8 @@ namespace FastDiskInfo
             sb.AppendLine("  --out <目录>        输出根目录，默认 C:\\FastDiskInfo");
             sb.AppendLine("  --page <条数>       每页条数，默认 8000 / page size, default 8000");
             sb.AppendLine("  --timeout <毫秒>    单次查询超时，默认 15000 / query timeout, default 15000");
+            sb.AppendLine("  --depth <N>         笔记层数 1..5，默认 5；深度大于 N 的文件并入上层笔记");
+            sb.AppendLine("                      note depth 1..5, default 5; anything deeper is folded into its ancestor's note");
             sb.AppendLine("  --resume            续跑上一次未完成的直枚举 / resume the last unfinished direct scan");
             sb.AppendLine("  --subtree <相对路径> 只扫盘内某个子树 / scan one subtree under the drive root");
             sb.AppendLine("  --flush-dirs <N>    每 N 个目录落盘一次，默认 500 / persist every N directories");
@@ -597,6 +606,24 @@ namespace FastDiskInfo
                     }
                     o.QueryTimeoutMs = n;
                 o.TimeoutExplicit = true;
+                    continue;
+                }
+                if (string.Equals(key, "--depth", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 层数只在 1..5 之间有意义（折叠方案 A 的层数上限），越界直接报错而不是悄悄夹值
+                    // the depth is only meaningful between 1 and 5 (the ceiling of folding plan A), so an out of range
+                    // value is refused loudly instead of being silently clamped
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < ConfigStore.MinIndexDepth || n > ConfigStore.MaxIndexDepth)
+                    {
+                        o.ParseError = "--depth 需要 " + ConfigStore.MinIndexDepth + ".." + ConfigStore.MaxIndexDepth +
+                                       " 的整数 / --depth needs an integer in " + ConfigStore.MinIndexDepth +
+                                       ".." + ConfigStore.MaxIndexDepth;
+                        return o;
+                    }
+                    o.IndexDepth = n;
+                    o.DepthExplicit = true;
                     continue;
                 }
 

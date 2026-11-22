@@ -81,6 +81,9 @@ namespace FastDiskInfo
                     case RunMode.VerifyLinks:
                         return RunVerifyLinks();
                     case RunMode.Tray:
+                        // 托盘也吃配置里的 outRoot：它要靠 <out>\_state 探测是否在扫描
+                        // the tray honours outRoot from the configuration too: it probes <out>\_state for running scans
+                        ApplyConfigOverrides();
                         return TrayApp.Run(s_options);
                     case RunMode.ExportTrayIcons:
                         return RunExportTrayIcons();
@@ -139,6 +142,60 @@ namespace FastDiskInfo
                 Environment.Version,
                 Environment.Is64BitProcess,
                 System.Reflection.Assembly.GetEntryAssembly().Location);
+        }
+
+        // ---- 配置项覆盖：索引输出目录与笔记层数 / configuration overrides for the index directory and the note depth ----
+        // 优先级一律是「命令行显式给出 > config.json > 内置默认」。
+        // 返回值是最终采用的配置文件路径：配置位置由 --config / --out 决定，不会被 outRoot 覆盖搬走，
+        // 因此这里把它钉住，避免出现「改了自己的 outRoot，下次就找不到自己的配置」。
+        // The priority is always "an explicit command line value, then config.json, then the built-in default".
+        // The return value is the configuration path actually used: the location is decided by --config or --out and is
+        // never relocated by outRoot itself, so it is pinned here instead of being re-derived from a root that outRoot
+        // may just have changed.
+        private static string ApplyConfigOverrides()
+        {
+            string cfgPath = string.IsNullOrEmpty(s_options.ConfigPath)
+                ? ConfigStore.DefaultPath(s_options.OutRoot)
+                : s_options.ConfigPath;
+
+            VolumeConfig cfg = null;
+            try
+            {
+                cfg = ConfigStore.Load(cfgPath);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[config] 读取配置失败，继续用命令行与默认值 / cannot read the configuration, keeping the command line " +
+                         "and the defaults: " + ex.GetType().Name + ": " + ex.Message);
+            }
+
+            // 输出根 / the output root
+            string before = s_options.OutRoot;
+            string resolved = ConfigStore.ResolveOutRoot(s_options.OutRoot, s_options.OutRootExplicit, cfg, ConfigStore.DefaultOutRoot);
+            if (!string.IsNullOrEmpty(resolved) && !string.Equals(resolved, before, StringComparison.OrdinalIgnoreCase))
+            {
+                try { s_options.OutRoot = Path.GetFullPath(resolved); }
+                catch { s_options.OutRoot = resolved; }
+                Log.Info("[config] 索引输出目录取自配置 / index output root taken from the configuration: " + s_options.OutRoot +
+                         " (命令行 / command line was: " + before + ")");
+            }
+            else if (!string.IsNullOrEmpty(s_options.OutRoot))
+            {
+                Log.Info("[config] 索引输出目录 / index output root: " + s_options.OutRoot +
+                         " (来源 / source: " + (s_options.OutRootExplicit ? "--out" : "默认 / default") + ")");
+            }
+
+            // 层数 / the note depth
+            string depthSource = s_options.DepthExplicit ? "--depth"
+                                : (cfg != null ? "config.json/indexDepth" : "默认 / default");
+            s_options.IndexDepth = ConfigStore.ResolveIndexDepth(s_options.IndexDepth, s_options.DepthExplicit, cfg);
+            Renderer.SetMaxNoteDepth(s_options.IndexDepth);
+            Log.Info("[config] 笔记层数 / note depth: " + s_options.IndexDepth.ToString(CultureInfo.InvariantCulture) +
+                     " (来源 / source: " + depthSource + ")");
+
+            // 钉住配置文件路径 / pin the configuration path
+            s_options.ConfigPath = cfgPath;
+            return cfgPath;
         }
 
         // ---- --selftest ----
@@ -779,6 +836,83 @@ namespace FastDiskInfo
                     bool gateOk = gate.IsPersistent("12345678") && !gate.IsPersistent("87654321");
                     Console.WriteLine("  persistent-gate -> " + gateOk + (gateOk ? " OK" : " FAIL"));
                     if (!gateOk) cfgProblems++;
+
+                    // 8) 向后兼容：旧配置（没有 outRoot / indexDepth 两个键）必须能正常加载并取默认值
+                    // 8) backwards compatible: an old configuration without outRoot or indexDepth loads and gets the defaults
+                    string legacyPath = Path.Combine(cfgRoot, "legacy.json");
+                    File.WriteAllText(legacyPath,
+                        "{\n  \"version\": 1,\n  \"persistentVolumes\": [\n    { \"serial\": \"AAAA1111\", \"label\": \"OS\", " +
+                        "\"letter\": \"C:\", \"driveType\": \"Fixed\", \"addedAt\": \"\" }\n  ]\n}\n", new UTF8Encoding(false));
+                    VolumeConfig legacy = ConfigStore.Load(legacyPath);
+                    bool case8 = legacy != null && legacy.PersistentVolumes.Count == 1 &&
+                                 legacy.OutRoot == string.Empty &&
+                                 legacy.IndexDepth == ConfigStore.DefaultIndexDepth &&
+                                 legacy.IsPersistent("AAAA1111");
+                    Console.WriteLine("  legacy-json     -> loaded=" + (legacy != null) + " count=" +
+                                      (legacy == null ? -1 : legacy.PersistentVolumes.Count) + " outRoot='" +
+                                      (legacy == null ? "?" : legacy.OutRoot) + "' indexDepth=" +
+                                      (legacy == null ? -1 : legacy.IndexDepth) + (case8 ? " OK" : " FAIL"));
+                    if (!case8) cfgProblems++;
+
+                    // 9) indexDepth=0 / 99 越界必须被夹到 1 / 5，并且留下一条 WARN
+                    // 9) indexDepth 0 and 99 must be clamped to 1 and 5 and must leave a WARN behind
+                    string clampLowPath = Path.Combine(cfgRoot, "depth-low.json");
+                    string clampHighPath = Path.Combine(cfgRoot, "depth-high.json");
+                    File.WriteAllText(clampLowPath, "{\n  \"version\": 1,\n  \"indexDepth\": 0,\n  \"persistentVolumes\": []\n}\n",
+                                      new UTF8Encoding(false));
+                    File.WriteAllText(clampHighPath, "{\n  \"version\": 1,\n  \"indexDepth\": 99,\n  \"persistentVolumes\": []\n}\n",
+                                      new UTF8Encoding(false));
+                    VolumeConfig clampLow = ConfigStore.Load(clampLowPath);
+                    VolumeConfig clampHigh = ConfigStore.Load(clampHighPath);
+                    bool clampOk = clampLow != null && clampLow.IndexDepth == ConfigStore.MinIndexDepth &&
+                                   clampHigh != null && clampHigh.IndexDepth == ConfigStore.MaxIndexDepth;
+                    // WARN 落到当天日志里：读回日志确认提示真的发出去了，而不是只在代码里写了个 Log.Warn
+                    // the WARN must reach today's log: read it back so a Log.Warn in the source is not mistaken for a hint
+                    bool warned = false;
+                    try
+                    {
+                        string logDir = Log.LogDirectory;
+                        if (!string.IsNullOrEmpty(logDir) && Directory.Exists(logDir))
+                        {
+                            foreach (string f in Directory.GetFiles(logDir, "*.log"))
+                            {
+                                if (File.ReadAllText(f, new UTF8Encoding(false)).Contains("indexDepth 越界")) warned = true;
+                            }
+                        }
+                    }
+                    catch { }
+                    bool case9 = clampOk && warned;
+                    Console.WriteLine("  depth-clamp     -> low=" + (clampLow == null ? -1 : clampLow.IndexDepth) +
+                                      " high=" + (clampHigh == null ? -1 : clampHigh.IndexDepth) +
+                                      " warned=" + warned + (case9 ? " OK" : " FAIL"));
+                    if (!case9) cfgProblems++;
+
+                    // 10) 往返序列化：outRoot / indexDepth 不能丢
+                    // 10) round trip: outRoot and indexDepth must survive serialize plus parse
+                    var idxRound = new VolumeConfig();
+                    idxRound.OutRoot = @"D:\FastDiskIndex";
+                    idxRound.IndexDepth = 3;
+                    var idxRoundPv = new PersistentVolume();
+                    idxRoundPv.Serial = "DEADBEEF";
+                    idxRound.Add(idxRoundPv);
+                    string idxRoundText = ConfigStore.Serialize(idxRound);
+                    VolumeConfig idxRoundBack = ConfigStore.Parse(idxRoundText);
+                    bool case10 = idxRoundBack != null && idxRoundBack.OutRoot == @"D:\FastDiskIndex" &&
+                                  idxRoundBack.IndexDepth == 3 && idxRoundBack.PersistentVolumes.Count == 1 &&
+                                  idxRoundText.Contains("\"outRoot\"") && idxRoundText.Contains("\"indexDepth\"");
+                    Console.WriteLine("  roundtrip-fields-> outRoot='" + (idxRoundBack == null ? "?" : idxRoundBack.OutRoot) +
+                                      "' indexDepth=" + (idxRoundBack == null ? -1 : idxRoundBack.IndexDepth) +
+                                      " count=" + (idxRoundBack == null ? -1 : idxRoundBack.PersistentVolumes.Count) +
+                                      (case10 ? " OK" : " FAIL"));
+                    if (!case10) cfgProblems++;
+
+                    // 11) 空 outRoot 序列化后仍是空串（表示「用内置默认」），不会被写成 null 文字
+                    // 11) an empty outRoot stays an empty string after serialization, it must not become the null literal
+                    var emptyRoot = new VolumeConfig();
+                    string emptyText = ConfigStore.Serialize(emptyRoot);
+                    bool case11 = emptyText.Contains("\"outRoot\": \"\"") && !emptyText.Contains("\"outRoot\": null");
+                    Console.WriteLine("  empty-outroot   -> serialize=" + case11 + (case11 ? " OK" : " FAIL"));
+                    if (!case11) cfgProblems++;
                 }
                 catch (Exception ex)
                 {
@@ -794,6 +928,133 @@ namespace FastDiskInfo
                 {
                     Console.WriteLine("  CONFIG problems=" + cfgProblems);
                     problems += cfgProblems;
+                }
+            }
+
+            // [DEPTH] 笔记层数：参数解析、优先级（命令行 > config.json > 默认）、渲染侧真实生效
+            // [DEPTH] the note depth: argument parsing, priority (command line, then config.json, then the default) and
+            // whether the renderer really honours it
+            Console.WriteLine("[DEPTH]");
+            {
+                int depthProblems = 0;
+                try
+                {
+                    // 1) 合法值：1 与 5 都能解析，且标记为显式 / 1) the legal ends parse and are marked explicit
+                    Options dLow = ArgParser.Parse(new string[] { "--once", "C:", "--depth", "1" });
+                    Options dHigh = ArgParser.Parse(new string[] { "--once", "C:", "--depth", "5" });
+                    bool case1 = dLow.ParseError == null && dLow.IndexDepth == 1 && dLow.DepthExplicit &&
+                                 dHigh.ParseError == null && dHigh.IndexDepth == 5 && dHigh.DepthExplicit;
+                    Console.WriteLine("  parse-depth     -> 1=" + dLow.IndexDepth + "(explicit=" + dLow.DepthExplicit + ")" +
+                                      " 5=" + dHigh.IndexDepth + "(explicit=" + dHigh.DepthExplicit + ")" +
+                                      (case1 ? " OK" : " FAIL"));
+                    if (!case1) depthProblems++;
+
+                    // 2) 越界与非法值一律报错（绝不悄悄夹值）/ 2) out of range and non-numeric values all fail loudly
+                    Options dZero = ArgParser.Parse(new string[] { "--once", "C:", "--depth", "0" });
+                    Options dSix = ArgParser.Parse(new string[] { "--once", "C:", "--depth", "6" });
+                    Options dHuge = ArgParser.Parse(new string[] { "--once", "C:", "--depth", "99" });
+                    Options dText = ArgParser.Parse(new string[] { "--once", "C:", "--depth", "abc" });
+                    Options dNone = ArgParser.Parse(new string[] { "--once", "C:", "--depth" });
+                    bool case2 = dZero.ParseError != null && dSix.ParseError != null && dHuge.ParseError != null &&
+                                 dText.ParseError != null && dNone.ParseError != null;
+                    Console.WriteLine("  parse-invalid   -> 0=" + (dZero.ParseError != null) +
+                                      " 6=" + (dSix.ParseError != null) + " 99=" + (dHuge.ParseError != null) +
+                                      " abc=" + (dText.ParseError != null) + " missing=" + (dNone.ParseError != null) +
+                                      (case2 ? " OK" : " FAIL"));
+                    if (!case2) depthProblems++;
+                    if (dSix.ParseError != null) Console.WriteLine("                    msg=" + dSix.ParseError);
+
+                    // 3) 未给 --depth：不算显式，值等于内置默认 5
+                    // 3) without --depth nothing is explicit and the value equals the built-in default of five
+                    Options dDefault = ArgParser.Parse(new string[] { "--once", "C:" });
+                    bool case3 = dDefault.ParseError == null && !dDefault.DepthExplicit &&
+                                 dDefault.IndexDepth == ConfigStore.DefaultIndexDepth;
+                    Console.WriteLine("  default-depth   -> explicit=" + dDefault.DepthExplicit +
+                                      " value=" + dDefault.IndexDepth + (case3 ? " OK" : " FAIL"));
+                    if (!case3) depthProblems++;
+
+                    // 4) 优先级：命令行显式 > config.json > 内置默认
+                    // 4) priority: an explicit command line value, then config.json, then the built-in default
+                    var cfgDepth = new VolumeConfig();
+                    cfgDepth.IndexDepth = 2;
+                    int pCli = ConfigStore.ResolveIndexDepth(1, true, cfgDepth);
+                    int pCfg = ConfigStore.ResolveIndexDepth(5, false, cfgDepth);
+                    int pDefault = ConfigStore.ResolveIndexDepth(5, false, null);
+                    bool case4 = pCli == 1 && pCfg == 2 && pDefault == ConfigStore.DefaultIndexDepth;
+                    Console.WriteLine("  depth-priority  -> cli=" + pCli + " cfg=" + pCfg + " default=" + pDefault +
+                                      (case4 ? " OK" : " FAIL"));
+                    if (!case4) depthProblems++;
+
+                    // 5) 输出根优先级：命令行显式 > config 的 outRoot > 内置默认
+                    // 5) output root priority: an explicit command line value, then outRoot from config, then the default
+                    var cfgRoot = new VolumeConfig();
+                    cfgRoot.OutRoot = @"D:\FastDiskIndex";
+                    string rCli = ConfigStore.ResolveOutRoot(@"E:\FromCli", true, cfgRoot, ConfigStore.DefaultOutRoot);
+                    string rCfg = ConfigStore.ResolveOutRoot(@"E:\FromCli", false, cfgRoot, ConfigStore.DefaultOutRoot);
+                    string rDefault = ConfigStore.ResolveOutRoot(string.Empty, false, new VolumeConfig(),
+                                                                 ConfigStore.DefaultOutRoot);
+                    bool case5 = rCli == @"E:\FromCli" && rCfg == @"D:\FastDiskIndex" &&
+                                 rDefault == ConfigStore.DefaultOutRoot;
+                    Console.WriteLine("  root-priority   -> cli='" + rCli + "' cfg='" + rCfg + "' default='" + rDefault + "'" +
+                                      (case5 ? " OK" : " FAIL"));
+                    if (!case5) depthProblems++;
+
+                    // 6) 渲染侧真实生效：SetMaxNoteDepth 越界会被夹住，合法值原样生效，最后复位
+                    // 6) the renderer really honours it: SetMaxNoteDepth clamps out of range values, keeps legal ones and
+                    // is reset at the end so the rest of the self test runs with the default
+                    Renderer.SetMaxNoteDepth(9);
+                    bool sClampHigh = Renderer.CurrentMaxNoteDepth() == ConfigStore.MaxIndexDepth;
+                    Renderer.SetMaxNoteDepth(0);
+                    bool sClampLow = Renderer.CurrentMaxNoteDepth() == ConfigStore.MinIndexDepth;
+                    Renderer.SetMaxNoteDepth(3);
+                    bool sMid = Renderer.CurrentMaxNoteDepth() == 3;
+                    Renderer.SetMaxNoteDepth(ConfigStore.DefaultIndexDepth);
+                    bool sReset = Renderer.CurrentMaxNoteDepth() == ConfigStore.DefaultIndexDepth;
+                    bool case6 = sClampHigh && sClampLow && sMid && sReset;
+                    Console.WriteLine("  renderer-depth  -> clampHigh=" + sClampHigh + " clampLow=" + sClampLow +
+                                      " mid=" + sMid + " reset=" + sReset + (case6 ? " OK" : " FAIL"));
+                    if (!case6) depthProblems++;
+
+                    // 7) 帮助文本里必须有 --depth 的中英说明
+                    // 7) the help text must document --depth in both languages
+                    string usage = ArgParser.Usage();
+                    bool case7 = usage.Contains("--depth") && usage.Contains("笔记层数") && usage.Contains("note depth");
+                    Console.WriteLine("  help-depth      -> " + case7 + (case7 ? " OK" : " FAIL"));
+                    if (!case7) depthProblems++;
+
+                    // 8) 折叠语义真的跟着层数变：同一棵四层目录树，层数 5 时每层都成篇，层数 2 时更深的不再成篇
+                    // 8) the folding semantics really follow the depth: on the same four-level tree every level gets a
+                    // note at depth five, while everything deeper stops getting one at depth two
+                    DirNode depthTree = BuildDepthProbeTree();
+                    Renderer.SetMaxNoteDepth(5);
+                    var used5 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    Renderer.AssignNoteNames(depthTree, "Z_AAAA1111", used5, new int[2]);
+                    int notesAt5 = CountNamedNotes(depthTree);
+
+                    DirNode depthTree2 = BuildDepthProbeTree();
+                    Renderer.SetMaxNoteDepth(2);
+                    var used2 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    Renderer.AssignNoteNames(depthTree2, "Z_AAAA1111", used2, new int[2]);
+                    int notesAt2 = CountNamedNotes(depthTree2);
+
+                    Renderer.SetMaxNoteDepth(ConfigStore.DefaultIndexDepth);
+                    // 1..2 层的 2 个目录在两个层数下都成篇，3、4 层只在层数 5 下成篇
+                    // the two directories at depth 1..2 get a note either way, while depth 3 and 4 only do at depth five
+                    bool case8 = notesAt5 == 4 && notesAt2 == 2;
+                    Console.WriteLine("  fold-semantics  -> notesAt5=" + notesAt5 + " notesAt2=" + notesAt2 +
+                                      (case8 ? " OK" : " FAIL"));
+                    if (!case8) depthProblems++;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("  DEPTH exception: " + ex.GetType().Name + ": " + ex.Message + " FAIL");
+                    depthProblems++;
+                }
+
+                if (depthProblems > 0)
+                {
+                    Console.WriteLine("  DEPTH problems=" + depthProblems);
+                    problems += depthProblems;
                 }
             }
 
@@ -1498,6 +1759,40 @@ namespace FastDiskInfo
             return string.Format(CultureInfo.InvariantCulture, "RGB({0},{1},{2})A{3}", c.R, c.G, c.B, c.A);
         }
 
+        // 自检用的四层目录树（全部 FULL，深 1..4）/ a four-level probe tree for the self test, all FULL, depths 1..4
+        private static DirNode BuildDepthProbeTree()
+        {
+            var root = new DirNode();
+            root.Name = @"Z:\";
+            root.FullPath = @"Z:\";
+            root.RelPath = string.Empty;
+            root.Depth = 0;
+
+            DirNode cur = root;
+            for (int depth = 1; depth <= 4; depth++)
+            {
+                var child = new DirNode();
+                child.Name = "L" + depth.ToString(CultureInfo.InvariantCulture);
+                child.RelPath = depth == 1 ? child.Name : cur.RelPath + "\\" + child.Name;
+                child.FullPath = @"Z:\" + child.RelPath;
+                child.Depth = depth;
+                child.Parent = cur;
+                child.Mode = RenderMode.Full;
+                cur.Dirs.Add(child);
+                cur = child;
+            }
+            return root;
+        }
+
+        // 数一数树里有几篇笔记（NoteName 非空）/ count the notes in a tree, that is the nodes with a NoteName
+        private static int CountNamedNotes(DirNode node)
+        {
+            if (node == null) return 0;
+            int count = node.NoteName != null ? 1 : 0;
+            foreach (DirNode child in node.Dirs) count += CountNamedNotes(child);
+            return count;
+        }
+
         // 用分页把整卷拉一遍，只做计数与速率统计，不保留条目 / page the whole volume counting only
         private static int FullCountCheck(EverythingClient client, string drive)
         {
@@ -1591,6 +1886,10 @@ namespace FastDiskInfo
         // ---- --once ----
         private static int RunOnceScan()
         {
+            // 先应用配置覆盖，再开日志：日志目录与状态目录都必须落在最终确定下来的输出根里
+            // apply the configuration overrides before opening the log, so both the log directory and the state directory
+            // land inside the output root that was finally resolved
+            ApplyConfigOverrides();
             InitLogging();
             if (s_options.OnceDrive == null)
             {
@@ -2142,6 +2441,10 @@ namespace FastDiskInfo
         // ---- --daemon ----
         private static int RunDaemon()
         {
+            // 配置覆盖必须在守护初始化之前完成：输出根决定互斥名、状态目录与子进程的 --out
+            // the overrides must be applied before the daemon initializes: the output root decides the mutex name, the
+            // state directory and the --out handed to every child process
+            ApplyConfigOverrides();
             InitLogging();
             var opt = new DaemonOptions();
             opt.OutRoot = s_options.OutRoot;
@@ -2168,6 +2471,10 @@ namespace FastDiskInfo
             opt.MaxAgeHours = s_options.MaxAgeHours;
             opt.ConfigPath = s_options.ConfigPath;
             opt.DisablePhantomFilter = s_options.DisablePhantomFilter;
+            // 层数透传给子进程：扫描后的渲染发生在子进程里，不透传就等于「守护里改了、实际渲染还是默认 5」
+            // pass the depth down to the child: rendering happens inside the child process, so without this the daemon
+            // would honour the value while the actual rendering kept using the default of five
+            opt.IndexDepth = s_options.IndexDepth;
             return Daemon.Run(opt);
         }
 
@@ -2208,6 +2515,9 @@ namespace FastDiskInfo
         // ---- --render ----
         private static int RunRender()
         {
+            // 渲染要用到配置里的 outRoot 与 indexDepth，先解析优先级再开日志
+            // rendering needs outRoot and indexDepth from the configuration, so the priority is resolved before the log opens
+            ApplyConfigOverrides();
             InitLogging();
             if (s_options.OnceDrive == null)
             {

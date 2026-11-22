@@ -33,6 +33,9 @@ namespace FastDiskInfo
         // offset 440000 on 2026-11-12). The daemon default is 30000 ms: twice the old value, which keeps a full page of
         // 8000 entries at about 2000/s with a 2x headroom, without letting a truly stuck query hang much longer.
         internal int QueryTimeoutMs = 30000;
+        // 笔记层数：守护本身不用它，只负责透传给子进程（渲染发生在子进程里）
+        // the note depth: the daemon does not use it itself, it only forwards it to the child, where rendering happens
+        internal int IndexDepth = ConfigStore.DefaultIndexDepth;
         internal int HeartbeatSecs = 10;
         internal int DebounceSecs = 60;
         // 测试钩子：子进程僵死判定阈值（秒），0 = 使用默认 45 分钟 / test hook: stuck-child threshold in seconds
@@ -702,6 +705,11 @@ namespace FastDiskInfo
                 // forward the per-query timeout to the child: without it the child uses 15000 and dies on deep offsets under load
                 args.Add("--timeout");
                 args.Add(s_opt.QueryTimeoutMs.ToString(CultureInfo.InvariantCulture));
+                // 层数透传：与 --timeout 同一套写法，子进程只有拿到它才会按配置的层数建笔记
+                // forward the depth the same way --timeout is forwarded: only then will the child build notes at the
+                // configured depth instead of the built-in default
+                args.Add("--depth");
+                args.Add(ConfigStore.ClampIndexDepth(s_opt.IndexDepth).ToString(CultureInfo.InvariantCulture));
                 // 续跑：everything 引擎也有续跑能力（按清单行数当锚点），因此不再只对直枚举续跑；
                 // 否则 C: 这种整卷 2.5M 条的卷一旦中断就只能从头再来
                 // resume: the Everything engine resumes too (the inventory line count is the anchor), so do not restrict it

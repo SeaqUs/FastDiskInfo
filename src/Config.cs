@@ -46,6 +46,18 @@ namespace FastDiskInfo
         public int Version = 1;
         public List<PersistentVolume> PersistentVolumes = new List<PersistentVolume>();
 
+        // 索引输出根目录；空字符串表示用内置默认 C:\FastDiskInfo
+        // 为什么放进配置：输出根决定了 _state 与全部笔记的位置，管理员要求在 GUI 里改「索引存在哪」，
+        // 搬索引（例如换到机械盘）不应再依赖命令行参数。
+        // the index output root; an empty string means "use the built-in default C:\FastDiskInfo".
+        // Why it lives here: the output root decides where _state and every note go, the administrator asked to change
+        // "where the index lives" from the GUI, and moving the index elsewhere must not depend on a command line flag.
+        public string OutRoot = string.Empty;
+
+        // 笔记层数 1..5，默认 5：只有真实深度 1..IndexDepth 的目录才有独立笔记
+        // the note depth, 1..5 with 5 as the default: only directories at a real depth of 1..IndexDepth get a note
+        public int IndexDepth = ConfigStore.DefaultIndexDepth;
+
         // 某个序列号是否在常驻清单里（大小写不敏感；空序列号一律 false）
         // whether a serial number is in the persistent list (case-insensitive; an empty serial is always false)
         public bool IsPersistent(string serial)
@@ -120,10 +132,49 @@ namespace FastDiskInfo
     // 配置读写 / configuration store
     internal static class ConfigStore
     {
+        // ---- 索引层数 / the note depth ----
+        // 层数含义（折叠方案 A）：真实深度 1..N 的目录各自成篇；深度大于 N 的目录不再单独建笔记，其文件并入上层笔记。
+        // the depth semantics (folding plan A): directories at a real depth of 1..N each get a note; anything deeper is
+        // folded into the note of its nearest kept ancestor instead of getting one of its own.
+        internal const int MinIndexDepth = 1;
+        internal const int MaxIndexDepth = 5;
+        internal const int DefaultIndexDepth = 5;
+
+        // 把层数夹到 1..5 / clamp the depth into 1..5
+        internal static int ClampIndexDepth(int value)
+        {
+            if (value < MinIndexDepth) return MinIndexDepth;
+            if (value > MaxIndexDepth) return MaxIndexDepth;
+            return value;
+        }
+
+        // 层数解析：命令行显式给出 > config.json > 内置默认 5
+        // resolve the depth: an explicit command line value wins, then config.json, then the built-in default of five
+        internal static int ResolveIndexDepth(int cliValue, bool cliExplicit, VolumeConfig cfg)
+        {
+            if (cliExplicit) return ClampIndexDepth(cliValue);
+            if (cfg != null && cfg.IndexDepth >= MinIndexDepth && cfg.IndexDepth <= MaxIndexDepth) return cfg.IndexDepth;
+            return DefaultIndexDepth;
+        }
+
+        // 输出根解析：命令行显式给出 > config.json 的 outRoot > 内置默认 C:\FastDiskInfo
+        // resolve the output root: an explicit command line value wins, then outRoot from config.json, then the default
+        internal static string ResolveOutRoot(string cliOutRoot, bool cliExplicit, VolumeConfig cfg, string fallbackRoot)
+        {
+            string fallback = string.IsNullOrEmpty(fallbackRoot) ? DefaultOutRoot : fallbackRoot;
+            if (cliExplicit && !string.IsNullOrEmpty(cliOutRoot)) return cliOutRoot.Trim();
+            if (cfg != null && !string.IsNullOrEmpty(cfg.OutRoot)) return cfg.OutRoot.Trim();
+            if (!string.IsNullOrEmpty(cliOutRoot)) return cliOutRoot.Trim();
+            return fallback;
+        }
+
+        // 内置默认输出根 / the built-in default output root
+        internal const string DefaultOutRoot = @"C:\FastDiskInfo";
+
         // 默认路径：<outRoot>\config.json / default path: <outRoot>\config.json
         public static string DefaultPath(string outRoot)
         {
-            string root = string.IsNullOrEmpty(outRoot) ? @"C:\FastDiskInfo" : outRoot;
+            string root = string.IsNullOrEmpty(outRoot) ? DefaultOutRoot : outRoot;
             return Path.Combine(root, "config.json");
         }
 
@@ -260,6 +311,11 @@ namespace FastDiskInfo
             }
             sb.AppendLine("[config] version=" + cfg.Version.ToString(CultureInfo.InvariantCulture) +
                           " persistent=" + cfg.PersistentVolumes.Count.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine("[config] outRoot=" + (string.IsNullOrEmpty(cfg.OutRoot) ? "(默认 / default) " + DefaultOutRoot : cfg.OutRoot));
+            sb.AppendLine("[config] indexDepth=" + cfg.IndexDepth.ToString(CultureInfo.InvariantCulture) +
+                          "（" + MinIndexDepth.ToString(CultureInfo.InvariantCulture) + ".." +
+                          MaxIndexDepth.ToString(CultureInfo.InvariantCulture) + "，默认 / default " +
+                          DefaultIndexDepth.ToString(CultureInfo.InvariantCulture) + "）");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
                 PersistentVolume v = cfg.PersistentVolumes[i];
@@ -279,6 +335,12 @@ namespace FastDiskInfo
             var sb = new StringBuilder();
             sb.Append("{\n");
             sb.Append("  \"version\": ").Append(cfg.Version.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            // 索引输出目录与层数：空 outRoot 表示「用内置默认」，层数一律写出确定值
+            // the index output root and the depth: an empty outRoot means "use the built-in default", and the depth is
+            // always written out with a concrete value
+            string outRoot = cfg.OutRoot == null ? string.Empty : cfg.OutRoot;
+            sb.Append("  \"outRoot\": ").Append(Json.Quote(outRoot)).Append(",\n");
+            sb.Append("  \"indexDepth\": ").Append(ClampIndexDepth(cfg.IndexDepth).ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"persistentVolumes\": [");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
@@ -341,6 +403,31 @@ namespace FastDiskInfo
 
             var cfg = new VolumeConfig();
             cfg.Version = version;
+
+            // 向后兼容：旧配置没有 outRoot / indexDepth 这两个字段时一律取默认值，绝不报错、绝不写坏
+            // backwards compatible: an old configuration without outRoot or indexDepth simply gets the defaults; it must
+            // neither fail nor be rewritten into something broken
+            if (text.IndexOf("\"outRoot\"", StringComparison.Ordinal) >= 0)
+            {
+                string rawOutRoot = Json.GetString(text, "outRoot", string.Empty);
+                cfg.OutRoot = rawOutRoot == null ? string.Empty : rawOutRoot.Trim();
+            }
+            if (text.IndexOf("\"indexDepth\"", StringComparison.Ordinal) >= 0)
+            {
+                int depth = (int)Json.GetLong(text, "indexDepth", DefaultIndexDepth);
+                if (depth < MinIndexDepth || depth > MaxIndexDepth)
+                {
+                    // 越界不静默接受：夹到合法区间并留一条 WARN，让人知道配置里写的值没被照用
+                    // an out of range value is never silently accepted: it is clamped and a WARN is logged so it is clear
+                    // the configured value was not used as written
+                    Log.Warn("[config] indexDepth 越界，已夹到合法区间 / indexDepth is out of range and was clamped: " +
+                             depth.ToString(CultureInfo.InvariantCulture) + " -> " +
+                             ClampIndexDepth(depth).ToString(CultureInfo.InvariantCulture) +
+                             " (允许 / allowed " + MinIndexDepth.ToString(CultureInfo.InvariantCulture) + ".." +
+                             MaxIndexDepth.ToString(CultureInfo.InvariantCulture) + ")");
+                }
+                cfg.IndexDepth = ClampIndexDepth(depth);
+            }
 
             // 逐个对象提取（花括号配对，容忍字符串里的花括号）
             // extract object by object using brace matching, tolerating braces inside strings
