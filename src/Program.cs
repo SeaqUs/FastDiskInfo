@@ -913,6 +913,33 @@ namespace FastDiskInfo
                     bool case11 = emptyText.Contains("\"outRoot\": \"\"") && !emptyText.Contains("\"outRoot\": null");
                     Console.WriteLine("  empty-outroot   -> serialize=" + case11 + (case11 ? " OK" : " FAIL"));
                     if (!case11) cfgProblems++;
+
+                    // 12) 设置窗口保存路径的数据链：定稿选择 + 写 outRoot/indexDepth -> 原子写 -> 重新加载一致
+                    // 窗口本身是 WinForms，无桌面时无法实例化，所以这里验证它保存时走的那条数据链
+                    // 12) the data chain behind the settings window's save button: finalised selection plus outRoot and
+                    // indexDepth, written atomically and loaded back identically. The window itself is WinForms and cannot
+                    // be instantiated without a desktop, so the chain it uses on save is verified here instead.
+                    string formPath = Path.Combine(cfgRoot, "form-save.json");
+                    var formCfg = new VolumeConfig();
+                    var formRow = new TrayVolumeRow();
+                    formRow.Serial = "AAAA1111";
+                    formRow.Label = "OS";
+                    formRow.Letter = "C:";
+                    formRow.DriveType = "Fixed";
+                    formRow.Online = true;
+                    var formRows = new List<TrayVolumeRow>();
+                    formRows.Add(formRow);
+                    TrayLogic.Apply(formCfg, new string[] { "AAAA1111" }, formRows);
+                    formCfg.OutRoot = @"D:\FastDiskIndex";
+                    formCfg.IndexDepth = 2;
+                    ConfigStore.Save(formPath, formCfg);
+                    VolumeConfig formBack = ConfigStore.Load(formPath);
+                    bool case12 = formBack != null && formBack.PersistentVolumes.Count == 1 &&
+                                  formBack.OutRoot == @"D:\FastDiskIndex" && formBack.IndexDepth == 2;
+                    Console.WriteLine("  form-save-chain -> count=" + (formBack == null ? -1 : formBack.PersistentVolumes.Count) +
+                                      " outRoot='" + (formBack == null ? "?" : formBack.OutRoot) + "' indexDepth=" +
+                                      (formBack == null ? -1 : formBack.IndexDepth) + (case12 ? " OK" : " FAIL"));
+                    if (!case12) cfgProblems++;
                 }
                 catch (Exception ex)
                 {
