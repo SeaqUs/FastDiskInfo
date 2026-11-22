@@ -16,7 +16,9 @@ namespace FastDiskInfo
         Daemon = 4,
         Render = 5,
         VerifyLinks = 6,
-        PrintConfig = 7
+        PrintConfig = 7,
+        // --tray：系统托盘 + 常驻盘设置窗口 / system tray plus the persistent volume settings window
+        Tray = 8
     }
 
     internal sealed class Options
@@ -132,6 +134,8 @@ namespace FastDiskInfo
             sb.AppendLine("                                          单次扫描后退出 / scan once then exit");
             sb.AppendLine("  FastDiskInfo.exe --daemon [--out <目录>]  常驻守护（批次 1 尚未实现）");
             sb.AppendLine("                                          resident daemon (not implemented in batch 1)");
+            sb.AppendLine("  FastDiskInfo.exe --tray                 系统托盘：勾选常驻盘 / 查看配置 / 退出");
+            sb.AppendLine("                                          system tray: pick the persistent volumes, show the configuration, exit");
             sb.AppendLine();
             sb.AppendLine("通用参数 / common options:");
             sb.AppendLine("  --out <目录>        输出根目录，默认 C:\\FastDiskInfo");
@@ -196,6 +200,11 @@ namespace FastDiskInfo
                 if (string.Equals(key, "--daemon", StringComparison.OrdinalIgnoreCase))
                 {
                     o.Mode = RunMode.Daemon;
+                    continue;
+                }
+                if (string.Equals(key, "--tray", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.Mode = RunMode.Tray;
                     continue;
                 }
                 if (string.Equals(key, "--once", StringComparison.OrdinalIgnoreCase))

@@ -77,6 +77,8 @@ namespace FastDiskInfo
                         return RunPrintConfig();
                     case RunMode.VerifyLinks:
                         return RunVerifyLinks();
+                    case RunMode.Tray:
+                        return TrayApp.Run(s_options);
                     default:
                         Console.Write(ArgParser.Usage());
                         return 0;
@@ -787,6 +789,201 @@ namespace FastDiskInfo
                 {
                     Console.WriteLine("  CONFIG problems=" + cfgProblems);
                     problems += cfgProblems;
+                }
+            }
+
+            // [TRAYLOGIC] 托盘纯函数用例：不需要桌面会话，全部只碰内存对象
+            // [TRAYLOGIC] cases for the tray logic; they need no desktop session and only touch in-memory objects
+            Console.WriteLine("[TRAYLOGIC]");
+            {
+                int trayProblems = 0;
+                try
+                {
+                    // 造行/造配置项的小工具：完全虚构的卷，不读本机真实磁盘
+                    // helpers that fabricate rows and configuration entries; no real disk is touched
+                    Func<string, string, string, string, string, TrayVolumeRow> mk =
+                        delegate(string serial, string label, string letter, string type, string size)
+                        {
+                            var r = new TrayVolumeRow();
+                            r.Serial = serial;
+                            r.Label = label;
+                            r.Letter = letter;
+                            r.DriveType = type;
+                            r.Online = true;
+                            r.SizeText = size;
+                            return r;
+                        };
+                    Func<string, PersistentVolume> mkPv = delegate(string serial)
+                    {
+                        var v = new PersistentVolume();
+                        v.Serial = serial;
+                        v.AddedAt = "2026-11-22T09:43:00Z";
+                        return v;
+                    };
+
+                    // 1) 空配置 + 2 个在线盘 -> 2 行，均 IsPersistent=false
+                    // 1) an empty configuration plus two online volumes gives two rows, neither persistent
+                    var cfgEmpty = new VolumeConfig();
+                    var onlineA = new List<TrayVolumeRow>();
+                    onlineA.Add(mk("12345678", "OS", "C:", "Fixed", "465.8 GB"));
+                    onlineA.Add(mk("87654321", "", "F:", "Removable", "28.9 GB"));
+                    List<TrayVolumeRow> rowsEmpty = TrayLogic.BuildRows(cfgEmpty, onlineA);
+                    bool case1 = rowsEmpty.Count == 2 && !rowsEmpty[0].IsPersistent && !rowsEmpty[1].IsPersistent &&
+                                 rowsEmpty[0].Online && rowsEmpty[1].Online;
+                    Console.WriteLine("  rows-empty      -> count=" + rowsEmpty.Count + " persistent=" +
+                                      rowsEmpty[0].IsPersistent + "/" + rowsEmpty[1].IsPersistent +
+                                      (case1 ? " OK" : " FAIL"));
+                    if (!case1) trayProblems++;
+
+                    // 1b) 显示格式固定为 "[ ] C:  OS  (Fixed, 465.8 GB)"
+                    // 1b) the display format is fixed to "[ ] C:  OS  (Fixed, 465.8 GB)"
+                    string onlineText = rowsEmpty[0].DisplayText();
+                    bool caseFmt = onlineText == "[ ] C:  OS  (Fixed, 465.8 GB)";
+                    Console.WriteLine("  display-online  -> '" + onlineText + "'" + (caseFmt ? " OK" : " FAIL"));
+                    if (!caseFmt) trayProblems++;
+
+                    // 2) 配置有 1 项且在线 -> 该行 IsPersistent=true，另一行仍不勾
+                    // 2) with one persistent serial that is online, that row is persistent and the other one is not
+                    var cfgOne = new VolumeConfig();
+                    cfgOne.Add(mkPv("12345678"));
+                    var onlineB = new List<TrayVolumeRow>();
+                    onlineB.Add(mk("12345678", "OS", "C:", "Fixed", "465.8 GB"));
+                    onlineB.Add(mk("87654321", "", "F:", "Removable", "28.9 GB"));
+                    List<TrayVolumeRow> rowsOne = TrayLogic.BuildRows(cfgOne, onlineB);
+                    bool case2 = rowsOne.Count == 2 && rowsOne[0].IsPersistent && rowsOne[0].Online &&
+                                 !rowsOne[1].IsPersistent && rowsOne[1].Online;
+                    Console.WriteLine("  rows-persistent -> count=" + rowsOne.Count + " first=" + rowsOne[0].IsPersistent +
+                                      " second=" + rowsOne[1].IsPersistent + (case2 ? " OK" : " FAIL"));
+                    if (!case2) trayProblems++;
+
+                    // 3) 配置有 1 项但离线 -> 仍出现在列表里且 Online=false（用户要能取消它）
+                    // 3) a persistent serial that is offline still appears with Online=false so it can be unticked
+                    var cfgOffline = new VolumeConfig();
+                    cfgOffline.Add(mkPv("DDDD4444"));
+                    List<TrayVolumeRow> rowsOffline = TrayLogic.BuildRows(cfgOffline, new List<TrayVolumeRow>());
+                    bool case3 = rowsOffline.Count == 1 && !rowsOffline[0].Online && rowsOffline[0].IsPersistent &&
+                                 rowsOffline[0].CanBeChecked;
+                    Console.WriteLine("  offline-kept    -> count=" + rowsOffline.Count + " online=" +
+                                      (rowsOffline.Count > 0 ? rowsOffline[0].Online.ToString() : "n/a") +
+                                      " persistent=" + (rowsOffline.Count > 0 ? rowsOffline[0].IsPersistent.ToString() : "n/a") +
+                                      (case3 ? " OK" : " FAIL"));
+                    if (!case3) trayProblems++;
+
+                    // 4) 离线行的 DisplayText 必须含「离线」，不能是空串也不能抛异常
+                    // 4) the offline row must render the word "离线" instead of an empty string and must not throw
+                    string offlineText = rowsOffline.Count > 0 ? rowsOffline[0].DisplayText() : string.Empty;
+                    bool case3b = offlineText.Length > 0 && offlineText.Contains("离线");
+                    Console.WriteLine("  display-offline -> '" + offlineText + "'" + (case3b ? " OK" : " FAIL"));
+                    if (!case3b) trayProblems++;
+
+                    // 5) Apply 新增一个：配置里出现、AddedAt 非空、元数据来自行
+                    // 5) Apply of a new serial: the entry appears with a non-empty AddedAt and the row metadata
+                    var cfgAdd = new VolumeConfig();
+                    var onlineAdd = new List<TrayVolumeRow>();
+                    onlineAdd.Add(mk("AAAA1111", "DATA", "D:", "Fixed", "100.0 GB"));
+                    TrayLogic.Apply(cfgAdd, new string[] { "AAAA1111" }, onlineAdd);
+                    PersistentVolume added = cfgAdd.Find("AAAA1111");
+                    bool case4 = added != null && !string.IsNullOrEmpty(added.AddedAt) && added.Label == "DATA" &&
+                                 added.Letter == "D:" && added.DriveType == "Fixed" &&
+                                 cfgAdd.PersistentVolumes.Count == 1;
+                    Console.WriteLine("  apply-add       -> found=" + (added != null) + " addedAt='" +
+                                      (added == null ? string.Empty : added.AddedAt) + "' count=" +
+                                      cfgAdd.PersistentVolumes.Count + (case4 ? " OK" : " FAIL"));
+                    if (!case4) trayProblems++;
+
+                    // 6) Apply 幂等：重复应用同样的选择不产生重复项，AddedAt 不变
+                    // 6) Apply is idempotent: applying the same selection again adds nothing and keeps AddedAt
+                    string addStamp = added == null ? string.Empty : added.AddedAt;
+                    TrayLogic.Apply(cfgAdd, new string[] { "AAAA1111" }, onlineAdd);
+                    bool case5 = cfgAdd.PersistentVolumes.Count == 1 && cfgAdd.Find("AAAA1111") != null &&
+                                 cfgAdd.Find("AAAA1111").AddedAt == addStamp;
+                    Console.WriteLine("  apply-idempotent-> count=" + cfgAdd.PersistentVolumes.Count + " addedAt-kept=" +
+                                      (cfgAdd.Find("AAAA1111") != null && cfgAdd.Find("AAAA1111").AddedAt == addStamp) +
+                                      (case5 ? " OK" : " FAIL"));
+                    if (!case5) trayProblems++;
+
+                    // 7) Apply 移除一个：被移除，其余不动（AddedAt 也不动）
+                    // 7) Apply removes an unselected serial and leaves the rest untouched, AddedAt included
+                    var cfgRemove = new VolumeConfig();
+                    cfgRemove.Add(mkPv("AAAA1111"));
+                    cfgRemove.Add(mkPv("BBBB2222"));
+                    var onlineRemove = new List<TrayVolumeRow>();
+                    onlineRemove.Add(mk("AAAA1111", "DATA", "D:", "Fixed", "100.0 GB"));
+                    string keepStamp = cfgRemove.Find("AAAA1111").AddedAt;
+                    TrayLogic.Apply(cfgRemove, new string[] { "AAAA1111" }, onlineRemove);
+                    bool case6 = cfgRemove.PersistentVolumes.Count == 1 && cfgRemove.Find("AAAA1111") != null &&
+                                 cfgRemove.Find("AAAA1111").AddedAt == keepStamp && cfgRemove.Find("BBBB2222") == null;
+                    Console.WriteLine("  apply-remove    -> count=" + cfgRemove.PersistentVolumes.Count + " kept=" +
+                                      (cfgRemove.Find("AAAA1111") != null) + " dropped=" +
+                                      (cfgRemove.Find("BBBB2222") == null) + (case6 ? " OK" : " FAIL"));
+                    if (!case6) trayProblems++;
+
+                    // 8) Apply 传入不存在的 serial：不抛异常、不产生脏项、原有项不受影响
+                    // 8) Apply with unknown serials must not throw, must add nothing dirty and must not disturb the rest
+                    var cfgJunk = new VolumeConfig();
+                    cfgJunk.Add(mkPv("AAAA1111"));
+                    bool noThrow = true;
+                    try
+                    {
+                        TrayLogic.Apply(cfgJunk, new string[] { "AAAA1111", "NOTEXIST", "", null, "   " }, onlineAdd);
+                    }
+                    catch (Exception)
+                    {
+                        noThrow = false;
+                    }
+                    bool case7 = noThrow && cfgJunk.PersistentVolumes.Count == 1 &&
+                                 cfgJunk.Find("NOTEXIST") == null && cfgJunk.Find("AAAA1111") != null;
+                    Console.WriteLine("  apply-unknown   -> noThrow=" + noThrow + " count=" +
+                                      cfgJunk.PersistentVolumes.Count + " dirty=" +
+                                      (cfgJunk.Find("NOTEXIST") != null) + (case7 ? " OK" : " FAIL"));
+                    if (!case7) trayProblems++;
+
+                    // 9) BuildTooltip 必须含常驻盘数量（含 0 个与 null 配置）
+                    // 9) BuildTooltip must carry the persistent count, for zero and for a null configuration too
+                    string tip = TrayLogic.BuildTooltip(cfgJunk);
+                    string tipEmpty = TrayLogic.BuildTooltip(null);
+                    bool case8 = tip.Contains("1") && tip.Contains("常驻盘") &&
+                                 tipEmpty.Contains("0") && tipEmpty.Contains("常驻盘");
+                    Console.WriteLine("  tooltip         -> '" + tip + "' / '" + tipEmpty + "'" +
+                                      (case8 ? " OK" : " FAIL"));
+                    if (!case8) trayProblems++;
+
+                    // 10) --tray 参数解析 -> RunMode.Tray
+                    // 10) the --tray argument parses into RunMode.Tray
+                    Options trayOpt = ArgParser.Parse(new string[] { "--tray", "--out", "C:\\tmp-tray" });
+                    bool case9 = string.IsNullOrEmpty(trayOpt.ParseError) && trayOpt.Mode == RunMode.Tray &&
+                                 trayOpt.OutRoot == "C:\\tmp-tray";
+                    Console.WriteLine("  parse-tray      -> mode=" + trayOpt.Mode + (case9 ? " OK" : " FAIL"));
+                    if (!case9) trayProblems++;
+
+                    // 11) 勾选资格：在线总能勾；离线且未常驻不能新增；离线但已常驻只能取消
+                    // 11) who may be ticked: online always, an offline non-persistent one never (no new additions), an
+                    //     offline persistent one yes so it can be unticked
+                    var rowOfflineNew = new TrayVolumeRow();
+                    rowOfflineNew.Online = false;
+                    rowOfflineNew.IsPersistent = false;
+                    var rowOfflineOld = new TrayVolumeRow();
+                    rowOfflineOld.Online = false;
+                    rowOfflineOld.IsPersistent = true;
+                    var rowOnlineFresh = new TrayVolumeRow();
+                    rowOnlineFresh.Online = true;
+                    rowOnlineFresh.IsPersistent = false;
+                    bool case10 = !rowOfflineNew.CanBeChecked && rowOfflineOld.CanBeChecked && rowOnlineFresh.CanBeChecked;
+                    Console.WriteLine("  check-eligibilty-> newOffline=" + rowOfflineNew.CanBeChecked +
+                                      " oldOffline=" + rowOfflineOld.CanBeChecked +
+                                      " online=" + rowOnlineFresh.CanBeChecked + (case10 ? " OK" : " FAIL"));
+                    if (!case10) trayProblems++;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("  TRAYLOGIC exception: " + ex.GetType().Name + ": " + ex.Message + " FAIL");
+                    trayProblems++;
+                }
+
+                if (trayProblems > 0)
+                {
+                    Console.WriteLine("  TRAYLOGIC problems=" + trayProblems);
+                    problems += trayProblems;
                 }
             }
 
