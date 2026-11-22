@@ -16,3 +16,6 @@ tmp/
 
 # 索引输出目录（正式输出不在本仓库）/ index output (the real output does not live in this repo)
 index-out/
+
+# 隔离 worktree（另两个会话的 UI 开发目录）/ isolated worktrees for the UI sessions
+.wt/
