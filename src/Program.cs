@@ -75,6 +75,8 @@ namespace FastDiskInfo
                         return RunRender();
                     case RunMode.PrintConfig:
                         return RunPrintConfig();
+                    case RunMode.ConfigWizard:
+                        return RunConfigWizard();
                     case RunMode.VerifyLinks:
                         return RunVerifyLinks();
                     default:
@@ -790,6 +792,310 @@ namespace FastDiskInfo
                 }
             }
 
+            // [CONFIGUI] 控制台配置向导纯函数层的常驻用例（解析 / 预览 / 应用，全程无 IO）
+            // [CONFIGUI] permanent cases for the pure layer of the console wizard: parsing, preview and apply, no IO at all
+            Console.WriteLine("[CONFIGUI]");
+            {
+                int uiProblems = 0;
+                var uiRows = new List<VolumeRow>();
+                uiRows.Add(WizardRow("AAAA1111", "OS", "C:", true, "Fixed", "465.8 GB", true));
+                uiRows.Add(WizardRow("BBBB2222", "DATA", "D:", true, "Fixed", "931.5 GB", false));
+                uiRows.Add(WizardRow("CCCC3333", "CARD", "E:", true, "Removable", "29.7 GB", false));
+                uiRows.Add(WizardRow("DDDD4444", "OLD", "F:", false, "Fixed", string.Empty, true));
+
+                List<string> picked;
+                string uiError;
+
+                // 1) "1,3" 选两行，顺序按序号 / "1,3" picks two rows in the order of the numbers
+                bool ok13 = ConfigWizard.TryParseSelection("1,3", uiRows, out picked, out uiError) &&
+                            picked.Count == 2 && picked[0] == "AAAA1111" && picked[1] == "CCCC3333";
+                Console.WriteLine("  parse \"1,3\"   -> " + JoinSerials(picked) + (ok13 ? " OK" : " FAIL"));
+                if (!ok13) uiProblems++;
+
+                // 2) "1-3" 返回 1..3 三行 / "1-3" yields rows 1 to 3
+                bool okRange = ConfigWizard.TryParseSelection("1-3", uiRows, out picked, out uiError) &&
+                               picked.Count == 3 && picked[0] == "AAAA1111" && picked[2] == "CCCC3333";
+                Console.WriteLine("  parse \"1-3\"   -> " + JoinSerials(picked) + (okRange ? " OK" : " FAIL"));
+                if (!okRange) uiProblems++;
+
+                // 3) "all" 与 "ALL" 都返回全部行 / both "all" and "ALL" return every row
+                bool okAll = ConfigWizard.TryParseSelection("all", uiRows, out picked, out uiError) &&
+                             picked.Count == 4 && picked[3] == "DDDD4444";
+                bool okAllUpper = ConfigWizard.TryParseSelection("ALL", uiRows, out picked, out uiError) &&
+                                  picked.Count == 4 && picked[0] == "AAAA1111";
+                Console.WriteLine("  parse \"all\"/\"ALL\" -> " + okAll + "/" + okAllUpper + ((okAll && okAllUpper) ? " OK" : " FAIL"));
+                if (!(okAll && okAllUpper)) uiProblems++;
+
+                // 4) "none" 与空串都是合法的「没有常驻盘」/ "none" and the empty string both mean "no persistent volume"
+                bool okNone = ConfigWizard.TryParseSelection("none", uiRows, out picked, out uiError) &&
+                              picked.Count == 0 && uiError == null;
+                bool okEmpty = ConfigWizard.TryParseSelection(string.Empty, uiRows, out picked, out uiError) &&
+                               picked.Count == 0 && uiError == null;
+                Console.WriteLine("  parse \"none\"/\"\" -> " + okNone + "/" + okEmpty + ((okNone && okEmpty) ? " OK" : " FAIL"));
+                if (!(okNone && okEmpty)) uiProblems++;
+
+                // 5) 非法输入必须返回 ok=false 且带原因，绝不抛异常 / invalid input returns false with a reason, never throws
+                string[] badInputs = new string[] { "0", "99", "abc", "3-1", "1,,2" };
+                bool badOk = true;
+                string badDetail = string.Empty;
+                foreach (string badInput in badInputs)
+                {
+                    try
+                    {
+                        List<string> badPicked;
+                        string badError;
+                        bool accepted = ConfigWizard.TryParseSelection(badInput, uiRows, out badPicked, out badError);
+                        if (accepted || string.IsNullOrEmpty(badError))
+                        {
+                            badOk = false;
+                            badDetail += " [" + badInput + "=accepted]";
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        badOk = false;
+                        badDetail += " [" + badInput + "=" + ex.GetType().Name + "]";
+                    }
+                }
+                Console.WriteLine("  parse bad-inputs -> " + badOk + badDetail + (badOk ? " OK" : " FAIL"));
+                if (!badOk) uiProblems++;
+
+                // 6) 重复输入去重 / a repeated number is deduplicated
+                bool okDedup = ConfigWizard.TryParseSelection("2,2", uiRows, out picked, out uiError) &&
+                               picked.Count == 1 && picked[0] == "BBBB2222";
+                Console.WriteLine("  parse \"2,2\"   -> " + JoinSerials(picked) + (okDedup ? " OK" : " FAIL"));
+                if (!okDedup) uiProblems++;
+
+                // 7) Apply 新增：配置里出现该项且 AddedAt 非空 / Apply adds the entry and fills AddedAt in
+                var cfgAdd = new VolumeConfig();
+                ConfigWizard.TryParseSelection("2", uiRows, out picked, out uiError);
+                ConfigWizard.Apply(cfgAdd, uiRows, picked);
+                PersistentVolume addedRow = cfgAdd.Find("BBBB2222");
+                bool okAdd = cfgAdd.PersistentVolumes.Count == 1 && addedRow != null &&
+                             !string.IsNullOrEmpty(addedRow.AddedAt) &&
+                             addedRow.Letter == "D:" && addedRow.DriveType == "Fixed";
+                Console.WriteLine("  apply add       -> count=" + cfgAdd.PersistentVolumes.Count +
+                                  " addedAt=" + (addedRow == null ? "(null)" : addedRow.AddedAt) +
+                                  (okAdd ? " OK" : " FAIL"));
+                if (!okAdd) uiProblems++;
+
+                // 8) Apply 取消某项：该项被移除，其它保持不变 / Apply removes a deselected entry and leaves the rest alone
+                var cfgRemove = new VolumeConfig();
+                var removeKeep = new PersistentVolume();
+                removeKeep.Serial = "AAAA1111";
+                removeKeep.AddedAt = "2026-01-02T03:04:05Z";
+                cfgRemove.Add(removeKeep);
+                var removeDrop = new PersistentVolume();
+                removeDrop.Serial = "BBBB2222";
+                cfgRemove.Add(removeDrop);
+                ConfigWizard.TryParseSelection("2", uiRows, out picked, out uiError);
+                ConfigWizard.Apply(cfgRemove, uiRows, picked);
+                PersistentVolume keptAfterRemove = cfgRemove.Find("AAAA1111");
+                bool okRemove = cfgRemove.PersistentVolumes.Count == 1 &&
+                                cfgRemove.IsPersistent("BBBB2222") && keptAfterRemove == null;
+                Console.WriteLine("  apply remove    -> count=" + cfgRemove.PersistentVolumes.Count +
+                                  " removed=" + (keptAfterRemove == null) + (okRemove ? " OK" : " FAIL"));
+                if (!okRemove) uiProblems++;
+
+                // 9) Apply 保持勾选：不重复、不改写 AddedAt（幂等，连做两次结果一致）
+                // 9) Apply keeps a selected entry: no duplicate, AddedAt untouched; running it twice changes nothing
+                var cfgKeep = new VolumeConfig();
+                var keepEntry = new PersistentVolume();
+                keepEntry.Serial = "AAAA1111";
+                keepEntry.AddedAt = "2026-01-02T03:04:05Z";
+                cfgKeep.Add(keepEntry);
+                ConfigWizard.TryParseSelection("1", uiRows, out picked, out uiError);
+                ConfigWizard.Apply(cfgKeep, uiRows, picked);
+                PersistentVolume keptOnce = cfgKeep.Find("AAAA1111");
+                bool okKeepOnce = cfgKeep.PersistentVolumes.Count == 1 && keptOnce != null &&
+                                  keptOnce.AddedAt == "2026-01-02T03:04:05Z";
+                ConfigWizard.Apply(cfgKeep, uiRows, picked);
+                PersistentVolume keptTwice = cfgKeep.Find("AAAA1111");
+                bool okKeep = okKeepOnce && cfgKeep.PersistentVolumes.Count == 1 && keptTwice != null &&
+                              keptTwice.AddedAt == "2026-01-02T03:04:05Z";
+                Console.WriteLine("  apply keep      -> count=" + cfgKeep.PersistentVolumes.Count +
+                                  " addedAt=" + (keptTwice == null ? "(null)" : keptTwice.AddedAt) +
+                                  (okKeep ? " OK" : " FAIL"));
+                if (!okKeep) uiProblems++;
+
+                // 10) Apply 只保留离线行：离线常驻盘被勾选时不得被移除 / an offline persistent row survives when still selected
+                var cfgOffline = new VolumeConfig();
+                var offlineEntry = new PersistentVolume();
+                offlineEntry.Serial = "DDDD4444";
+                offlineEntry.AddedAt = "2026-01-03T00:00:00Z";
+                cfgOffline.Add(offlineEntry);
+                ConfigWizard.TryParseSelection("4", uiRows, out picked, out uiError);
+                ConfigWizard.Apply(cfgOffline, uiRows, picked);
+                PersistentVolume offlineKept = cfgOffline.Find("DDDD4444");
+                bool okOffline = cfgOffline.PersistentVolumes.Count == 1 && offlineKept != null &&
+                                 offlineKept.AddedAt == "2026-01-03T00:00:00Z";
+                Console.WriteLine("  apply offline   -> count=" + cfgOffline.PersistentVolumes.Count +
+                                  (okOffline ? " OK" : " FAIL"));
+                if (!okOffline) uiProblems++;
+
+                // 11) RenderList 含离线行：输出里必须有「离线」与序号，且带已常驻标记，不崩
+                // 11) RenderList with an offline row must show the offline marker, the index and the persistent flag
+                string uiList;
+                bool okList;
+                try
+                {
+                    uiList = ConfigWizard.RenderList(uiRows);
+                    okList = uiList.Contains("离线") && uiList.Contains("[4]") &&
+                             uiList.Contains("在线") && uiList.Contains("[已常驻]") && uiList.Contains("DDDD4444");
+                }
+                catch (Exception ex)
+                {
+                    uiList = ex.GetType().Name + ": " + ex.Message;
+                    okList = false;
+                }
+                Console.WriteLine("  render list     -> offline=" + uiList.Contains("离线") +
+                                  " row4=" + uiList.Contains("[4]") +
+                                  " persistent-tag=" + uiList.Contains("[已常驻]") + (okList ? " OK" : " FAIL"));
+                if (!okList) uiProblems++;
+                Console.WriteLine(uiList);
+
+                // 12) RenderDiff 预览：新增 / 移除 / 保持不变 三组都要出现
+                // 12) RenderDiff must print the added, removed and kept groups
+                // 选 1,3：1 已常驻且仍勾选（保持不变），3 未常驻且新勾选（新增），4 已常驻但未勾选（移除）
+                // selecting 1 and 3: 1 is kept, 3 is added and 4 (persistent but deselected) is removed
+                ConfigWizard.TryParseSelection("1,3", uiRows, out picked, out uiError);
+                string uiDiff = ConfigWizard.RenderDiff(uiRows, picked);
+                bool okDiff = uiDiff.Contains("新增") && uiDiff.Contains("移除") && uiDiff.Contains("保持不变") &&
+                              uiDiff.Contains("CCCC3333") && uiDiff.Contains("DDDD4444");
+                Console.WriteLine("  render diff     -> added=" + uiDiff.Contains("新增") +
+                                  " removed=" + uiDiff.Contains("移除") +
+                                  " kept=" + uiDiff.Contains("保持不变") + (okDiff ? " OK" : " FAIL"));
+                if (!okDiff) uiProblems++;
+                Console.WriteLine(uiDiff);
+
+                // 13) 首次运行不预勾选：空配置下真实枚举出来的行一个都不许是「已常驻」
+                // 13) nothing is pre-ticked on first run: with an empty configuration no enumerated row may be persistent
+                bool okNoPreTick = true;
+                string noPreTickDetail = "skip";
+                try
+                {
+                    List<VolumeRow> realRows = ConfigWizard.BuildRows(new VolumeConfig());
+                    if (realRows.Count > 0)
+                    {
+                        noPreTickDetail = "rows=" + realRows.Count.ToString(CultureInfo.InvariantCulture);
+                        foreach (VolumeRow realRow in realRows)
+                        {
+                            if (realRow.IsPersistent) okNoPreTick = false;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    okNoPreTick = false;
+                    noPreTickDetail = ex.GetType().Name;
+                }
+                Console.WriteLine("  first-run no-pre-tick -> " + noPreTickDetail + (okNoPreTick ? " OK" : " FAIL"));
+                if (!okNoPreTick) uiProblems++;
+
+                // 14) 完整交互流程：真读真写（配置写到 _selftest_configui，不碰真实输出根）
+                // 14) the full interactive flow reading and writing for real (inside _selftest_configui, never the real root)
+                string uiRoot = Path.Combine(s_options.OutRoot, "_selftest_configui");
+                try
+                {
+                    if (Directory.Exists(uiRoot)) Directory.Delete(uiRoot, true);
+                    Directory.CreateDirectory(uiRoot);
+                    string uiCfgPath = Path.Combine(uiRoot, "config.json");
+                    var flowOpt = new Options();
+                    flowOpt.OutRoot = uiRoot;
+                    ConfigWizard.RowsOverride = uiRows;
+
+                    // 14a) 选 1,3 并确认 Y -> 写盘，配置里正好这两块
+                    // 14a) pick 1 and 3, confirm with Y: exactly those two end up in the file
+                    var okConsole = new ScriptedConsole("1,3", "Y");
+                    int okRc = ConfigWizard.RunCore(flowOpt, okConsole, true);
+                    VolumeConfig okCfg = ConfigStore.Load(uiCfgPath);
+                    PersistentVolume firstEntry = okCfg == null ? null : okCfg.Find("AAAA1111");
+                    bool okFlowAdd = okRc == 0 && okCfg != null && okCfg.PersistentVolumes.Count == 2 &&
+                                     okCfg.IsPersistent("AAAA1111") && okCfg.IsPersistent("CCCC3333") &&
+                                     !okCfg.IsPersistent("BBBB2222") &&
+                                     firstEntry != null && !string.IsNullOrEmpty(firstEntry.AddedAt);
+                    Console.WriteLine("  flow add+confirm -> rc=" + okRc +
+                                      " count=" + (okCfg == null ? -1 : okCfg.PersistentVolumes.Count) +
+                                      (okFlowAdd ? " OK" : " FAIL"));
+                    if (!okFlowAdd) uiProblems++;
+
+                    // 14b) 取消（回答 N）-> 退出码 0 且文件字节完全不变
+                    // 14b) cancelling (answer N) exits 0 and leaves the file byte for byte unchanged
+                    string bytesBefore = File.ReadAllText(uiCfgPath, new UTF8Encoding(false));
+                    var cancelConsole = new ScriptedConsole("1", "N");
+                    int cancelRc = ConfigWizard.RunCore(flowOpt, cancelConsole, true);
+                    string bytesAfter = File.ReadAllText(uiCfgPath, new UTF8Encoding(false));
+                    bool okCancel = cancelRc == 0 && bytesBefore == bytesAfter;
+                    Console.WriteLine("  flow cancel      -> rc=" + cancelRc +
+                                      " unchanged=" + (bytesBefore == bytesAfter) + (okCancel ? " OK" : " FAIL"));
+                    if (!okCancel) uiProblems++;
+
+                    // 14c) 连续三次非法输入 -> 退出码 2 且不产生配置文件
+                    // 14c) three invalid inputs in a row exit with 2 and never create the file
+                    if (File.Exists(uiCfgPath)) File.Delete(uiCfgPath);
+                    var badConsole = new ScriptedConsole("0", "99", "abc");
+                    int badRc = ConfigWizard.RunCore(flowOpt, badConsole, true);
+                    bool okBadFlow = badRc == 2 && !File.Exists(uiCfgPath);
+                    Console.WriteLine("  flow bad-inputs  -> rc=" + badRc +
+                                      " no-file=" + (!File.Exists(uiCfgPath)) + (okBadFlow ? " OK" : " FAIL"));
+                    if (!okBadFlow) uiProblems++;
+
+                    // 14d) 非交互环境 -> 退出码 64，且一行输入都不许读
+                    // 14d) a non-interactive environment exits with 64 and never reads a single line
+                    var niConsole = new ScriptedConsole("1", "Y");
+                    int niRc = ConfigWizard.RunCore(flowOpt, niConsole, false);
+                    bool okNonInteractive = niRc == 64 && niConsole.ReadCount == 0 && !File.Exists(uiCfgPath);
+                    Console.WriteLine("  flow non-interactive -> rc=" + niRc +
+                                      " reads=" + niConsole.ReadCount + (okNonInteractive ? " OK" : " FAIL"));
+                    if (!okNonInteractive) uiProblems++;
+
+                    // 14e) "none" + Y 是合法结果：写出空配置（表示没有常驻盘）
+                    // 14e) "none" plus Y is a valid outcome: an empty configuration is written, meaning no persistent volume
+                    var noneConsole = new ScriptedConsole("none", "Y");
+                    int noneRc = ConfigWizard.RunCore(flowOpt, noneConsole, true);
+                    VolumeConfig noneCfg = ConfigStore.Load(uiCfgPath);
+                    bool okNoneFlow = noneRc == 0 && noneCfg != null && noneCfg.PersistentVolumes.Count == 0;
+                    Console.WriteLine("  flow none        -> rc=" + noneRc +
+                                      " count=" + (noneCfg == null ? -1 : noneCfg.PersistentVolumes.Count) +
+                                      (okNoneFlow ? " OK" : " FAIL"));
+                    if (!okNoneFlow) uiProblems++;
+
+                    // 14f) 离线常驻盘可以被移除：只选 1 时，离线行 4 必须从配置里消失
+                    // 14f) an offline persistent volume can be removed: selecting only 1 must drop offline row 4
+                    var offlineCfg = new VolumeConfig();
+                    var offlinePv = new PersistentVolume();
+                    offlinePv.Serial = "DDDD4444";
+                    offlinePv.AddedAt = "2026-01-03T00:00:00Z";
+                    offlineCfg.Add(offlinePv);
+                    ConfigStore.Save(uiCfgPath, offlineCfg);
+                    var dropConsole = new ScriptedConsole("1", "Y");
+                    int dropRc = ConfigWizard.RunCore(flowOpt, dropConsole, true);
+                    VolumeConfig dropCfg = ConfigStore.Load(uiCfgPath);
+                    bool okDropOffline = dropRc == 0 && dropCfg != null && dropCfg.PersistentVolumes.Count == 1 &&
+                                         dropCfg.IsPersistent("AAAA1111") && !dropCfg.IsPersistent("DDDD4444");
+                    Console.WriteLine("  flow drop-offline -> rc=" + dropRc +
+                                      " count=" + (dropCfg == null ? -1 : dropCfg.PersistentVolumes.Count) +
+                                      (okDropOffline ? " OK" : " FAIL"));
+                    if (!okDropOffline) uiProblems++;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("  CONFIGUI flow exception: " + ex.GetType().Name + ": " + ex.Message + " FAIL");
+                    uiProblems++;
+                }
+                finally
+                {
+                    ConfigWizard.RowsOverride = null;
+                    try { if (Directory.Exists(uiRoot)) Directory.Delete(uiRoot, true); } catch { }
+                }
+
+                if (uiProblems > 0)
+                {
+                    Console.WriteLine("  CONFIGUI problems=" + uiProblems);
+                    problems += uiProblems;
+                }
+            }
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
@@ -1430,6 +1736,13 @@ namespace FastDiskInfo
             return 0;
         }
 
+        // ---- --config-wizard（交互式常驻盘向导）/ interactive persistent volume wizard ----
+        private static int RunConfigWizard()
+        {
+            InitLogging();
+            return ConfigWizard.Run(s_options);
+        }
+
         // ---- --daemon ----
         private static int RunDaemon()
         {
@@ -1544,6 +1857,71 @@ namespace FastDiskInfo
             bool ok = r.Ok && r.BackLinkMissing.Count == 0;
             Console.WriteLine(ok ? "[LINKS] OK 双链全部可解析 / every link resolves" : "[LINKS] FAILED");
             return ok ? 0 : 1;
+        }
+
+        // 自检专用的行构造器：不读真实磁盘，专供 [CONFIGUI] 断言纯函数层
+        // row builder used by the self test only: it never touches a real disk, it feeds the [CONFIGUI] assertions
+        private static VolumeRow WizardRow(string serial, string label, string letter, bool online,
+                                           string driveType, string sizeText, bool persistent)
+        {
+            var row = new VolumeRow();
+            row.Serial = serial;
+            row.Label = label;
+            row.Letter = letter;
+            row.Online = online;
+            row.DriveType = driveType;
+            row.SizeText = sizeText;
+            row.IsPersistent = persistent;
+            return row;
+        }
+
+        // 自检输出用：序列号清单拼成一行 / used by the self test output: joins the serial list into one line
+        private static string JoinSerials(List<string> serials)
+        {
+            if (serials == null || serials.Count == 0) return "(empty)";
+            return string.Join(",", serials.ToArray());
+        }
+
+        // 自检用的脚本化控制台：按脚本回放输入，把输出收进内存，用来整条跑通交互流程
+        // scripted console for the self test: replays the scripted input and collects the output, so the interactive flow
+        // can be driven end to end
+        private sealed class ScriptedConsole : IWizardConsole
+        {
+            private readonly Queue<string> _input = new Queue<string>();
+            private readonly StringBuilder _output = new StringBuilder();
+            private readonly StringBuilder _errors = new StringBuilder();
+
+            // 已读取的行数（用来证明非交互环境「一行都没读」）/ number of lines read, proving that nothing was read
+            internal int ReadCount;
+
+            internal ScriptedConsole(params string[] lines)
+            {
+                if (lines != null)
+                {
+                    foreach (string line in lines) _input.Enqueue(line);
+                }
+            }
+
+            public void Write(string text)
+            {
+                if (text != null) _output.Append(text);
+            }
+
+            public void WriteLine(string text)
+            {
+                _output.Append(text ?? string.Empty).Append('\n');
+            }
+
+            public void WriteError(string text)
+            {
+                _errors.Append(text ?? string.Empty).Append('\n');
+            }
+
+            public string ReadLine()
+            {
+                ReadCount++;
+                return _input.Count > 0 ? _input.Dequeue() : null;
+            }
         }
 
         private static DriveInfo[] SafeGetDrives()        {
