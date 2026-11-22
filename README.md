@@ -50,6 +50,7 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 | `--no-inventory` / `--no-render` | 不写清单 / 扫描后不渲染 |
 | `--rules <文件>` | 指定三态规则文件 |
 | `--include <盘符,...>` | 守护只管理指定卷 |
+| `--max-age-hours <N>` | 固定盘/可移动盘定期刷新阈值（小时），`0`=禁用（默认）；网络盘不受影响，仍走 `--network-rescan-hours` |
 | `--poll-secs` / `--heartbeat-secs` / `--debounce-secs` | 守护轮询、心跳、去抖，默认 15 / 10 / 60 秒 |
 | `--startup-delay <N>` / `--no-startup-scan` / `--no-wmi` | 守护启动行为 |
 | `--child` | 由守护拉起的子进程（内部使用） |

@@ -569,6 +569,90 @@ namespace FastDiskInfo
                 }
             }
 
+            // [MAXAGE] 定期刷新判定（--max-age-hours）的表驱动用例
+            // [MAXAGE] table-driven cases for the periodic refresh rule (--max-age-hours)
+            Console.WriteLine("[MAXAGE]");
+            {
+                int ageProblems = 0;
+                DateTime now = new DateTime(2026, 11, 22, 12, 0, 0, DateTimeKind.Utc);
+                Func<double, double, bool> due = delegate(double ageHours, double maxAge)
+                {
+                    return ScanPolicy.IsScanDueForAge(now.AddHours(-ageHours), now, maxAge);
+                };
+
+                // 1) 0 = 禁用：无论多久没扫都不到期
+                // 1) zero disables the rule: no age is ever due
+                bool disabled = !due(100000, 0) && !due(1, 0) && !due(0, 0);
+                Console.WriteLine("  disabled(0)      -> " + disabled + (disabled ? " OK" : " FAIL"));
+                if (!disabled) ageProblems++;
+
+                // 2) 边界：359 不到期、360 到期、361 到期
+                // 2) boundary: 359 not due, 360 due, 361 due
+                bool boundary = !due(359, 360) && due(360, 360) && due(361, 360);
+                Console.WriteLine("  boundary-360     -> 359=" + due(359, 360) + " 360=" + due(360, 360) +
+                                  " 361=" + due(361, 360) + (boundary ? " OK" : " FAIL"));
+                if (!boundary) ageProblems++;
+
+                // 3) finishedAt 为空（未完成的旧状态）交给「非 complete 就扫」，这里必须 false
+                // 3) an empty finishedAt belongs to the "not complete means scan" path and must be false here
+                bool emptyStamp = !ScanPolicy.IsScanDueForAge(DateTime.MinValue, now, 360) &&
+                                  !ScanPolicy.IsScanDueForAgeIso("", now, 360) &&
+                                  !ScanPolicy.IsScanDueForAgeIso(null, now, 360) &&
+                                  !ScanPolicy.IsScanDueForAgeIso("not-a-date", now, 360);
+                Console.WriteLine("  empty-stamp      -> " + emptyStamp + (emptyStamp ? " OK" : " FAIL"));
+                if (!emptyStamp) ageProblems++;
+
+                // 4) finishedAt 在未来（时钟回拨/脏数据）不得触发重扫
+                // 4) a finishedAt in the future must never trigger a rescan
+                bool future = !ScanPolicy.IsScanDueForAge(now.AddHours(5), now, 360) &&
+                              !ScanPolicy.IsScanDueForAgeIso("2027-01-01T00:00:00Z", now, 360);
+                Console.WriteLine("  future-stamp     -> " + future + (future ? " OK" : " FAIL"));
+                if (!future) ageProblems++;
+
+                // 5) ISO 字符串路径（守护实际用的就是它）：20 天前、阈值 360 小时应到期
+                // 5) the ISO path the daemon really uses: 20 days old against a 360 hour threshold is due
+                bool isoTilt = ScanPolicy.IsScanDueForAgeIso(now.AddHours(-480).ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                                  now, 360) &&
+                               !ScanPolicy.IsScanDueForAgeIso(now.AddHours(-100).ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                                  now, 360);
+                Console.WriteLine("  iso-path         -> " + isoTilt + (isoTilt ? " OK" : " FAIL"));
+                if (!isoTilt) ageProblems++;
+
+                // 6) 生效范围：固定盘与可移动盘在范围内，网络盘与光驱不在（网络盘仍走 6 小时规则）
+                // 6) scope: fixed and removable volumes are in scope, network and cdrom are not (they keep their own rule)
+                bool scope = ScanPolicy.IsAgeRefreshScope(DriveType.Fixed) &&
+                             ScanPolicy.IsAgeRefreshScope(DriveType.Removable) &&
+                             !ScanPolicy.IsAgeRefreshScope(DriveType.Network) &&
+                             !ScanPolicy.IsAgeRefreshScope(DriveType.CDRom);
+                Console.WriteLine("  scope            -> " + scope + (scope ? " OK" : " FAIL"));
+                if (!scope) ageProblems++;
+
+                // 7) 参数校验：-1 / 99999 / abc 必须被拒；0 与 8760 合法
+                // 7) argument validation: -1, 99999 and abc must be rejected, while 0 and 8760 are valid
+                bool argsOk = true;
+                string[] bad = new string[] { "-1", "99999", "abc" };
+                foreach (string v in bad)
+                {
+                    Options parsedBad = ArgParser.Parse(new string[] { "--daemon", "--max-age-hours", v });
+                    if (string.IsNullOrEmpty(parsedBad.ParseError)) argsOk = false;
+                }
+                Options okZero = ArgParser.Parse(new string[] { "--daemon", "--max-age-hours", "0" });
+                Options okMax = ArgParser.Parse(new string[] { "--daemon", "--max-age-hours", "8760" });
+                Options okDefault = ArgParser.Parse(new string[] { "--daemon" });
+                if (!string.IsNullOrEmpty(okZero.ParseError) || okZero.MaxAgeHours != 0.0) argsOk = false;
+                if (!string.IsNullOrEmpty(okMax.ParseError) || okMax.MaxAgeHours != 8760.0) argsOk = false;
+                if (!string.IsNullOrEmpty(okDefault.ParseError) || okDefault.MaxAgeHours != 0.0) argsOk = false;
+                Console.WriteLine("  args-validation  -> " + argsOk + " (默认/default=" + okDefault.MaxAgeHours +
+                                  ")" + (argsOk ? " OK" : " FAIL"));
+                if (!argsOk) ageProblems++;
+
+                if (ageProblems > 0)
+                {
+                    Console.WriteLine("  MAXAGE problems=" + ageProblems);
+                    problems += ageProblems;
+                }
+            }
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
@@ -1218,6 +1302,9 @@ namespace FastDiskInfo
             opt.QueryTimeoutMs = s_options.TimeoutExplicit ? s_options.QueryTimeoutMs : opt.QueryTimeoutMs;
             opt.NetworkDebounceSecs = s_options.NetworkDebounceSecs;
             opt.NetworkRescanHours = s_options.NetworkRescanHours;
+            // 定期刷新阈值：0（默认）表示禁用，此时行为与未引入该参数时完全一致
+            // periodic refresh threshold: 0 (the default) disables it, keeping the behaviour identical to before
+            opt.MaxAgeHours = s_options.MaxAgeHours;
             opt.DisablePhantomFilter = s_options.DisablePhantomFilter;
             return Daemon.Run(opt);
         }

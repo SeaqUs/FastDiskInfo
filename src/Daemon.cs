@@ -48,6 +48,11 @@ namespace FastDiskInfo
         // network volumes: debounce length and the minimum rescan interval when no removal/arrival pair was seen
         internal int NetworkDebounceSecs = 600;
         internal double NetworkRescanHours = 6.0;
+        // 固定盘 / 可移动盘定期刷新阈值（小时），0 = 禁用 / periodic refresh threshold in hours, 0 disables it
+        internal double MaxAgeHours = 0.0;
+        // 定期刷新的检查间隔：每小时查一次就够，不必跟着 15 秒的轮询跑
+        // how often the age refresh is evaluated: once an hour is enough, no need to follow the 15 second poll
+        internal int MaxAgeCheckSecs = 3600;
         // 测试钩子：伪造一条 WMI 来源的到达（用于验证噪声识别）/ test hook: fabricate a WMI-sourced arrival
         internal string SimulateWmiArrival = null;
         // 测试钩子：伪造一条移除事件（用于验证「移除 -> 到达」配对）/ test hook: fabricate a removal event
@@ -75,6 +80,9 @@ namespace FastDiskInfo
     internal static class Daemon
     {
         private static DaemonOptions s_opt;
+        // 上一次定期到期检查的时间，用于把检查频率限制为每小时一次
+        // timestamp of the last periodic due check, used to throttle it to once an hour
+        private static DateTime s_lastAgeCheckUtc = DateTime.MinValue;
         private static readonly Dictionary<string, DriveRuntime> s_runtime = new Dictionary<string, DriveRuntime>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<string> s_queue = new List<string>();
         // FD-04：WMI 回调与主循环之间的唯一通道（线程安全队列，只有主线程从里面取）
@@ -259,6 +267,10 @@ namespace FastDiskInfo
                     // 2) 处理排队中的扫描 / handle queued scans
                     PumpQueue();
 
+                    // 2b) 定期刷新检查（默认每小时一次，未设 --max-age-hours 时直接返回）
+                    // 2b) periodic refresh check, once an hour by default; returns immediately without --max-age-hours
+                    AgeRefreshPass();
+
                     // 3) 回收已结束的子进程 / reap finished children
                     KillStuckChildren();
                     ReapChildren();
@@ -283,6 +295,101 @@ namespace FastDiskInfo
             }
         }
 
+
+        // 定期刷新的候选判定：指纹一致、状态 complete、属于固定盘或可移动盘、且距上次收尾超过阈值
+        // candidate test for the periodic refresh: matching fingerprint, complete state, fixed or removable volume, and
+        // finishedAt older than the threshold
+        private static bool IsAgeRefreshCandidate(string drive, ScanStateFile st, out string why)
+        {
+            why = null;
+            if (s_opt == null || s_opt.MaxAgeHours <= 0) return false;
+            if (st == null || st.ScanState != "complete" || string.IsNullOrEmpty(st.FinishedAt)) return false;
+            DriveType type;
+            if (!TryGetDriveType(drive, out type)) return false;
+            if (!ScanPolicy.IsAgeRefreshScope(type)) return false;
+            DateTime now = DateTime.UtcNow;
+            double hours;
+            if (!ScanPolicy.TryGetScanAgeHours(st.FinishedAt, now, out hours)) return false;
+            if (hours < s_opt.MaxAgeHours) return false;
+            why = string.Format(CultureInfo.InvariantCulture,
+                "距上次扫描 {0:F1} 天，超过阈值 {1:F1} 天 / last scan {0:F1} days ago, threshold {1:F1} days",
+                hours / 24.0, s_opt.MaxAgeHours / 24.0);
+            return true;
+        }
+
+        // 取盘类型；取不到（卷刚拔掉等）返回 false，调用方按「不处理」对待
+        // reads the drive type; a volume that just disappeared yields false and callers treat it as "leave alone"
+        private static bool TryGetDriveType(string drive, out DriveType type)
+        {
+            type = DriveType.Unknown;
+            try
+            {
+                type = new DriveInfo(drive.Substring(0, 1)).DriveType;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // 周期性到期检查：默认每小时跑一次（opt.MaxAgeCheckSecs），避免跟着 15 秒轮询白算。
+        // 关键安全点：只遍历 ManagedDrives()，它只返回 IsReady 的卷——拔掉的 U 盘根本不在列表里，
+        // 因此绝不会对不在线的盘反复 spawn。
+        // Periodic due check, once per hour by default (opt.MaxAgeCheckSecs) so it does not run on every 15 second poll.
+        // Key safety property: it only walks ManagedDrives(), which returns ready volumes only, so an unplugged USB disk
+        // never appears here and can never be spawned repeatedly.
+        private static void AgeRefreshPass()
+        {
+            if (s_opt == null || s_opt.MaxAgeHours <= 0) return;
+            DateTime now = DateTime.UtcNow;
+            if (s_lastAgeCheckUtc != DateTime.MinValue &&
+                (now - s_lastAgeCheckUtc).TotalSeconds < s_opt.MaxAgeCheckSecs) return;
+            s_lastAgeCheckUtc = now;
+
+            int due = 0;
+            foreach (string drive in ManagedDrives())
+            {
+                DriveRuntime rt = GetRuntime(drive);
+                // 正在扫的卷不重复入队：幂等由这里和 Enqueue 的去重共同保证
+                // a volume with a live child is never queued again; idempotency comes from this check plus Enqueue dedupe
+                if (rt.Child != null && !rt.Child.HasExited) continue;
+                ScanStateFile st = LoadState(drive);
+                string why;
+                if (!IsAgeRefreshCandidate(drive, st, out why)) continue;
+                due++;
+                Log.Info(string.Format(CultureInfo.InvariantCulture,
+                    "[max-age] {0} 到期，重新扫描（{1}）/ due for a periodic refresh: {1}", drive, why));
+                Enqueue(drive, "max-age");
+            }
+            // 每次检查都留一条汇总：让运维能确认「到期几个、离线几个」，离线卷不会产生任何 spawn
+            // one summary per check so operators can confirm "how many due, how many offline"; offline volumes never spawn
+            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                "[max-age] 定期检查完成：到期 {0} 个卷，纳入范围但当前不在线 {1} 个（不产生任何扫描）/ check done: {0} due, {1} included but offline (never scanned)",
+                due, CountIncludedOffline()));
+        }
+
+        // 统计「纳入范围但当前不在线」的卷数量，仅供日志汇总，不触发任何动作
+        // counts included-but-offline volumes for the log summary only; it never triggers any action
+        private static int CountIncludedOffline()
+        {
+            int n = 0;
+            for (char c = 'A'; c <= 'Z'; c++)
+            {
+                string drive = c + ":";
+                if (!IsIncluded(drive)) continue;
+                try
+                {
+                    var di = new DriveInfo(c.ToString());
+                    if (!di.IsReady) n++;
+                }
+                catch
+                {
+                    n++;
+                }
+            }
+            return n;
+        }
         // ---- 启动扫描判定 / startup scan decision ----
         private static void StartupScanPass()
         {
@@ -310,6 +417,19 @@ namespace FastDiskInfo
                 // ready) is ignored instead of looking like a different disk
                 if (stateDated && ScanPolicy.FingerprintEqual(st.Fingerprint, fp))
                 {
+                    // 指纹没变但可能已过期：固定盘 / 可移动盘距上次收尾超过 --max-age-hours 就重扫；
+                    // 网络盘不参与这条规则（仍走 NetworkRescanHours），否则 15 天阈值会把 6 小时覆盖掉
+                    // the fingerprint matches but the scan may be stale: fixed and removable volumes are rescanned once
+                    // finishedAt is older than --max-age-hours. Network volumes are excluded so their 6 hour rule stays.
+                    string ageWhy;
+                    if (IsAgeRefreshCandidate(drive, st, out ageWhy))
+                    {
+                        Log.Info(string.Format(CultureInfo.InvariantCulture,
+                            "[startup] {0} 需要扫描（{1}）/ needs a scan: {1}", drive, ageWhy));
+                        rt.LastResult = "rescan(max-age)";
+                        Enqueue(drive, "startup:max-age");
+                        continue;
+                    }
                     Log.Info(string.Format(CultureInfo.InvariantCulture,
                         "[startup] {0} 已完成且卷指纹未变，跳过 / already complete with unchanged fingerprint, skip (fingerprint={1})", drive, fp));
                     rt.LastResult = "skipped(complete)";
