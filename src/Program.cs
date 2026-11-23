@@ -87,6 +87,13 @@ namespace FastDiskInfo
                         return TrayApp.Run(s_options);
                     case RunMode.ExportTrayIcons:
                         return RunExportTrayIcons();
+                    // 开机自启三件套 / the three auto start commands
+                    case RunMode.InstallAutoStart:
+                        return RunInstallAutoStart();
+                    case RunMode.UninstallAutoStart:
+                        return RunUninstallAutoStart();
+                    case RunMode.AutoStartStatus:
+                        return RunAutoStartStatus();
                     default:
                         Console.Write(ArgParser.Usage());
                         return 0;
@@ -196,6 +203,123 @@ namespace FastDiskInfo
             // 钉住配置文件路径 / pin the configuration path
             s_options.ConfigPath = cfgPath;
             return cfgPath;
+        }
+
+        // ---- 开机自启 / start with Windows ----
+        // 生效输出根：命令行显式 --out > config.json 的 outRoot > 内置默认，与守护自己启动时的口径完全一致。
+        // 这里只读配置、不改 s_options，也不碰渲染层，避免一条命令顺带产生别的副作用。
+        // The effective output root: an explicit --out, then outRoot from config.json, then the built-in default, the
+        // exact same rule the daemon applies when it starts. Only the configuration is read here; s_options and the
+        // renderer are left untouched so that one command never carries hidden side effects.
+        private static string EffectiveOutRootForAutoStart()
+        {
+            string cfgPath = string.IsNullOrEmpty(s_options.ConfigPath)
+                ? ConfigStore.DefaultPath(s_options.OutRoot)
+                : s_options.ConfigPath;
+
+            VolumeConfig cfg = null;
+            try { cfg = ConfigStore.Load(cfgPath); }
+            catch (Exception ex)
+            {
+                Log.Warn("[autostart] 读取配置失败，按默认值继续 / cannot read the configuration, keeping the defaults: " +
+                         ex.GetType().Name + ": " + ex.Message);
+            }
+
+            string resolved = ConfigStore.ResolveOutRoot(s_options.OutRoot, s_options.OutRootExplicit, cfg, ConfigStore.DefaultOutRoot);
+            try { return Path.GetFullPath(resolved); }
+            catch { return resolved; }
+        }
+
+        // 当前 exe 的完整路径 / the full path of the running exe
+        private static string CurrentExePath()
+        {
+            try
+            {
+                System.Reflection.Assembly asm = System.Reflection.Assembly.GetEntryAssembly();
+                if (asm != null && !string.IsNullOrEmpty(asm.Location)) return asm.Location;
+            }
+            catch { }
+            try { return Process.GetCurrentProcess().MainModule.FileName; }
+            catch { }
+            return string.Empty;
+        }
+
+        // --install-autostart / install the start with Windows entry
+        private static int RunInstallAutoStart()
+        {
+            string exe = CurrentExePath();
+            string outRoot = EffectiveOutRootForAutoStart();
+            Console.WriteLine("[AUTOSTART] exe=" + exe);
+            Console.WriteLine("[AUTOSTART] out=" + outRoot);
+
+            string message;
+            string written;
+            bool ok = AutoStartManager.Install(exe, outRoot, out message, out written);
+
+            // 无论成功与否都打印最终要写入的完整命令行，便于人工核对
+            // the full command line is printed either way so it can be checked by hand
+            Console.WriteLine("[AUTOSTART] 命令行 / command line: " + written);
+            Console.WriteLine("[AUTOSTART] 注册表位置 / registry: HKCU\\" + AutoStartLogic.RunKeyPath + "\\" + AutoStartLogic.ValueName);
+            if (!string.IsNullOrEmpty(message)) Console.WriteLine("[AUTOSTART] " + message);
+
+            if (!ok)
+            {
+                Console.Error.WriteLine("开机自启安装失败 / cannot install the start with Windows entry: " + message);
+                return 1;
+            }
+            // --daemon 的常驻方式说明：Run 键只负责登录时拉起，存活检查由图标的守护语义与 WMI 事件承担
+            // how the daemon stays resident: the Run key only starts it at logon, liveness is handled by the daemon
+            // loop and the WMI volume events
+            Console.WriteLine("[AUTOSTART] OK 开机自启已生效（登录时启动 --daemon）/ the entry is in place and starts --daemon at logon");
+            return 0;
+        }
+
+        // --uninstall-autostart / remove the entry
+        private static int RunUninstallAutoStart()
+        {
+            string message;
+            bool ok = AutoStartManager.Uninstall(out message);
+            Console.WriteLine("[AUTOSTART] 注册表位置 / registry: HKCU\\" + AutoStartLogic.RunKeyPath + "\\" + AutoStartLogic.ValueName);
+            if (!string.IsNullOrEmpty(message)) Console.WriteLine("[AUTOSTART] " + message);
+
+            if (!ok)
+            {
+                Console.Error.WriteLine("取消开机自启失败 / cannot remove the start with Windows entry: " + message);
+                return 1;
+            }
+            // 本来就没装也返回 0：这是「已经是想要的状态」，不是错误
+            // an entry that never existed also returns zero: the wanted state is reached, this is not an error
+            Console.WriteLine("[AUTOSTART] OK 当前没有开机自启项 / there is no start with Windows entry now");
+            return 0;
+        }
+
+        // --autostart-status / read only state report
+        private static int RunAutoStartStatus()
+        {
+            AutoStartStatus st = AutoStartManager.Query();
+            Console.WriteLine("[AUTOSTART] 注册表位置 / registry: HKCU\\" + AutoStartLogic.RunKeyPath + "\\" + AutoStartLogic.ValueName);
+
+            if (!st.Readable)
+            {
+                Console.WriteLine("[AUTOSTART] 已安装 / installed: unknown（读取注册表被拒绝 / the registry read was refused）");
+                Console.WriteLine("[AUTOSTART] 原因 / reason: " + st.Error);
+                Console.Error.WriteLine("无法读取注册表，状态未知 / cannot read the registry, the state is unknown");
+                return 1;
+            }
+
+            Console.WriteLine("[AUTOSTART] 已安装 / installed: " + (st.Installed ? "yes" : "no"));
+            if (st.Installed)
+            {
+                Console.WriteLine("[AUTOSTART] 值数据 / value: " + st.Raw);
+                Console.WriteLine("[AUTOSTART] 指向的 exe / exe path: " + st.ExePath);
+                Console.WriteLine("[AUTOSTART] exe 存在 / exe exists: " + (st.ExeExists ? "yes" : "no"));
+                if (!st.ExeExists)
+                {
+                    Console.Error.WriteLine("注意：自启项指向的 exe 当前不存在，登录时会启动失败 / warning: the exe the entry points at " +
+                                            "is missing, so the logon start would fail");
+                }
+            }
+            return 0;
         }
 
         // ---- --selftest ----
@@ -1771,6 +1895,90 @@ namespace FastDiskInfo
                 {
                     Console.WriteLine("  TRAYICON problems=" + iconProblems);
                     problems += iconProblems;
+                }
+            }
+
+            // [AUTOSTART] 开机自启的纯函数用例 / pure function cases for the start with Windows feature
+            // 沙箱与受限令牌下写注册表会被拒，所以这里只测纯函数层：命令行拼接与等幂判定。
+            // The sandbox and a restricted token refuse registry writes, so only the pure function layer is covered here:
+            // the command line builder and the idempotency comparison.
+            Console.WriteLine("[AUTOSTART]");
+            {
+                int asProblems = 0;
+
+                // 1) exe 路径含空格时必须加引号 / an exe path with a space must be quoted
+                string a1 = AutoStartLogic.BuildCommandLine(@"C:\Program Files\FastDiskInfo\FastDiskInfo.exe", @"C:\FastDiskInfo");
+                string a1Expected = "\"C:\\Program Files\\FastDiskInfo\\FastDiskInfo.exe\" --daemon --out \"C:\\FastDiskInfo\"";
+                bool as1 = string.Equals(a1, a1Expected, StringComparison.Ordinal);
+                Console.WriteLine("  quote-exe-space -> " + as1 + (as1 ? " OK" : " FAIL actual='" + a1 + "'"));
+                if (!as1) asProblems++;
+
+                // 2) 输出根含空格时也要加引号 / an output root with a space must be quoted as well
+                string a2 = AutoStartLogic.BuildCommandLine(@"C:\FastDiskInfo\FastDiskInfo.exe", @"D:\My Index Root");
+                string a2Expected = "\"C:\\FastDiskInfo\\FastDiskInfo.exe\" --daemon --out \"D:\\My Index Root\"";
+                bool as2 = string.Equals(a2, a2Expected, StringComparison.Ordinal);
+                Console.WriteLine("  quote-out-space -> " + as2 + (as2 ? " OK" : " FAIL actual='" + a2 + "'"));
+                if (!as2) asProblems++;
+
+                // 3) 同一输入两次构建结果完全相同（幂等的前提）/ the same input builds identical text twice, which is the
+                //    precondition for the idempotency check
+                bool as3 = string.Equals(AutoStartLogic.BuildCommandLine(@"C:\Program Files\FastDiskInfo\FastDiskInfo.exe", @"C:\FastDiskInfo"),
+                                         a1, StringComparison.Ordinal);
+                Console.WriteLine("  deterministic   -> " + as3 + (as3 ? " OK" : " FAIL"));
+                if (!as3) asProblems++;
+
+                // 4) 尾部分隔符不影响结果（引号前的反斜杠会吞掉结束引号）/ a trailing separator changes nothing, because a
+                //    backslash right before the closing quote would swallow it
+                bool as4 = string.Equals(AutoStartLogic.BuildCommandLine(@"C:\Program Files\FastDiskInfo\FastDiskInfo.exe", @"C:\FastDiskInfo\"),
+                                         a1Expected, StringComparison.Ordinal);
+                Console.WriteLine("  trailing-slash  -> " + as4 + (as4 ? " OK" : " FAIL"));
+                if (!as4) asProblems++;
+
+                // 5) 等幂判定：完全相同 / 只差大小写 / 只差多余空格 必须相等
+                //    idempotency: identical, case only and redundant whitespace only must all compare equal
+                bool same = AutoStartLogic.CommandLineMatches(a1Expected, a1Expected);
+                bool caseOnly = AutoStartLogic.CommandLineMatches(a1Expected.ToUpperInvariant(), a1Expected);
+                bool extraSpace = AutoStartLogic.CommandLineMatches(a1Expected.Replace("\" --daemon", "\"    --daemon") + "   ", a1Expected);
+                Console.WriteLine("  match-same      -> " + same + (same ? " OK" : " FAIL"));
+                Console.WriteLine("  match-case      -> " + caseOnly + (caseOnly ? " OK" : " FAIL"));
+                Console.WriteLine("  match-space     -> " + extraSpace + (extraSpace ? " OK" : " FAIL"));
+                if (!same) asProblems++;
+                if (!caseOnly) asProblems++;
+                if (!extraSpace) asProblems++;
+
+                // 6) 等幂判定的负例：参数不同、exe 完全不同 必须不相等（否则会把该覆盖的当成没变化）
+                //    negative cases: a different argument or a completely different exe must not compare equal, otherwise
+                //    an entry that really changed would be reported as unchanged
+                string otherStart = AutoStartLogic.BuildCommandLine(@"C:\FastDiskInfo\FastDiskInfo.exe", @"D:\Other");
+                string otherExe = AutoStartLogic.BuildCommandLine(@"D:\Tools\FastDiskInfo.exe", @"C:\FastDiskInfo");
+                bool diffArgs = !AutoStartLogic.CommandLineMatches(otherStart, a1Expected);
+                bool diffExe = !AutoStartLogic.CommandLineMatches(otherExe, a1Expected);
+                bool diffEmpty = !AutoStartLogic.CommandLineMatches(string.Empty, a1Expected);
+                Console.WriteLine("  match-diff-args -> " + diffArgs + (diffArgs ? " OK" : " FAIL"));
+                Console.WriteLine("  match-diff-exe  -> " + diffExe + (diffExe ? " OK" : " FAIL"));
+                Console.WriteLine("  match-empty     -> " + diffEmpty + (diffEmpty ? " OK" : " FAIL"));
+                if (!diffArgs) asProblems++;
+                if (!diffExe) asProblems++;
+                if (!diffEmpty) asProblems++;
+
+                // 7) 从值数据里取 exe 路径（状态查询用）/ take the exe path out of the value, used by the status command
+                bool extractOk = AutoStartLogic.ExtractExePath(a1Expected) == @"C:\Program Files\FastDiskInfo\FastDiskInfo.exe" &&
+                                 AutoStartLogic.ExtractExePath(@"C:\Tools\a.exe --daemon") == @"C:\Tools\a.exe" &&
+                                 AutoStartLogic.ExtractExePath(string.Empty) == string.Empty;
+                Console.WriteLine("  extract-exe     -> " + extractOk + (extractOk ? " OK" : " FAIL"));
+                if (!extractOk) asProblems++;
+
+                // 8) 只读探测：注册表读得出来就报当前状态，读不出来只记录不做判定（沙箱里读也可能被拒）
+                //    read only probe: report the current state when the registry is readable, and only log it when the
+                //    read is refused, which is normal inside the sandbox
+                AutoStartStatus probe = AutoStartManager.Query();
+                Console.WriteLine("  read-only-probe -> readable=" + probe.Readable +
+                                  (probe.Readable ? " installed=" + probe.Installed : " reason=" + probe.Error));
+
+                if (asProblems > 0)
+                {
+                    Console.WriteLine("  AUTOSTART problems=" + asProblems);
+                    problems += asProblems;
                 }
             }
 

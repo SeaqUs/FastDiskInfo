@@ -23,7 +23,13 @@ namespace FastDiskInfo
         Tray = 9,
         // --export-tray-icons：把三态托盘图标导出成 PNG 供人工目视（不参与运行时逻辑）
         // --export-tray-icons: export the three-state tray icons as PNG files for human inspection, not part of the runtime
-        ExportTrayIcons = 10
+        ExportTrayIcons = 10,
+        // --install-autostart：写 HKCU Run 键实现开机自启 / write the HKCU Run value so the program starts with Windows
+        InstallAutoStart = 11,
+        // --uninstall-autostart：删除该 Run 键 / delete that Run value
+        UninstallAutoStart = 12,
+        // --autostart-status：只读打印自启状态 / print the auto start state read only
+        AutoStartStatus = 13
     }
 
     internal sealed class Options
@@ -176,6 +182,11 @@ namespace FastDiskInfo
             sb.AppendLine("                      prints the current configuration");
             sb.AppendLine("  --config-wizard     交互式勾选常驻盘（需要交互式控制台）/ interactively choose the persistent volumes");
             sb.AppendLine("                      (needs an interactive console; nothing is pre-ticked on first run)");
+            sb.AppendLine("  --install-autostart 开机自启：写 HKCU 的 Run 键（不需要管理员权限，可重复执行）");
+            sb.AppendLine("                      start with Windows: writes the HKCU Run value, needs no administrator rights, safe to");
+            sb.AppendLine("                      run repeatedly (the same contents are a no-op)");
+            sb.AppendLine("  --uninstall-autostart 取消开机自启 / remove the Run value");
+            sb.AppendLine("  --autostart-status  只读查看自启是否已安装 / print the auto start state without changing anything");
             sb.AppendLine("  --offpeak-only      预留开关（本轮不改变行为）/ reserved flag, no behaviour change yet");
             return sb.ToString();
         }
@@ -224,6 +235,22 @@ namespace FastDiskInfo
                 if (string.Equals(key, "--tray", StringComparison.OrdinalIgnoreCase))
                 {
                     o.Mode = RunMode.Tray;
+                    continue;
+                }
+                if (string.Equals(key, "--install-autostart", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 无值开关：写 HKCU 的 Run 键 / a valueless switch that writes the HKCU Run value
+                    o.Mode = RunMode.InstallAutoStart;
+                    continue;
+                }
+                if (string.Equals(key, "--uninstall-autostart", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.Mode = RunMode.UninstallAutoStart;
+                    continue;
+                }
+                if (string.Equals(key, "--autostart-status", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.Mode = RunMode.AutoStartStatus;
                     continue;
                 }
                 if (string.Equals(key, "--export-tray-icons", StringComparison.OrdinalIgnoreCase))
