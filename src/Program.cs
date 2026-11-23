@@ -84,7 +84,13 @@ namespace FastDiskInfo
                         // 托盘也吃配置里的 outRoot：它要靠 <out>\_state 探测是否在扫描
                         // the tray honours outRoot from the configuration too: it probes <out>\_state for running scans
                         ApplyConfigOverrides();
-                        return TrayApp.Run(s_options);
+                        return TrayApp.Run(s_options, false);
+                    case RunMode.TrayWithSettings:
+                        // 无参数启动：与 --tray 完全同一套托盘逻辑，只是图标起来之后额外弹一次设置窗口
+                        // a launch with no arguments uses exactly the same tray logic as --tray and additionally opens the
+                        // settings window once, after the icon is up
+                        ApplyConfigOverrides();
+                        return TrayApp.Run(s_options, true);
                     case RunMode.ExportTrayIcons:
                         return RunExportTrayIcons();
                     // 开机自启三件套 / the three auto start commands
@@ -2073,6 +2079,49 @@ namespace FastDiskInfo
                 {
                     Console.WriteLine("  RULES problems=" + ruleProblems);
                     problems += ruleProblems;
+                }
+            }
+
+            // [DEFAULTMODE] 无参数该走哪个模式 / which mode a launch with no arguments takes
+            Console.WriteLine("[DEFAULTMODE]");
+            {
+                int dmProblems = 0;
+
+                bool dmEmpty = ArgParser.ResolveDefaultMode(new string[0]) == RunMode.TrayWithSettings;
+                bool dmNull = ArgParser.ResolveDefaultMode(null) == RunMode.TrayWithSettings;
+                bool dmTray = ArgParser.ResolveDefaultMode(new string[] { "--tray" }) == RunMode.Tray;
+                bool dmHelp = ArgParser.ResolveDefaultMode(new string[] { "--help" }) == RunMode.Help;
+                bool dmDaemon = ArgParser.ResolveDefaultMode(new string[] { "--daemon" }) == RunMode.Daemon;
+                bool dmAutostart = ArgParser.ResolveDefaultMode(new string[] { "--install-autostart" }) == RunMode.InstallAutoStart;
+
+                // 未知参数绝不能被静默当成「没有参数」：模式必须是 Help 且带 ParseError
+                // an unknown option must never be silently treated as "no arguments": the mode has to be Help and a parse
+                // error has to be present
+                Options unknown = ArgParser.Parse(new string[] { "--no-such-flag" });
+                bool dmUnknown = unknown.Mode == RunMode.Help &&
+                                 !string.IsNullOrEmpty(unknown.ParseError) &&
+                                 ArgParser.ResolveDefaultMode(new string[] { "--no-such-flag" }) == RunMode.Help;
+
+                Console.WriteLine("  empty-args      -> " + dmEmpty + " (" + ArgParser.ResolveDefaultMode(new string[0]) + ")" + (dmEmpty ? " OK" : " FAIL"));
+                Console.WriteLine("  null-args       -> " + dmNull + " (" + ArgParser.ResolveDefaultMode(null) + ")" + (dmNull ? " OK" : " FAIL"));
+                Console.WriteLine("  --tray          -> " + dmTray + " (" + ArgParser.ResolveDefaultMode(new string[] { "--tray" }) + ")" + (dmTray ? " OK" : " FAIL"));
+                Console.WriteLine("  --help          -> " + dmHelp + " (" + ArgParser.ResolveDefaultMode(new string[] { "--help" }) + ")" + (dmHelp ? " OK" : " FAIL"));
+                Console.WriteLine("  --daemon        -> " + dmDaemon + " (" + ArgParser.ResolveDefaultMode(new string[] { "--daemon" }) + ")" + (dmDaemon ? " OK" : " FAIL"));
+                Console.WriteLine("  --install-autostart -> " + dmAutostart + " (" + ArgParser.ResolveDefaultMode(new string[] { "--install-autostart" }) + ")" + (dmAutostart ? " OK" : " FAIL"));
+                Console.WriteLine("  unknown-arg     -> " + dmUnknown + " (mode=" + unknown.Mode + " error='" + unknown.ParseError + "')" + (dmUnknown ? " OK" : " FAIL"));
+
+                if (!dmEmpty) dmProblems++;
+                if (!dmNull) dmProblems++;
+                if (!dmTray) dmProblems++;
+                if (!dmHelp) dmProblems++;
+                if (!dmDaemon) dmProblems++;
+                if (!dmAutostart) dmProblems++;
+                if (!dmUnknown) dmProblems++;
+
+                if (dmProblems > 0)
+                {
+                    Console.WriteLine("  DEFAULTMODE problems=" + dmProblems);
+                    problems += dmProblems;
                 }
             }
 

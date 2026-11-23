@@ -29,7 +29,11 @@ namespace FastDiskInfo
         // --uninstall-autostart：删除该 Run 键 / delete that Run value
         UninstallAutoStart = 12,
         // --autostart-status：只读打印自启状态 / print the auto start state read only
-        AutoStartStatus = 13
+        AutoStartStatus = 13,
+        // 不带任何参数：起托盘并立即弹出设置窗口（普通用户双击就走这条路）
+        // no arguments at all: start the tray and open the settings window right away, which is what a plain double
+        // click does
+        TrayWithSettings = 14
     }
 
     internal sealed class Options
@@ -147,6 +151,8 @@ namespace FastDiskInfo
             sb.AppendLine("FastDiskInfo 0.1.0 - 存储设备快照索引 / storage snapshot indexer");
             sb.AppendLine();
             sb.AppendLine("用法 / usage:");
+            sb.AppendLine("  FastDiskInfo.exe                        不带参数：启动托盘并弹出设置窗口");
+            sb.AppendLine("                                          no arguments: start the tray and open the settings window");
             sb.AppendLine("  FastDiskInfo.exe --help                 显示帮助 / show this help");
             sb.AppendLine("  FastDiskInfo.exe --version              显示版本 / show version");
             sb.AppendLine("  FastDiskInfo.exe --selftest [--full-count [--drive C:]]");
@@ -157,6 +163,8 @@ namespace FastDiskInfo
             sb.AppendLine("                                          resident daemon: one scan at startup, then volume events and timed refreshes");
             sb.AppendLine("  FastDiskInfo.exe --tray                 系统托盘：勾选常驻盘 / 查看配置 / 退出");
             sb.AppendLine("                                          system tray: pick the persistent volumes, show the configuration, exit");
+            sb.AppendLine("                                          （只起托盘不弹窗口；无参数才是托盘 + 设置窗口）");
+            sb.AppendLine("                                          (tray only, no window; no arguments means tray plus the settings window)");
             sb.AppendLine();
             sb.AppendLine("通用参数 / common options:");
             sb.AppendLine("  --out <目录>        输出根目录，默认 C:\\FastDiskInfo");
@@ -191,10 +199,29 @@ namespace FastDiskInfo
             return sb.ToString();
         }
 
+        // 「该走哪个模式」的纯函数判定，供入口与自检共用 / the pure "which mode" decision, shared by the entry point and
+        // the self test so both can never disagree
+        // 判定规则 / rules:
+        //   1) args 为 null 或空 -> TrayWithSettings（托盘 + 设置窗口）
+        //      null or empty means the tray plus the settings window
+        //   2) 只要给了任何参数，就完全交给 Parse 决定；未知参数仍按原行为报错并落回 Help，
+        //      绝不会被静默当成「没有参数」
+        //      any argument at all is decided by Parse; an unknown option still fails loudly and falls back to Help,
+        //      it is never silently treated as "no arguments"
+        // 这里刻意只做转发、不重复写一遍空参数判定：重复实现会让用例在入口已经回归时照样全绿（本函数的红绿验证就撞过这一条）。
+        // this deliberately forwards to Parse instead of re-implementing the empty case: duplicated logic would let the
+        // cases stay green while the real entry point regressed, which is exactly what the red check of this function hit.
+        internal static RunMode ResolveDefaultMode(string[] args)
+        {
+            return Parse(args).Mode;
+        }
+
         internal static Options Parse(string[] args)
         {
             var o = new Options();
-            if (args == null || args.Length == 0) { o.Mode = RunMode.Help; return o; }
+            // 不带任何参数：普通用户双击的场景，走「托盘 + 设置窗口」
+            // no arguments at all is the plain double click case, so it starts the tray and opens the settings window
+            if (args == null || args.Length == 0) { o.Mode = RunMode.TrayWithSettings; return o; }
 
             for (int i = 0; i < args.Length; i++)
             {

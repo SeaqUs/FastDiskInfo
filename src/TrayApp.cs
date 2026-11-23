@@ -33,11 +33,14 @@ namespace FastDiskInfo
         internal const int ExitNoDesktop = 64;
 
         // 入口：跑托盘消息循环并返回退出码 / entry point: run the tray message loop and return an exit code
-        internal static int Run(Options opt)
+        // openSettingsOnStart 为真时，图标起来之后再弹一次设置窗口（无参数启动就是这条路）
+        // when openSettingsOnStart is true the settings window pops up right after the icon is up, which is what a
+        // launch with no arguments does
+        internal static int Run(Options opt, bool openSettingsOnStart)
         {
             try
             {
-                return RunCore(opt);
+                return RunCore(opt, openSettingsOnStart);
             }
             catch (Exception ex)
             {
@@ -68,7 +71,7 @@ namespace FastDiskInfo
             }
         }
 
-        private static int RunCore(Options opt)
+        private static int RunCore(Options opt, bool openSettingsOnStart)
         {
             if (opt == null) opt = new Options();
 
@@ -93,7 +96,7 @@ namespace FastDiskInfo
             {
                 try
                 {
-                    exitCode = RunMessageLoop(configPath, opt.OutRoot);
+                    exitCode = RunMessageLoop(configPath, opt.OutRoot, openSettingsOnStart);
                 }
                 catch (Exception ex)
                 {
@@ -110,11 +113,11 @@ namespace FastDiskInfo
         }
 
         // 真正跑消息循环 / actually run the message loop
-        private static int RunMessageLoop(string configPath, string outRoot)
+        private static int RunMessageLoop(string configPath, string outRoot, bool openSettingsOnStart)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var context = new TrayContext(configPath, outRoot))
+            using (var context = new TrayContext(configPath, outRoot, openSettingsOnStart))
             {
                 Application.Run(context);
             }
@@ -129,6 +132,8 @@ namespace FastDiskInfo
     {
         // 状态复检间隔（毫秒）/ the state re-check interval in milliseconds
         private const int PollIntervalMs = 2000;
+        // 无参数启动时弹出设置窗口的延迟（毫秒）/ the delay before the settings window pops up on a no argument launch
+        private const int SettingsOpenDelayMs = 300;
 
         private readonly string _configPath;
         // 输出根：用来探测 <out>\_state\*.state.json 是否在扫描 / the output root used to probe <out>\_state for running scans
@@ -147,6 +152,13 @@ namespace FastDiskInfo
         private int _iconPixelSize;
 
         internal TrayContext(string configPath, string outRoot)
+            : this(configPath, outRoot, false)
+        {
+            // 兼容旧调用（只起托盘，不自动弹设置窗口）
+            // keeps the old call shape: tray only, the settings window is not opened automatically
+        }
+
+        internal TrayContext(string configPath, string outRoot, bool openSettingsOnStart)
         {
             _configPath = configPath ?? string.Empty;
             _outRoot = outRoot ?? string.Empty;
@@ -173,6 +185,25 @@ namespace FastDiskInfo
 
             Log.Info("[tray] 托盘已启动 / tray started: config=" + _configPath +
                      " state=" + _state.ToString() + " tooltip='" + (_icon == null ? string.Empty : _icon.Text) + "'");
+
+            // 无参数启动：等消息循环真正跑起来之后再弹设置窗口，保证托盘图标先出现在通知区域。
+            // 单次定时器（300 毫秒）比在构造函数里直接 ShowDialog 更稳：后者会在图标注册完成前就抢走消息循环。
+            // a launch with no arguments opens the settings window only after the message loop is running, so the tray
+            // icon appears first. A one shot timer is safer than calling ShowDialog inside the constructor, which would
+            // take the message loop over before the shell has registered the icon.
+            if (openSettingsOnStart)
+            {
+                var startupTimer = new System.Windows.Forms.Timer();
+                startupTimer.Interval = SettingsOpenDelayMs;
+                startupTimer.Tick += delegate
+                {
+                    startupTimer.Stop();
+                    startupTimer.Dispose();
+                    OpenSettings();
+                };
+                startupTimer.Start();
+                Log.Info("[tray] 无参数启动，稍后弹出设置窗口 / launched without arguments, opening the settings window shortly");
+            }
         }
 
         // 打开设置窗口；保存成功后重新读盘并刷新提示 / open the settings window and reload the configuration after a save
