@@ -300,16 +300,26 @@ namespace FastDiskInfo
             // the user directories are built from the current user profile at runtime and never hard code a user name:
             // the open source rules must hold for any account, and a hard coded name would simply not match for anyone else.
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (string.IsNullOrEmpty(profile)) profile = @"C:\Users\Public";
+            if (string.IsNullOrEmpty(profile))
+            {
+                // 取不到用户目录时退到公共桌面目录的上一级（即公共用户目录），它同样不含任何本机用户名
+                // when the user profile is unavailable fall back to the parent of the public desktop directory, which
+                // names no local user either
+                try { profile = Path.GetDirectoryName(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory)); }
+                catch { profile = null; }
+            }
 
-            AddPrefix(rs, Path.Combine(profile, "AppData"), RenderMode.Summary);
-            AddPrefix(rs, Path.Combine(profile, @"AppData\Local\Temp"), RenderMode.Skip);
-            AddPrefix(rs, Path.Combine(profile, "Documents"), RenderMode.Full);
-            AddPrefix(rs, Path.Combine(profile, "Desktop"), RenderMode.Full);
-            AddPrefix(rs, Path.Combine(profile, "Downloads"), RenderMode.Full);
-            AddPrefix(rs, Path.Combine(profile, "Pictures"), RenderMode.Full);
-            AddPrefix(rs, Path.Combine(profile, "Videos"), RenderMode.Full);
-            AddPrefix(rs, Path.Combine(profile, "Music"), RenderMode.Full);
+            if (!string.IsNullOrEmpty(profile))
+            {
+                AddPrefix(rs, Path.Combine(profile, "AppData"), RenderMode.Summary);
+                AddPrefix(rs, Path.Combine(profile, @"AppData\Local\Temp"), RenderMode.Skip);
+                AddPrefix(rs, Path.Combine(profile, "Documents"), RenderMode.Full);
+                AddPrefix(rs, Path.Combine(profile, "Desktop"), RenderMode.Full);
+                AddPrefix(rs, Path.Combine(profile, "Downloads"), RenderMode.Full);
+                AddPrefix(rs, Path.Combine(profile, "Pictures"), RenderMode.Full);
+                AddPrefix(rs, Path.Combine(profile, "Videos"), RenderMode.Full);
+                AddPrefix(rs, Path.Combine(profile, "Music"), RenderMode.Full);
+            }
 
             string[] dirnames = new string[]
             {

@@ -15,8 +15,8 @@ FastDiskInfo 项目目录。项目目标：存储设备接入自动索引工具�
 ## 构建 / Build
 
 ```powershell
-$src = "<projects-root>\FastDiskInfo\src"
-$bin = "<projects-root>\FastDiskInfo\bin"
+$src = "<仓库>\src"
+$bin = "<仓库>\bin"
 $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" `
     /nologo /platform:x64 /optimize+ /warn:4 /target:exe /r:System.Management.dll `
@@ -38,7 +38,7 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 
 ## 目录说明
 
-- `.git/` 所在父仓库：`<projects-root>`（本目录在其内，`git init` 已由父仓库覆盖，`dsh-turn-rewind` 可正常快照）。
+- `.git/` 所在父仓库：本项目的上一级工作目录（本目录在其内，`git init` 已由父仓库覆盖，`dsh-turn-rewind` 可正常快照）。
 - `.gitignore`：忽略 `bin/`、`obj/`、`*.exe`、`*.pdb`、`*.log`、`backup/`。
 - `src/`：全部交付源码（25 个 .cs）。其中 `TrayIconLogic.cs` 是托盘图标的状态判定与绘制层（纯代码绘图，含 4 倍超采样）；`AutoStart.cs` 是开机自启的纯函数层（`AutoStartLogic`）+ 注册表层（`AutoStartManager`）。
 - `docs/`：审计报告、缺陷清单等过程文档。
@@ -52,8 +52,8 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 - 本机 Everything 为 1.5.0.1424b x64，安装目录内**没有** DLL；SDK 需另下载。
 - 命名管道 IPC 在本机沙箱被禁，窗口消息（WM_COPYDATA QUERY2W=18）通道实测可用。
 - 网盘现挂载为 **U:**（CloudFS / 卷标 P123），派发文书里的 `Y:` 已不存在；Everything 对它返回 0 条（未被索引），必须直枚举兜底。
-- 生产守护由 `<local-root>\<guardian-script>` 的 `Start-FastDiskInfo` 托管（掉线约 1 分钟内自动拉回）；**不要用 `Get-Process FastDiskInfo | Stop-Process` 做清理**，那会连生产守护一起杀掉。
+- 生产守护由本机守护脚本托管（掉线约 1 分钟内自动拉回）。**清理测试实例时必须先按不同文件名复制 exe（如 `FastDiskInfoTest.exe`）再按该名字清理；绝对禁止 `Stop-Process -Name FastDiskInfo` 这类按名杀**——本机生产实例与测试实例同名，本项目已因此误杀生产守护两次，只能按精确 pid 或改名后的进程名清理。
 
 ## 最后编辑时间
 
-2026-11-23 21:50
+2026-11-23 23:05
