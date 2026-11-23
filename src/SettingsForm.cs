@@ -17,6 +17,13 @@
 //      unaffected (it stays at <out>\config.json or wherever --config points), so editing this field never moves it.
 //   3) 层数越大笔记越细；超过该层的文件并入上层目录的笔记。
 //      A larger depth means finer notes; files below the configured depth are folded into the note of the ancestor.
+//   4) 开机自启走 HKCU 的 Run 键，与 --install-autostart / --uninstall-autostart 完全同一套逻辑：
+//      打开窗口时只读判定初始状态，保存时按勾选调用安装或卸载；注册表读不出来时勾选框禁用并给出原因，
+//      绝不让整个设置窗口报错。失败一律弹提示，不做静默失败。
+//      Start with Windows uses the HKCU Run key through exactly the same logic as --install-autostart and
+//      --uninstall-autostart: the initial state is read (read only) when the window opens, and saving installs or
+//      removes the entry according to the tick box. When the registry cannot be read the box is disabled and the
+//      reason is shown; the settings window itself never fails. Every failure is reported, never swallowed.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -50,6 +57,15 @@ namespace FastDiskInfo
         private readonly Label _outRootLabel = new Label();
         private readonly Label _depthLabel = new Label();
         private readonly Label _outRootHint = new Label();
+
+        // ---- 开机自启 / start with Windows ----
+        // 勾选框与状态提示 / the tick box and the state hint
+        private readonly CheckBox _autoStartBox = new CheckBox();
+        private readonly Label _autoStartHint = new Label();
+        // 打开窗口时的自启状态快照（只读探测）/ the auto start snapshot taken when the window opens (read only)
+        private AutoStartStatus _autoStartState;
+        // 注册表是否可读：不可读时勾选框禁用 / whether the registry was readable, the box is disabled when it was not
+        private bool _autoStartUsable;
         // 完整路径提示：路径常常很长，文本框放不下，用 ToolTip 显示全文
         // the full path tooltip: a path is often longer than the box, so the whole text is shown in a tooltip
         private readonly ToolTip _toolTip = new ToolTip();
@@ -65,7 +81,7 @@ namespace FastDiskInfo
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = true;
-            ClientSize = new Size(700, 560);
+            ClientSize = new Size(700, 616);
             Font = new Font("Microsoft YaHei UI", 9F);
 
             _rows = TrayLogic.BuildRows(_cfg);
@@ -144,7 +160,7 @@ namespace FastDiskInfo
         {
             var panel = new Panel();
             panel.Dock = DockStyle.Bottom;
-            panel.Height = 96;
+            panel.Height = 150;
             panel.Padding = new Padding(0);
 
             // 第一行：索引输出目录 / first row: the index output root
@@ -191,6 +207,31 @@ namespace FastDiskInfo
             depthHint.ForeColor = Color.DimGray;
             depthHint.TextAlign = ContentAlignment.MiddleLeft;
 
+            // 第三行：开机自启 / third row: start with Windows
+            _autoStartState = AutoStartManager.Query();
+            _autoStartUsable = _autoStartState.Readable;
+
+            _autoStartBox.Text = "开机自启 / Start with Windows";
+            _autoStartBox.Location = new Point(8, 98);
+            _autoStartBox.Size = new Size(280, 24);
+            _autoStartBox.Checked = _autoStartUsable && _autoStartState.Installed;
+            _autoStartBox.Enabled = _autoStartUsable;
+
+            _autoStartHint.Location = new Point(112, 122);
+            _autoStartHint.Size = new Size(564, 20);
+            _autoStartHint.ForeColor = _autoStartUsable ? Color.DimGray : Color.Firebrick;
+            if (_autoStartUsable)
+            {
+                _autoStartHint.Text = "登录时自动启动 --daemon（写 HKCU 的 Run 键，不需要管理员权限）";
+            }
+            else
+            {
+                // 读不到注册表：勾选框禁用并说明原因，窗口其余部分照常可用
+                // the registry is unreadable: disable the box and say why, the rest of the window keeps working
+                _autoStartHint.Text = "无法读取注册表，开机自启设置不可用 / cannot read the registry: " + _autoStartState.Error;
+                _autoStartHint.Size = new Size(564, 28);
+            }
+
             panel.Controls.Add(_outRootLabel);
             panel.Controls.Add(_outRootBox);
             panel.Controls.Add(_browseButton);
@@ -198,6 +239,8 @@ namespace FastDiskInfo
             panel.Controls.Add(_depthLabel);
             panel.Controls.Add(_depthBox);
             panel.Controls.Add(depthHint);
+            panel.Controls.Add(_autoStartBox);
+            panel.Controls.Add(_autoStartHint);
             return panel;
         }
 
@@ -291,6 +334,36 @@ namespace FastDiskInfo
                     "FastDiskInfo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 _outRootBox.Focus();
                 return;
+            }
+
+            // 开机自启：勾选状态没变时也要走一遍，因为输出根可能变了，Run 值里的 --out 需要同步刷新。
+            // 两个入口本身都是幂等的（内容相同即不动、本来没装也不算错），失败时弹提示并保持窗口打开，绝不静默失败。
+            // start with Windows: the call is made even when the tick did not change, because the output root may have
+            // changed and the --out inside the Run value has to follow. Both entry points are idempotent (identical
+            // contents are a no-op and a missing entry is not an error), and a failure is reported with the window
+            // left open instead of being swallowed.
+            if (_autoStartUsable)
+            {
+                string effectiveRoot = outRoot.Length > 0 ? outRoot : ConfigStore.DefaultOutRoot;
+                string autoMessage = null;
+                bool autoOk;
+                if (_autoStartBox.Checked)
+                {
+                    string autoWritten = null;
+                    autoOk = AutoStartManager.Install(Application.ExecutablePath, effectiveRoot, out autoMessage, out autoWritten);
+                }
+                else
+                {
+                    autoOk = AutoStartManager.Uninstall(out autoMessage);
+                }
+                if (!autoOk)
+                {
+                    MessageBox.Show(this,
+                        "开机自启设置失败，配置未保存。\n" +
+                        "The start with Windows setting failed, the configuration was not saved.\n\n" + autoMessage,
+                        "FastDiskInfo", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
             }
 
             try
