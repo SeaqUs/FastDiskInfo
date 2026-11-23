@@ -27,7 +27,7 @@
 | 双引擎 | Everything 的 IPC 直查（最快，需要 Everything 正在运行）与系统 API 直枚举（零依赖），自动降级 |
 | Obsidian 友好 | 笔记之间用 `[[双链]]` 互连，`--verify-links` 可以机械校验每条链接是否解析得到 |
 | 三态降级规则 | 系统目录、回收站之类可以只出汇总（`summary`）或整段跳过（`skip`），规则文件可自行编辑 |
-| 开机自启 | exe 自己写 `HKCU` 的 Run 键，双击即可启停，不需要 `.ps1` / `.bat` / 快捷方式 |
+| 开机自启 | exe 自己写 `HKCU` 的 Run 键，即装即用、随时可撤，不需要安装脚本、快捷方式或提权 |
 
 ## 2. 五分钟快速开始
 
@@ -55,7 +55,7 @@ FastDiskInfo.exe --selftest
 
 开机自启由 exe 自己写注册表完成，写的是当前用户的
 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`，
-**不需要管理员权限**，也不需要任何 `.ps1` / `.bat` / 启动文件夹快捷方式。
+**不需要管理员权限**，也不需要安装脚本、批处理文件或启动文件夹快捷方式。
 
 ```powershell
 # 安装（可重复执行：内容没变就是空操作，内容不同则覆盖）
