@@ -19,3 +19,7 @@ index-out/
 
 # 隔离 worktree（另两个会话的 UI 开发目录）/ isolated worktrees for the UI sessions
 .wt/
+
+# 本机内部运维资料（不随开源发布）/ machine local operations material, never published
+_internal/
+
