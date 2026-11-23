@@ -295,14 +295,21 @@ namespace FastDiskInfo
             AddPrefix(rs, @"C:\$Recycle.Bin", RenderMode.Skip);
             AddPrefix(rs, @"C:\System Volume Information", RenderMode.Skip);
             AddPrefix(rs, @"C:\Recovery", RenderMode.Skip);
-            AddPrefix(rs, @"<home>\AppData", RenderMode.Summary);
-            AddPrefix(rs, @"<home>\AppData\Local\Temp", RenderMode.Skip);
-            AddPrefix(rs, @"<home>\Documents", RenderMode.Full);
-            AddPrefix(rs, @"<home>\Desktop", RenderMode.Full);
-            AddPrefix(rs, @"<home>\Downloads", RenderMode.Full);
-            AddPrefix(rs, @"<home>\Pictures", RenderMode.Full);
-            AddPrefix(rs, @"<home>\Videos", RenderMode.Full);
-            AddPrefix(rs, @"<home>\Music", RenderMode.Full);
+            // 用户目录一律用运行时的当前用户目录拼出来，绝不写死某个用户名：
+            // 开源版的规则必须对任何账号都成立，写死用户名等于对别人完全失效。
+            // the user directories are built from the current user profile at runtime and never hard code a user name:
+            // the open source rules must hold for any account, and a hard coded name would simply not match for anyone else.
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrEmpty(profile)) profile = @"C:\Users\Public";
+
+            AddPrefix(rs, Path.Combine(profile, "AppData"), RenderMode.Summary);
+            AddPrefix(rs, Path.Combine(profile, @"AppData\Local\Temp"), RenderMode.Skip);
+            AddPrefix(rs, Path.Combine(profile, "Documents"), RenderMode.Full);
+            AddPrefix(rs, Path.Combine(profile, "Desktop"), RenderMode.Full);
+            AddPrefix(rs, Path.Combine(profile, "Downloads"), RenderMode.Full);
+            AddPrefix(rs, Path.Combine(profile, "Pictures"), RenderMode.Full);
+            AddPrefix(rs, Path.Combine(profile, "Videos"), RenderMode.Full);
+            AddPrefix(rs, Path.Combine(profile, "Music"), RenderMode.Full);
 
             string[] dirnames = new string[]
             {

@@ -1982,10 +1982,132 @@ namespace FastDiskInfo
                 }
             }
 
+            // [RULES] 规则占位符展开与 rules.default.json 的可解析性
+            // [RULES] placeholder expansion and the parseability of rules.default.json
+            // 只测纯解析与判定，不扫描任何真实目录 / only parsing and evaluation are exercised, no real directory is scanned
+            Console.WriteLine("[RULES]");
+            {
+                int ruleProblems = 0;
+                string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+                // 1) %USERPROFILE% 必须展开成当前用户目录，结果里不能再有百分号，也不能等于字面量
+                //    the percent form must expand to the current user profile, keep no percent sign and differ from the
+                //    literal text
+                string expanded = RuleSet.ExpandTokens("%USERPROFILE%\\Documents");
+                string expectedDocs = Path.Combine(profile, "Documents");
+                bool rule1 = expanded.Length > 0 &&
+                             expanded.IndexOf('%') < 0 &&
+                             !string.Equals(expanded, "%USERPROFILE%\\Documents", StringComparison.OrdinalIgnoreCase) &&
+                             string.Equals(expanded, expectedDocs, StringComparison.OrdinalIgnoreCase);
+                Console.WriteLine("  expand-percent  -> " + rule1 + (rule1 ? " OK" : " FAIL actual='" + expanded + "' expected='" + expectedDocs + "'"));
+                if (!rule1) ruleProblems++;
+
+                // 2) 花括号写法 ${USERPROFILE} 也要展开 / the braced form must expand too
+                string braced = RuleSet.ExpandTokens("${USERPROFILE}\\Music");
+                bool rule2 = braced.IndexOf('%') < 0 &&
+                             string.Equals(braced, Path.Combine(profile, "Music"), StringComparison.OrdinalIgnoreCase);
+                Console.WriteLine("  expand-braced   -> " + rule2 + (rule2 ? " OK" : " FAIL actual='" + braced + "'"));
+                if (!rule2) ruleProblems++;
+
+                // 3) 内联 JSON：占位必须在解析期就展开，判定用的是真实路径；别的目录不得被误命中
+                //    inline JSON: the placeholder must be expanded at parse time and the decision must use the real path;
+                //    an unrelated directory must not match
+                string inline = "{ \"defaultMode\": \"full\", \"rules\": [ { \"match\": \"prefix\", " +
+                                "\"value\": \"%USERPROFILE%\\\\AppData\", \"mode\": \"summary\" } ] }";
+                RuleSet inlineRules = RuleSet.Parse(inline);
+                bool inlineExpanded = inlineRules.Matchers.Count == 1 &&
+                                      inlineRules.Matchers[0].Value.IndexOf('%') < 0 &&
+                                      string.Equals(inlineRules.Matchers[0].Value, Path.Combine(profile, "AppData"), StringComparison.OrdinalIgnoreCase);
+                RuleSet.Decision appDataDecision = inlineRules.Evaluate(Path.Combine(profile, "AppData"), "AppData");
+                RuleSet.Decision otherDecision = inlineRules.Evaluate(Path.Combine(profile, "Documents"), "Documents");
+                bool rule3 = inlineExpanded && appDataDecision.Mode == RenderMode.Summary && otherDecision.Mode == RenderMode.Full;
+                Console.WriteLine("  parse-inline    -> " + rule3 + " expanded=" + inlineExpanded +
+                                  " appdata=" + RuleSet.ModeName(appDataDecision.Mode) +
+                                  " other=" + RuleSet.ModeName(otherDecision.Mode) + (rule3 ? " OK" : " FAIL"));
+                if (!rule3) ruleProblems++;
+
+                // 4) 仓库里的 rules.default.json：必须能被解析，且解析后不留任何未展开的占位
+                //    the rules.default.json in the repository must parse and must leave no unexpanded placeholder behind
+                string repoRules = FindRepoRulesFile();
+                if (repoRules == null)
+                {
+                    Console.WriteLine("  rules-default   -> SKIP 未找到 rules.default.json（只跑了内联用例）");
+                    Console.WriteLine("                     rules.default.json not found, inline cases only");
+                }
+                else
+                {
+                    RuleSet fileRules = RuleSet.Parse(File.ReadAllText(repoRules, new UTF8Encoding(false)));
+                    bool anyPercent = false;
+                    bool hasUserProfileRule = false;
+                    foreach (Matcher m in fileRules.Matchers)
+                    {
+                        if (m.Value != null && m.Value.IndexOf('%') >= 0) anyPercent = true;
+                        if (m.Kind == "prefix" &&
+                            string.Equals(m.Value, Path.Combine(profile, "AppData"), StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasUserProfileRule = true;
+                        }
+                    }
+                    RenderMode appDataMode = fileRules.Evaluate(Path.Combine(profile, "AppData"), "AppData").Mode;
+                    // Temp 这一层会同时命中 dirname 黑名单（temp/summary，特异性最高），因此用它的子目录来验证 skip 前缀，
+                    // 否则测到的是 dirname 规则而不是我们要验的那条占位规则。
+                    // the Temp level also hits the dirname blacklist (temp/summary, the most specific kind), so the skip
+                    // prefix is verified through one of its subdirectories; otherwise the assertion would really be testing
+                    // the dirname rule instead of the placeholder rule under test
+                    RenderMode tempMode = fileRules.Evaluate(Path.Combine(profile, @"AppData\Local\Temp\EasyTune"), "EasyTune").Mode;
+                    bool rule4 = fileRules.Matchers.Count > 0 &&
+                                 !anyPercent &&
+                                 hasUserProfileRule &&
+                                 appDataMode == RenderMode.Summary &&
+                                 tempMode == RenderMode.Skip;
+                    Console.WriteLine("  rules-default   -> " + rule4 + " file=" + Path.GetFileName(repoRules) +
+                                      " matchers=" + fileRules.Matchers.Count +
+                                      " unexpanded-percent=" + anyPercent +
+                                      " userprofile-rule=" + hasUserProfileRule +
+                                      " appdata=" + RuleSet.ModeName(appDataMode) +
+                                      " temp=" + RuleSet.ModeName(tempMode) + (rule4 ? " OK" : " FAIL"));
+                    if (!rule4) ruleProblems++;
+                }
+
+                if (ruleProblems > 0)
+                {
+                    Console.WriteLine("  RULES problems=" + ruleProblems);
+                    problems += ruleProblems;
+                }
+            }
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
             return problems == 0 ? 0 : 1;
+        }
+
+        // 自检用：在 exe 目录、其上一级与当前目录里找 rules.default.json
+        // self test helper: look for rules.default.json beside the exe, one level up and in the current directory
+        private static string FindRepoRulesFile()
+        {
+            var candidates = new List<string>();
+            try
+            {
+                string exeDir = Path.GetDirectoryName(CurrentExePath());
+                if (!string.IsNullOrEmpty(exeDir))
+                {
+                    candidates.Add(Path.Combine(exeDir, "rules.default.json"));
+                    string up1 = Path.GetDirectoryName(exeDir);
+                    if (!string.IsNullOrEmpty(up1)) candidates.Add(Path.Combine(up1, "rules.default.json"));
+                }
+            }
+            catch { }
+
+            try { candidates.Add(Path.Combine(Directory.GetCurrentDirectory(), "rules.default.json")); }
+            catch { }
+
+            foreach (string candidate in candidates)
+            {
+                try { if (File.Exists(candidate)) return candidate; }
+                catch { }
+            }
+            return null;
         }
 
         // 颜色文本：RGB(r,g,b) 加 alpha，便于自检输出逐项核对 / colour text with RGB plus alpha, easy to verify in the output
