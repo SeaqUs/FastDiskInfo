@@ -1,173 +1,333 @@
 # FastDiskInfo
 
-存储设备快照索引器 / Storage device snapshot indexer
+> 把本机每一块磁盘的完整目录树，变成一份可以直接在 Obsidian 里翻的 Markdown 笔记库。
 
-每次有新存储设备接入（含网盘）时，为该设备建立「快照式索引」——只含**文件大小、建立日期、名称、格式**，**不含文件内容**——输出为 Markdown（每盘一篇总索引 + 按目录分层的笔记），并生成 Obsidian 双链，可在 Obsidian 中直接形成关系图。
+一句话定位：**本机磁盘全量索引 -> Markdown 笔记**，供 Obsidian 等 Markdown 工具检索、双链跳转与关系图。
 
-Every time a storage device is attached (including network drives), FastDiskInfo builds a snapshot index containing only **size / creation date / name / format** — never file contents — and writes it as Markdown (one master index per volume plus per-directory notes) with Obsidian wiki links so the vault forms a graph.
+索引只记录**文件大小、建立日期、名称、格式**这类元数据，**从不读取、也从不写入任何文件内容**。
+
+- 平台：Windows x64（只依赖系统自带的 .NET Framework 4.0 或更高版本）
+- 形态：**单个 exe，零外部依赖**，拷过去双击就能用
+- 许可：MIT（见 [LICENSE](LICENSE)）
+- 版本：0.1.0
 
 ---
 
-## 1. 构建 / Build
+## 1. 特性
 
-本机无 .NET SDK，只用 Framework 自带的 `csc.exe`，零第三方依赖（除框架自带 `System.Management.dll` 用于 WMI）。
-There is no .NET SDK on the machine; the build uses the bundled `csc.exe` with zero third-party dependencies (only the framework's own `System.Management.dll` for WMI).
+| 特性 | 说明 |
+|---|---|
+| 单 exe 零依赖 | 一个 `FastDiskInfo.exe` 走遍天下：不装运行库、不写系统目录、不需要管理员权限、不需要任何安装脚本 |
+| 增量扫描 | 每个目录都记录扫描状态，已经扫过的目录不再重复枚举，中断后下次接着扫 |
+| 常驻盘配置 | 勾选哪几块盘需要长期跟踪，只有它们参与定期刷新；没勾的盘仍然会在插入时按指纹判断要不要扫 |
+| 层数可配 | 笔记细化到第几层目录可以调（`--depth 1..5`），更深的目录折叠进上层笔记 |
+| 三态托盘 | 托盘图标三种状态：未配置常驻盘（警示）/ 空闲（青）/ 正在扫描（琥珀），悬停显示当前状态 |
+| WMI 卷事件 | 监听卷的到达与移除：插盘自动识别并扫描，拔盘自动收尾；WMI 不可用时自动退回轮询 |
+| 断点续扫 | 扫描状态写在 `<out>\_state`，进程被杀、机器重启之后可以用 `--resume` 续上 |
+| 双引擎 | Everything 的 IPC 直查（最快，需要 Everything 正在运行）与系统 API 直枚举（零依赖），自动降级 |
+| Obsidian 友好 | 笔记之间用 `[[双链]]` 互连，`--verify-links` 可以机械校验每条链接是否解析得到 |
+| 三态降级规则 | 系统目录、回收站之类可以只出汇总（`summary`）或整段跳过（`skip`），规则文件可自行编辑 |
+| 开机自启 | exe 自己写 `HKCU` 的 Run 键，双击即可启停，不需要 `.ps1` / `.bat` / 快捷方式 |
+
+## 2. 五分钟快速开始
+
+1. **下载**：拿到 `FastDiskInfo.exe`（Release 页面的产物，或按第 9 节自行编译）。
+2. **放到一个固定目录**，例如 `C:\FastDiskInfo\FastDiskInfo.exe`。放好之后不要再随手挪动——索引状态、日志、开机自启项都以这个路径为基准。
+3. **双击运行**。第一次运行会走一遍向导，列出当前可见的磁盘，勾选你要长期跟踪的盘（例如系统盘），其余不勾、直接确认。
+4. 扫描完成后索引就在 `<out>` 目录下（默认 `C:\FastDiskInfo`）。用 Obsidian 把 `<out>` 打开为仓库，从 `_全部存储设备.md` 开始翻。
+
+只想先看看它扫得对不对，可以只扫单盘、不常驻：
 
 ```powershell
-$src = "<projects-root>\FastDiskInfo\src"
-$bin = "<projects-root>\FastDiskInfo\bin"
-# 用通配收集源文件，避免手工清单与代码漂移（R2-11 教训：曾漏掉 ScanLock.cs 导致照抄必失败）
-# glob the sources so the list can never drift from the code again (R2-11: a missing ScanLock.cs broke the build)
-$files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
-& "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" `
-    /nologo /platform:x64 /optimize+ /warn:4 /target:exe /r:System.Management.dll `
-    /out:"$bin\FastDiskInfo.exe" $files
+FastDiskInfo.exe --once C: --out D:\FastDiskIndex
 ```
 
-预期输出：`0 警告 0 错误`，产物 `bin\FastDiskInfo.exe`。
+环境自检（不碰任何真实数据，只验证运行环境与内部用例，全绿退出码 0）：
 
----
+```powershell
+FastDiskInfo.exe --selftest
+```
 
-## 2. 运行参数 / Command line
+## 3. 开机自启（像其他软件那样，不需要任何脚本）
 
-| 参数 | 说明 |
-| --- | --- |
-| `--version` | 显示版本 |
-| `--help` | 显示帮助 |
-| `--selftest [--full-count --drive C: --max-pages N]` | 环境自检；`--full-count` 会整卷翻页校验计数。**不带 `--out` 时会自动改用临时输出根**（`%LOCALAPPDATA%\FastDiskInfo\selftest`，不可写则退到 `%TEMP%\FastDiskInfo\selftest`）并在 `[OUT]` 行打印实际路径，因此裸跑也能通过 |
-| `--once <盘符>` | 单次扫描后退出（扫描完自动渲染 Markdown） |
-| `--daemon` | 常驻守护：启动扫一次 + 新设备接入扫描 |
-| `--render <盘符>` | 用已有清单重新渲染 Markdown |
-| `--verify-links` | 机械校验所有 Obsidian 双链可解析 |
-| `--out <目录>` | 输出根目录，默认 `C:\FastDiskInfo` |
-| `--engine auto\|everything\|direct` | 引擎策略；`auto` 会先探测 Everything 能否索引该卷 |
-| `--page <N>` | Everything 每页条数，默认 8000（实测安全区间 4000-16000） |
-| `--timeout <毫秒>` | 单次 Everything 查询超时，默认 15000 |
-| `--subtree <相对路径>` | 只扫盘内某棵子树 |
-| `--resume` | 续跑上次未完成的直枚举扫描 |
-| `--flush-dirs <N>` / `--flush-secs <N>` | 断点落盘策略，默认 500 目录 / 10 秒 |
-| `--progress-secs <N>` | 进度输出间隔，默认 5 |
-| `--no-inventory` / `--no-render` | 不写清单 / 扫描后不渲染 |
-| `--rules <文件>` | 指定三态规则文件 |
-| `--include <盘符,...>` | 守护只管理指定卷 |
-| `--max-age-hours <N>` | **常驻盘**的定期刷新阈值（小时），`0`=禁用（默认）；网络盘不受影响，仍走 `--network-rescan-hours` |
-| `--config [路径]` | 常驻盘配置文件，默认 `<out>\\config.json`；**不带参数值**时只打印当前配置并退出（只读，不做交互编辑） |
-| `--poll-secs` / `--heartbeat-secs` / `--debounce-secs` | 守护轮询、心跳、去抖，默认 15 / 10 / 60 秒 |
-| `--startup-delay <N>` / `--no-startup-scan` / `--no-wmi` | 守护启动行为 |
-| `--child` | 由守护拉起的子进程（内部使用） |
-| `--fingerprint <值>` | 卷指纹（守护传入） |
-| `--slow-ms <N>` / `--max-entries <N>` | 测试钩子（放慢扫描 / 条目上限） |
-| `--simulate-arrival <盘符> --simulate-delay <N>` | **测试钩子**：向真实的到达处理函数投递伪造事件 |
+开机自启由 exe 自己写注册表完成，写的是当前用户的
+`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`，
+**不需要管理员权限**，也不需要任何 `.ps1` / `.bat` / 启动文件夹快捷方式。
 
----
+```powershell
+# 安装（可重复执行：内容没变就是空操作，内容不同则覆盖）
+FastDiskInfo.exe --install-autostart
 
-## 3. 输出结构 / Output layout
+# 查看当前状态（只读，不改任何东西）
+FastDiskInfo.exe --autostart-status
+
+# 取消
+FastDiskInfo.exe --uninstall-autostart
+```
+
+也可以完全不碰命令行：右键托盘图标 -> **设置常驻盘…** -> 勾选 **「开机自启 / Start with Windows」** -> 保存。
+
+安装后写入的注册表值形如：
+
+```
+值名：FastDiskInfo
+值数据："C:\FastDiskInfo\FastDiskInfo.exe" --daemon --out "C:\FastDiskInfo"
+```
+
+其中 `--out` 用**当前实际生效的输出根**（命令行显式给的值 > `config.json` 里的 `outRoot` > 内置默认 `C:\FastDiskInfo`），
+因此索引目录换过位置时，重新执行一次 `--install-autostart` 就会把 Run 值同步刷新。
+
+想临时关掉但保留配置：打开**任务管理器 -> 启动**页，把 `FastDiskInfo` 这一项禁用即可；想彻底去掉就执行 `--uninstall-autostart`。
+
+## 4. 命令行参数
+
+参数顺序无关，模式和选项可以混着给。
+
+### 4.1 运行模式（通常只给一个）
+
+| 参数 | 作用 |
+|---|---|
+| `--help` / `-h` | 显示帮助 |
+| `--version` / `-v` | 显示版本 |
+| `--selftest` | 环境自检与内部用例，全绿退出码 0；不带 `--out` 时自动改用可写的临时输出根 |
+| `--once <盘符>` | 扫一遍这块盘，渲染完就退出 |
+| `--daemon` | 常驻守护：启动扫一次 + 监听卷事件 + 按时刷新常驻盘 |
+| `--tray` | 托盘图标 + 设置窗口（常驻盘 / 索引目录 / 层数 / 开机自启） |
+| `--render <盘符>` | 不重新扫描，只用已有清单重新渲染 Markdown |
+| `--verify-links` | 机械校验所有 Obsidian 双链，报出解析不到的目标 |
+| `--config [路径]` | 不带值：只读打印当前配置并退出；带值：使用指定的配置文件 |
+| `--config-wizard` | 交互式勾选常驻盘（需要交互式控制台；首次运行不预勾任何盘） |
+| `--install-autostart` | 安装开机自启（写 HKCU 的 Run 键，幂等） |
+| `--uninstall-autostart` | 取消开机自启（本来没装也返回 0，不算错误） |
+| `--autostart-status` | 只读打印：是否已安装、值数据、指向的 exe 当前是否存在 |
+
+### 4.2 常用选项
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--out <目录>` | `C:\FastDiskInfo` | 输出根目录：索引、`config.json`、`_state`、`_logs` 都在它下面 |
+| `--depth <N>` | `5` | 笔记层数 `1..5`；真实深度大于 N 的目录不单独建笔记，文件并入上层笔记 |
+| `--max-age-hours <N>` | `0`（禁用） | **固定盘 / 可移动盘**的定期刷新阈值（小时）；网络盘不受它影响 |
+| `--network-rescan-hours <N>` | `6` | 网络卷自动复查阈值（小时），`0` 表示不自动复查 |
+| `--network-debounce-secs <N>` | `600` | 网络卷事件的去抖时间 |
+| `--engine auto\|everything\|direct` | `auto` | 扫描引擎；`auto` 会先探测 Everything 能否索引该卷，不能就落直枚举 |
+| `--page <条数>` | `8000` | Everything 每页条数（实测安全区间 4000-16000，再大会超时） |
+| `--timeout <毫秒>` | `15000` | 单次查询超时 |
+| `--rules <文件>` | 内置默认规则 | 三态降级规则文件（`full` / `summary` / `skip`） |
+| `--no-render` | 否 | 扫描后不渲染 |
+| `--force-render` | 否 | 清单被判为不可信时也强制渲染（人工确认后才该用） |
+| `--resume` | 否 | 续跑上一次未完成的直枚举 |
+| `--subtree <相对路径>` | 空（整盘） | 只扫盘内某个子树；必须相对盘根，绝对路径会被拒绝 |
+| `--include <C:,D:>` | 空 | 守护只管理列出的卷 |
+| `--no-inventory` | 否 | 不写清单文件 |
+| `--flush-dirs <N>` / `--flush-secs <N>` | `500` / `10` | 每 N 个目录或每 N 秒把进度落盘一次 |
+| `--progress-secs <N>` | `5` | 进度输出间隔 |
+| `--poll-secs <N>` / `--heartbeat-secs <N>` | `15` / `10` | 守护轮询与心跳间隔 |
+| `--debounce-secs <N>` | `60` | 常规卷事件的去抖时间 |
+| `--startup-delay <N>` | `20` | 守护启动后延迟多久开始首次扫描（秒） |
+| `--no-startup-scan` | 否 | 守护启动时不扫描，只等卷事件 |
+| `--no-wmi` | 否 | 关闭 WMI 卷事件监听（退回纯轮询） |
+| `--offpeak-only` | 否 | 预留开关，当前不改变行为 |
+
+### 4.3 内部与测试开关（正常使用不需要）
+
+`--child`（守护拉起的子进程）、`--fingerprint <值>`（守护传入的卷指纹）、
+`--full-count [--drive C:]`、`--max-pages <N>`、`--max-entries <N>`、`--slow-ms <N>`、`--child-stuck-seconds <N>`、
+`--simulate-arrival <盘符>`、`--simulate-wmi-arrival <盘符>`、`--simulate-removal <盘符>`、`--simulate-delay <N>`、
+`--no-phantom-filter`、`--fake-serial <值>`、`--fake-label <值>`、`--legacy-tag`、`--export-tray-icons <目录>`。
+
+这些是给自己验红绿、构造故障用的钩子，生产环境不要使用。
+
+## 5. 配置文件 `config.json`
+
+位置：`<out>\config.json`。用 `--config <路径>` 可以指到别处；**配置文件的存放位置不受它内部 `outRoot` 影响**，
+所以改 `outRoot` 不会把配置本身搬走（避免「改了一处下次就找不到自己的配置」）。
+
+```json
+{
+  "version": 1,
+  "outRoot": "C:\\FastDiskInfo",
+  "indexDepth": 5,
+  "persistentVolumes": [
+    {
+      "serial": "12345678",
+      "label": "OS",
+      "letter": "C:",
+      "driveType": "Fixed",
+      "addedAt": "2026-11-22T09:43:00Z"
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `version` | 整数 | `1` | 配置结构版本 |
+| `outRoot` | 字符串 | 空（= 内置默认 `C:\FastDiskInfo`） | 索引输出根。留空表示用默认值；优先级：命令行 `--out` > 本字段 > 内置默认 |
+| `indexDepth` | 整数 | `5` | 笔记层数，取值 `1..5`，越界会被夹到范围内；命令行 `--depth` 优先 |
+| `persistentVolumes[]` | 数组 | 空 | 常驻盘列表，每一项代表一块被长期跟踪的卷 |
+| `persistentVolumes[].serial` | 字符串 | — | 8 位十六进制卷序列号，**卷的身份主键**：盘符变了也认得出来 |
+| `persistentVolumes[].label` | 字符串 | — | 卷标，只用于生成可读的目录名与显示 |
+| `persistentVolumes[].letter` | 字符串 | — | 记录时的盘符，仅作参考，每次都会重新解析 |
+| `persistentVolumes[].driveType` | 字符串 | — | 卷类型：`Fixed` / `Removable` / `Network` 等 |
+| `persistentVolumes[].addedAt` | 字符串 | — | 加入时间（ISO 8601，UTC） |
+
+首次运行（配置文件不存在）时：交互环境只提示用 `--config` / 托盘设置去配置，不自动创建；
+非交互环境（守护后台）会写一份空配置并继续运行。**配置文件被手工改坏也不会导致程序起不来**：
+解析失败只记一条 ERROR，并按空配置继续。
+
+## 6. 索引产物结构
+
+输出根 `<out>` 下大致是这样：
 
 ```
 <out>\
-├── _全部存储设备.md                 全局入口（多卷合并）
-├── _state\                          扫描状态、断点队列、清单、心跳（非笔记）
-│   ├── <盘符>_<serial8>.state.json   扫描状态 + 卷指纹 + 结构版本/收尾时间（如 E_6E8BB28F.state.json）
-│   ├── <盘符>_<serial8>.queue.jsonl  断点队列（push/done 追加日志）
-│   ├── <盘符>_<serial8>.inventory.jsonl  条目清单（渲染输入）
-│   ├── <盘符>_<serial8>.notes.json   本工具写过的笔记清单（清理与自检的唯一依据）
-│   └── fastdiskinfo-heartbeat.json   守护心跳
-├── _logs\                            按天滚动的日志（保留 14 天）
-└── <盘符>_<卷标或文件系统>_<serial8>\   卷目录（如 C_OS_A1B2C3D4 / F_exFAT_6E8BB28F）
-    ├── <卷标识>_index.md             该盘总索引：概要 / 根文件 / 第一层 / 映射表 / 降级清单
-    ├── <卷标识>_L1_<slug>.md         第 1 层目录笔记
-    ├── <卷标识>_L2_<slug>.md … _L5_<slug>.md  第 2-5 层
+├── config.json                        配置
+├── _全部存储设备.md                    全局入口（一份），链到每块盘的总索引
+├── _state\                            扫描状态（不是笔记）
+│   ├── <盘符>_<serial8>.state.json     扫描状态 + 卷指纹 + 结构版本 / 收尾时间
+│   ├── <盘符>_<serial8>.queue.jsonl    断点队列（push / done 追加日志）
+│   ├── <盘符>_<serial8>.inventory.jsonl 条目清单（渲染输入）
+│   ├── <盘符>_<serial8>.notes.json     本工具写过的笔记清单（清理与自检的唯一依据）
+│   └── fastdiskinfo-heartbeat.json    守护心跳（托盘与外部靠它判断是否在跑）
+├── _logs\                             按天滚动的日志（保留 14 天）
+└── <盘符_卷标_serial8>\                卷目录，例如 C_OS_12345678
+    ├── <卷标识>_index.md              该盘总索引：概要 / 根文件 / 第一层 / 映射表 / 降级清单
+    ├── <卷标识>_L1_<slug>.md          第 1 层目录笔记
+    ├── <卷标识>_L2_<slug>.md …         第 2-5 层
     └── （第 6 层及更深不建笔记，全部收进第 5 层笔记的「深层」段落）
 ```
 
-**空盘与已知保护目录**：全新空 NTFS 卷根下只有 Windows 自建的 `System Volume Information`（以及 `.BIN`、`found.000`），遍历它们必然拒绝访问。这类目录按名字精确识别后**只记跳过、不计枚举错误**（状态文件里的 `systemSkippedDirs`），且错误率规则要求目录样本 ≥ 20 才启用，因此空盘会正常判为完成并建出索引。其他任何拒绝访问仍严格计入 `errorDirs`，不会掩盖真实权限问题。
+要点：
 
-**常驻盘配置（config.json）**：程序只对用户**显式勾选**的常驻盘做定期刷新；配置文件默认 `<out>\\config.json`，结构为 `{ "version": 1, "persistentVolumes": [ { "serial": "12345678", "label": "OS", "letter": "C:", "driveType": "Fixed", "addedAt": "...Z" } ] }`，身份主键是 8 位十六进制卷序列号。**首次运行**（文件不存在）时：交互环境只提示用 `--config` 配置、不自动创建；非交互环境（守护后台）写一份空配置并继续运行。**未勾选的盘保持原行为**（插入到达 → 指纹比对 → 决定是否扫），只是不参与定期刷新。配置文件损坏不会导致启动失败：只记 ERROR 并按空配置继续。查看当前配置用 `--config`（只读打印）。
+- **卷目录名带卷序列号**：同一块盘换盘符也还是同一个目录，历史索引不会因为盘符变动而分裂；同一个读卡器先后插两张卡也不会互相覆盖（取不到序列号时退化为 `na` 并写 WARN，不会静默退回旧命名）。
+- **折叠规则**：只有 `full` 状态、且真实深度落在 `1..--depth` 的目录才有自己的笔记；更深的目录与文件全部写进第 N 层那篇笔记的「深层」段落。层数给 1 就是「每盘一篇总索引 + 第一层目录各一篇」。
+- **双链四向**：总索引 -> 各层笔记；父笔记 -> 子笔记；子笔记顶部 `上级：[[父]]`；每个文件条目标注 `归属 [[所在笔记]]`。笔记名会清洗掉 `[ ] # | ^ : * ? " < > \ /` 等字符、截断 40 字符、重名补 4 位稳定哈希。
+- **三态降级**：`full` 逐条列文件（默认）；`summary` 只出文件数 / 总体积 / 子目录数，不列文件名（适合系统目录）；`skip` 只记一行「已跳过」。规则里 `prefix` 按目录路径前缀匹配、`dirname` 按目录名精确匹配，支持 `except` 例外与 `%USERPROFILE%` 展开。**铁律：只匹配目录，绝不匹配文件名**，也绝不用「全路径 contains」判定——`Desktop\tmp.txt` 必须正常列出，只有 `Desktop\tmp\` 目录才降级。
+- 规则载入顺序：`--rules <文件>` -> exe 同目录 `rules.json` -> exe 同目录 `rules.default.json` -> 环境变量 `FASTDISKINFO_RULES` -> 内置默认。
+- `*.stale-<时间戳>\` 是命名方案或指纹变旧之后留下的旧目录，确认没用了可以直接删。
+- 用 Obsidian 把 `<out>` 直接打开为仓库即可，`.obsidian` 会自己生成。
 
-**卷指纹与网盘就绪**：卷指纹是 `v2|类型|卷标|文件系统|总容量|序列号`。网络盘未就绪时总容量会读成 0，因此比较指纹时**任一侧容量为 0 就视为未知、不参与比较**，其余字段仍必须一致（两侧都非 0 且不同仍判换了盘）。这条避免了「未就绪时存 0、就绪后容量不同」导致每次重启白扫 1.4 TB。
+## 7. 常见问题
 
-**卷标识带卷序列号（命名方案 A）**：同一个读卡器先后插入两块 exFAT 卡时，只按「盘符 + 卷标」命名会让两块卡都叫 `E_exFAT`、第二块直接覆盖第一块。因此卷目录名、笔记前缀、状态文件/清单/断点队列文件名一律带上 8 位十六进制卷序列号（`GetVolumeInformationW` 的 `dwVolumeSerialNumber`，格式化时生成、跨插拔稳定）。取不到序列号时退化为 `na` 并写 WARN 日志，不会静默退回旧命名。
+**第一次扫描很慢？**
+正常。第一次是全量枚举，之后交给增量与定期刷新。参考速率：本地 NTFS 约 3500-4200 条/秒（Everything 引擎），网盘等网络卷受目录往返延迟限制约 140 条/秒；系统盘首次全量实测约 29 分钟（238 万条）。想先试试手感就 `--once D: --out <临时目录>` 扫一块小盘，或者用 `--subtree` 只扫一个子目录。
 
-- 五层规则：第 1-5 层各一篇笔记；第 5 层笔记收纳**自身与全部更深子孙**。
-- 双链四向：总索引 → 各层笔记；父笔记 → 子笔记；子笔记顶部 `上级：[[父]]`；每个文件条目 `归属 [[所在笔记]]`。
-- 笔记名清洗：`[ ] # | ^ : * ? " < > \ /` 与控制字符 → `_`，截断 40 字符，重名追加 4 位稳定哈希，最终形态 `<卷标识>_L<层>_<清洗名>`。
-- 每篇笔记写「原始路径」，总索引给完整映射表，便于对回真实路径。
+**网络盘为什么不自动复查？**
+网络盘的可达性与内容变化既慢又不可靠，频繁探测会把共享盘拖垮。所以默认 `--network-rescan-hours 6`（小时级），而且完全被动：等卷事件或到点才动。设为 `0` 就彻底不自动复查。
 
----
+**`--max-age-hours` 到底管什么？**
+管**固定盘和可移动盘的定期刷新**：索引超过 N 小时就重扫一遍，`0` 表示不按时间刷新（默认）。它**不影响网络盘**（网络盘看 `--network-rescan-hours`），也不影响插拔事件触发的即时扫描。
 
-## 4. 三态规则 / Three-state rules
+**索引到底在哪？**
+在 `<out>` 下，默认 `C:\FastDiskInfo`。不确定当前生效值就查两处：`FastDiskInfo.exe --config`（只读打印当前配置）或托盘设置窗口里的「索引输出目录」。
 
-默认 `rules.default.json`（载入顺序：`--rules <文件>` → exe 同目录 `rules.json` → exe 同目录 `rules.default.json` → 环境变量 `FASTDISKINFO_RULES` → 内置默认）：
+**内容改了为什么索引没变？**
+索引是**快照**：卷内文件变化不会自动触发重扫。要么删掉 `_state\<盘符>_<serial8>.state.json` 让它重扫，要么设一个 `--max-age-hours` 让常驻盘按时刷新，要么换 `--out` 重扫。
 
-- `FULL`：逐条列举文件（名称/大小/建立日期/格式）——**默认模式**。
-- `SUMMARY`：只出汇总（文件数、总体积、子目录数），不列文件名。
-- `SKIP`：只记一行「已跳过」。
+**能扫 Linux / macOS 的盘吗？**
+只能读 Windows 能挂载、有盘符且能枚举的卷。ext4 之类 Windows 不认的文件系统读不了。
 
-匹配支持 `prefix`（目录路径前缀，必须在分隔符边界上）与 `dirname`（目录名精确匹配），支持 `except` 例外、`%USERPROFILE%` 占位展开。
+**会不会把整盘文件名都塞进笔记、把 Obsidian 撑爆？**
+用 `--depth` 控制笔记数量，用三态规则把系统目录降级成汇总或跳过。默认规则已经处理了 `Windows`、`Program Files`、`ProgramData`、回收站、卷影类目录。
 
-**铁律**：黑名单**只匹配目录**，绝不匹配文件名，也绝不用「全路径 contains」判定——`Desktop\tmp.txt` 必须正常列出，只有 `Desktop\tmp\` 目录才会降级。
+**怎么彻底卸载？**
+四步：① `FastDiskInfo.exe --uninstall-autostart`（或在任务管理器「启动」页禁用那一项）；② 托盘图标 -> 退出，确认进程不再运行；③ 删掉输出目录（索引 + 配置 + 日志都在里面）；④ 删掉 exe 本身。程序不装服务、不写系统目录、不留注册表垃圾。
 
----
+## 8. 已知限制
 
-## 5. 扫描引擎 / Scan engines
+- 索引是快照式：卷内容变化需要靠定期刷新或手动重扫来更新。
+- WMI 卷事件在受限令牌下可能被拒绝，此时自动退回 15 秒轮询。
+- 大卷渲染会把整棵清单读进内存，内存峰值随条目数增长。
+- 没有 `--force` 强制重扫开关（删 `_state\<卷>.state.json` 等效）。
+- 子进程失败后没有退避与并发上限。
+- 输出根需要部署身份可写；盘根不可写时用 `--out` 指到别的可写目录。
 
-1. **Everything 引擎**：通过 `WM_COPYDATA + EVERYTHING_IPC_COPYDATA_QUERY2W(=18)` 直接查询本机 Everything 1.5 的索引——**不加载 SDK DLL、不使用命名管道**，零外部依赖。
-2. **直枚举引擎**：`FindFirstFileExW` + `FindExInfoBasic` + `LARGE_FETCH`，只读目录项元数据，从不打开文件。用于未被 Everything 索引的卷（如 CloudDrive 挂载的网盘）。
-3. 降级链：Everything 未运行 / 数据库未加载 / 该卷 `totitems=0` / 查询超时 → 自动落直枚举并在日志标注原因。
+## 9. 开发
 
-实测速率参考：本地 NTFS 约 3500-4200 条/秒；CloudFS 网盘约 140 条/秒（瓶颈是网盘目录往返延迟）。
+### 9.1 编译
 
----
-
-## 6. 已知限制 / Known limitations
-
-详见 `DESIGN.md` 第十八节。要点：
-
-- WMI `Win32_VolumeChangeEvent` 在受限令牌下可能被拒（自动退回 15 秒轮询）。
-- 程序默认输出根是 `C:\FastDiskInfo`，该目录需部署身份可写；若部署身份无法在盘根建目录，用 `--out` 指向其它可写目录（本机实际部署口径见第 6.1 节）。
-- C 盘首次全量扫描约 29 分钟（Everything 引擎，238 万条实测）。
-- 大卷渲染将整棵清单读入内存，238 万条目内存峰值尚未实测。
-- 无 `--force` 强制重扫（目前删 `_state\<卷>.state.json` 达到同样效果）。
-- 子进程失败无退避、无并发上限。
-- 索引为「快照」：卷内内容变化不会自动触发重扫，需手动重扫。
-
-### 6.1 本机实际部署口径 / This machine's actual deployment layout
-
-程序的**默认值仍是 `C:\FastDiskInfo`**（不做改动）；本机因为盘根目录 `C:\FastDiskInfo` 任何会话工作区都覆盖不到、且部署无法提权，实际部署到用户目录下：
-
-| 用途 | 本机路径 |
-| --- | --- |
-| 输出根（索引 + `_state` + `_logs`） | `<local-root>\FastDiskInfo\index\` |
-| 可执行文件 | `<local-root>\FastDiskInfo\FastDiskInfo.exe` |
-| 规则文件 | `<local-root>\FastDiskInfo\rules.json` |
-| 日志目录 | `<local-root>\FastDiskInfo\index\_logs\`（日志始终跟随 `--out`） |
-
-启动命令（三个参数都要写全，`--out` 必须显式给出）：
+只需要 .NET Framework 自带的 64 位 `csc.exe`：没有 MSBuild、没有 NuGet、没有第三方包。
 
 ```powershell
-<local-root>\FastDiskInfo\FastDiskInfo.exe --daemon --out <local-root>\FastDiskInfo\index --rules <local-root>\FastDiskInfo\rules.json
+$src   = "<仓库路径>\src"
+$files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
+& "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:x64 /optimize+ /warn:4 /target:exe `
+   /r:System.Management.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:"<输出目录>\FastDiskInfo.exe" $files
 ```
 
-规则文件放在 exe 同目录，是因为载入顺序里「exe 同目录 `rules.json`」优先级高于内置默认，以后调规则不必改启动命令行。
+预期输出「0 警告 0 错误」。两个容易踩的点：
+
+- **必须是 `/target:exe`，不能是 `/target:winexe`**，否则 `--selftest` 没有控制台输出，等于看不见自检结果。
+- **源文件用通配收集，不要手写清单**：手写清单迟早和代码漂移（历史上就因为漏写一个源文件，导致「照抄编译命令必失败」）。
+
+### 9.2 自检
+
+```powershell
+FastDiskInfo.exe --selftest
+```
+
+分组输出（`[ENV]` / `[OUT]` / `[DRIVES]` / `[EVERYTHING]` / `[STATEGUARD]` / `[ERRORRATE]` / `[FINGERPRINT]` /
+`[MAXAGE]` / `[CONFIG]` / `[DEPTH]` / `[CONFIGUI]` / `[TRAYLOGIC]` / `[TRAYICON]` / `[AUTOSTART]` ...），
+最后一行是 `[RESULT] OK` 或 `[RESULT] FAILED`，退出码 0 / 1。
+
+`[AUTOSTART]` 只覆盖**纯函数层**：命令行拼接（含空格与尾反斜杠）、等幂判定（大小写与多余空白容错）、exe 路径提取。
+**注册表的真实读写不在自检里做**——受限环境下写注册表会被拒绝，开机自启的写入请在普通权限下手动跑一次
+`--install-autostart` 验证（再用 `--autostart-status` 回读核对）。
+
+### 9.3 目录说明
+
+```
+src\                全部 C# 源码（手写参数解析，无任何第三方库）
+docs\               部署说明、缺陷报告与自审记录
+rules.default.json  内置的三态降级规则
+probe\              一次性环境探针（协议取证用，非交付代码）
+tmp\                本地编译与测试产物（不进版本库）
+```
+
+主要源文件：
+
+| 文件 | 职责 |
+|---|---|
+| `Program.cs` | 入口、运行模式分发、`--selftest` 全部分组 |
+| `Args.cs` | 命令行解析与帮助文本 |
+| `AutoStart.cs` | 开机自启：纯函数层 `AutoStartLogic` + 注册表层 `AutoStartManager` |
+| `Config.cs` | `config.json` 读写、输出根与层数解析、首次运行 |
+| `Daemon.cs` / `VolumeWatch.cs` / `Heartbeat.cs` | 常驻守护循环、WMI 卷事件、心跳 |
+| `DirectEnumerator.cs` / `EverythingClient.cs` / `EngineSelector.cs` | 两种扫描引擎与选择策略 |
+| `ScanState.cs` / `ScanTask.cs` / `ScanLock.cs` / `ScanPolicy.cs` | 扫描状态、断点续扫、锁与策略 |
+| `Render.cs` / `Rules.cs` / `NoteManifest.cs` / `LinkCheck.cs` | Markdown 渲染、三态规则、笔记清单、双链校验 |
+| `TrayApp.cs` / `TrayIconLogic.cs` / `TrayLogic.cs` / `SettingsForm.cs` | 托盘、三态图标、设置窗口 |
+| `VolumeIdentity.cs` / `Log.cs` | 卷身份与卷指纹、按天滚动的运行日志 |
+
+### 9.4 更多文档
+
+- [DESIGN.md](DESIGN.md)：架构、协议细节、实测数据与踩坑记录
+- [CHANGELOG.md](CHANGELOG.md)：逐条变更记录
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)：三种部署方式（便携运行 / 开机自启 / 交给已有守护框架）
+
+## 10. 许可
+
+MIT。见 [LICENSE](LICENSE)。Copyright (c) 2026 SeaqUs。
 
 ---
 
-## 7. 仓库结构 / Repository layout
+## English
 
-| 路径 | 说明 |
-| --- | --- |
-| `src/` | 源码（14 个 C# 文件，.NET Framework 4.x，C# 5 语法） |
-| `rules.default.json` | 默认三态规则 |
-| `DESIGN.md` | 架构与设计文档（含全部实测数据、踩坑记录、上线前清单） |
-| `CHANGELOG.md` | 变更记录（每步含时间/动作/文件/字节变化） |
-| `docs/` | 接入片段、自查报告等文档 |
-| `probe/` | 一次性的环境探针源码（Everything IPC 协议取证），非交付代码 |
-| `DSH_README.md` | 本机 agent 用的工作区说明（与本文不同） |
+**FastDiskInfo** turns the full directory tree of every local disk into a browsable Markdown vault, ready for Obsidian.
 
-测试数据、编译产物、日志一律不进仓库（见 `.gitignore`）。
+- Windows x64, one self-contained `FastDiskInfo.exe`, no external dependencies, no administrator rights, no install scripts.
+- It indexes metadata only — name, size, creation date, extension — and never opens or writes file contents.
+- Scan once (`--once <drive>`), continuously (`--daemon`), on WMI volume arrival, or after an interruption (`--resume`).
+- Incremental: per-volume state and a resumable breakpoint queue live in `<out>\_state`, so an interrupted scan continues where it stopped.
+- Choose which volumes stay tracked (persistent volumes); `--depth 1..5` sets how deep notes go, and deeper directories are folded into their ancestor's note.
+- Three-state rules (`full` / `summary` / `skip`) keep system directories, recycle bins and similar trees out of the way. Rules match directories only, never file names.
+- Output goes under `<out>` (default `C:\FastDiskInfo`): one folder per volume named after letter, label and volume serial, a per-volume master index, one note per directory level, plus a global `_全部存储设备.md`.
+- Notes are cross-linked with Obsidian wiki links; `--verify-links` checks that every link resolves.
+- Start with Windows is handled by the exe itself through the `HKCU\...\Run` key: `--install-autostart`, `--uninstall-autostart`, `--autostart-status`, or just tick the box in the tray settings window. It is idempotent and needs no elevation.
+- Two scan engines: Everything's WM_COPYDATA IPC (fastest, needs Everything running) and direct `FindFirstFileExW` enumeration (zero dependencies), with automatic fallback.
+- Build with the bundled .NET Framework `csc.exe` (section 9); `/target:exe` is required so `--selftest` can print to the console.
+- Licensed under MIT.
 
----
-
-## 8. 版本 / Version
-
-`v0.1.0` —— Everything/direct 双引擎 + 五层 Obsidian 索引 + 常驻守护。
+Quick start: put the exe somewhere permanent, run it, tick the volumes you want tracked in the first-run wizard,
+then open `<out>` as an Obsidian vault and start at `_全部存储设备.md`.
