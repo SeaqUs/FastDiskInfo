@@ -13,8 +13,8 @@
 
 | 方式 | 适合谁 | 怎么做 | 关掉/停掉 |
 |---|---|---|---|
-| **A 便携运行** | 临时用、试用、只想扫一次看看 | 双击 `run-daemon.cmd`（或命令行 `FastDiskInfo.exe --daemon --out <目录>`） | 关闭那个控制台窗口（或 Ctrl+C） |
-| **B 开机自启（推荐）** | 绝大多数长期使用的用户 | `FastDiskInfo.exe --install-autostart`，之后登录即自动 `--daemon` | 任务管理器「启动」页禁用，或 `--uninstall-autostart` |
+| **A 便携运行** | 临时用、试用、只想扫一次看看 | 双击 `FastDiskInfo.exe`（托盘 + 设置窗口）配好常驻盘，再双击 `run-daemon.cmd`（或命令行 `FastDiskInfo.exe --daemon --out <目录>`） | 关闭守护那个控制台窗口（或 Ctrl+C）；托盘右键 -> 退出 |
+| **B 开机自启（推荐）** | 绝大多数长期使用的用户 | 双击 exe 后在设置窗口勾「开机自启」并保存，或执行 `FastDiskInfo.exe --install-autostart` | 任务管理器「启动」页禁用，或 `--uninstall-autostart` |
 | **C 交给已有守护/服务框架** | 已经有服务管理体系的进阶用户 | 把标准命令行交给 NSSM、Windows 服务包装器或自家守护 | 用对应框架自己的停止方式 |
 
 ---
@@ -24,12 +24,10 @@
 最省事的验证方式：exe 放在哪就从哪跑，不写注册表、不自启，关掉窗口就停。
 
 1. 建一个固定目录，把 exe 放进去，例如 `C:\FastDiskInfo\FastDiskInfo.exe`。
-2. **首次勾选常驻盘**（可选，但推荐）：
-   ```powershell
-   FastDiskInfo.exe --config-wizard
-   ```
-   按提示勾选要长期跟踪的盘；也可以运行 `FastDiskInfo.exe --tray`，右键托盘图标选「设置常驻盘…」。
-3. **启动守护**，二选一：
+2. **双击 exe**：通知区域出现托盘图标，同时弹出设置窗口——两者是同时发生的，设置窗口关掉之后图标仍在。
+3. **在设置窗口里勾选常驻盘**（可选，但推荐），保存。以后再改配置有两种入口：再双击一次 exe，或右键托盘图标选「设置常驻盘…」。
+   想用控制台向导也可以：`FastDiskInfo.exe --config-wizard`。
+4. **启动守护**，二选一（托盘本身只负责显示与配置，真正扫描的是守护进程）：
    - 双击同目录下的 `run-daemon.cmd`（就是一个 `FastDiskInfo.exe --daemon` 的便捷入口，往后附加的参数会原样传给 exe）；
    - 或者在命令行里显式写全：
      ```powershell
@@ -68,7 +66,7 @@ FastDiskInfo.exe --autostart-status     # 只读查看：是否已安装、值�
 `--out` 取的是**当前实际生效的输出根**：命令行显式给的 `--out` > `config.json` 里的 `outRoot` > 内置默认 `C:\FastDiskInfo`。
 所以**改过索引目录之后，重新执行一次 `--install-autostart`**，Run 值里的 `--out` 就会跟着刷新（内容不同会被覆盖并提示）。
 
-也可以在托盘设置窗口里勾：右键托盘图标 -> **设置常驻盘…** -> 勾选「开机自启 / Start with Windows」-> 保存。
+也可以在托盘设置窗口里勾：**双击 exe**（托盘图标出现并自动弹出设置窗口，或右键托盘图标选「设置常驻盘…」）-> 勾选「开机自启 / Start with Windows」-> 保存。
 如果注册表读不出来（例如受策略限制的受限账号），勾选框会自动禁用并在下方显示原因，设置窗口其余功能照常可用。
 
 ### 3.2 临时关闭（不改配置）

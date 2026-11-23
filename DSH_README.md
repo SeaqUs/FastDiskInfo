@@ -10,7 +10,7 @@ FastDiskInfo 项目目录。项目目标：存储设备接入自动索引工具�
 
 ## 当前状态
 
-已实现并交付：参数/日志/状态目录、Everything 与直枚举双引擎、守护、渲染（折叠方案 A）、链接校验、常驻盘配置（config.json）、控制台配置向导、托盘 + 设置窗口。2026-11-23 新增：托盘三态图标（未配置/待命/扫描中）、索引输出目录与笔记层数可配置（GUI + CLI）；同日开源化：开机自启三件套（`--install-autostart` / `--uninstall-autostart` / `--autostart-status`，写 HKCU Run 键、零脚本零提权）、设置窗口「开机自启」勾选框、README 重写、MIT LICENSE 与 `docs/DEPLOYMENT.md`。
+已实现并交付：参数/日志/状态目录、Everything 与直枚举双引擎、守护、渲染（折叠方案 A）、链接校验、常驻盘配置（config.json）、控制台配置向导、托盘 + 设置窗口。2026-11-23 新增：托盘三态图标（未配置/待命/扫描中）、索引输出目录与笔记层数可配置（GUI + CLI）；同日开源化：开机自启三件套（`--install-autostart` / `--uninstall-autostart` / `--autostart-status`，写 HKCU Run 键、零脚本零提权）、设置窗口「开机自启」勾选框、README 重写、MIT LICENSE 与 `docs/DEPLOYMENT.md`。开源化 P2：**无参数启动 = 托盘 + 立即弹设置窗口**（`RunMode.TrayWithSettings`，`--tray` 保持只起托盘，`--help` 保持帮助）、`rules.default.json` 与内置默认规则改用 `%USERPROFILE%` 占位（不再是作者用户名）、自检新增 `[RULES]` 与 `[DEFAULTMODE]` 两组。
 
 ## 构建 / Build
 
@@ -56,4 +56,4 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 
 ## 最后编辑时间
 
-2026-11-23 19:05
+2026-11-23 21:50

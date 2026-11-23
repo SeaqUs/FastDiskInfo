@@ -33,11 +33,15 @@
 
 1. **下载**：拿到 `FastDiskInfo.exe`（Release 页面的产物，或按第 9 节自行编译）。
 2. **放到一个固定目录**，例如 `C:\FastDiskInfo\FastDiskInfo.exe`。放好之后不要再随手挪动——索引状态、日志、开机自启项都以这个路径为基准。
-3. **勾选常驻盘**：运行 `FastDiskInfo.exe --config-wizard`，按提示勾选要长期跟踪的盘（例如系统盘），其余不勾；也可以改成运行 `FastDiskInfo.exe --tray`，右键托盘图标选择「设置常驻盘…」。
-4. **启动守护**：`FastDiskInfo.exe --daemon --out C:\FastDiskInfo`（想让它登录时自动起，改用第 3 节的 `--install-autostart`）。首次扫描会比较久，进度会持续打印。
-5. 扫描完成后索引就在 `<out>` 目录下（默认 `C:\FastDiskInfo`）。用 Obsidian 把 `<out>` 打开为仓库，从 `_全部存储设备.md` 开始翻。
+3. **双击 exe**：通知区域出现托盘图标，同时弹出设置窗口。
+4. **勾选常驻盘**：在设置窗口里勾选要长期跟踪的盘（例如系统盘），保存；顺手把「开机自启」勾上更好。
+5. **让它开始工作**：索引由常驻守护进程完成，而托盘本身只负责显示与配置——
+   - 勾了「开机自启」：下次登录自动开始；
+   - 想立刻开始：`FastDiskInfo.exe --install-autostart` 之后再手动跑一次，或者直接 `FastDiskInfo.exe --daemon --out C:\FastDiskInfo`。
+6. 扫描完成后索引就在 `<out>` 目录下（默认 `C:\FastDiskInfo`）。用 Obsidian 把 `<out>` 打开为仓库，从 `_全部存储设备.md` 开始翻。
 
-> 双击 exe 只会打印帮助（它是个命令行程序，没有参数时不会自己开始扫描）。
+> 想先用控制台向导（而不是图形窗口）勾选常驻盘：`FastDiskInfo.exe --config-wizard`。
+> 只想看看它扫得对不对、不要常驻：`FastDiskInfo.exe --once C: --out D:\FastDiskIndex`。
 
 只想先看看它扫得对不对，可以只扫单盘、不常驻：
 
@@ -90,12 +94,13 @@ FastDiskInfo.exe --uninstall-autostart
 
 | 参数 | 作用 |
 |---|---|
+| **（不带任何参数）** | **启动托盘图标，并立即弹出设置窗口**——普通用户双击 exe 走的就是这条路 |
 | `--help` / `-h` | 显示帮助 |
 | `--version` / `-v` | 显示版本 |
 | `--selftest` | 环境自检与内部用例，全绿退出码 0；不带 `--out` 时自动改用可写的临时输出根 |
 | `--once <盘符>` | 扫一遍这块盘，渲染完就退出 |
 | `--daemon` | 常驻守护：启动扫一次 + 监听卷事件 + 按时刷新常驻盘 |
-| `--tray` | 托盘图标 + 设置窗口（常驻盘 / 索引目录 / 层数 / 开机自启） |
+| `--tray` | 托盘图标 + 设置窗口（常驻盘 / 索引目录 / 层数 / 开机自启）；只起托盘、不自动弹窗 |
 | `--render <盘符>` | 不重新扫描，只用已有清单重新渲染 Markdown |
 | `--verify-links` | 机械校验所有 Obsidian 双链，报出解析不到的目标 |
 | `--config [路径]` | 不带值：只读打印当前配置并退出；带值：使用指定的配置文件 |
@@ -206,7 +211,7 @@ FastDiskInfo.exe --uninstall-autostart
 - **卷目录名带卷序列号**：同一块盘换盘符也还是同一个目录，历史索引不会因为盘符变动而分裂；同一个读卡器先后插两张卡也不会互相覆盖（取不到序列号时退化为 `na` 并写 WARN，不会静默退回旧命名）。
 - **折叠规则**：只有 `full` 状态、且真实深度落在 `1..--depth` 的目录才有自己的笔记；更深的目录与文件全部写进第 N 层那篇笔记的「深层」段落。层数给 1 就是「每盘一篇总索引 + 第一层目录各一篇」。
 - **双链四向**：总索引 -> 各层笔记；父笔记 -> 子笔记；子笔记顶部 `上级：[[父]]`；每个文件条目标注 `归属 [[所在笔记]]`。笔记名会清洗掉 `[ ] # | ^ : * ? " < > \ /` 等字符、截断 40 字符、重名补 4 位稳定哈希。
-- **三态降级**：`full` 逐条列文件（默认）；`summary` 只出文件数 / 总体积 / 子目录数，不列文件名（适合系统目录）；`skip` 只记一行「已跳过」。规则里 `prefix` 按目录路径前缀匹配、`dirname` 按目录名精确匹配，支持 `except` 例外与 `%USERPROFILE%` 展开。**铁律：只匹配目录，绝不匹配文件名**，也绝不用「全路径 contains」判定——`Desktop\tmp.txt` 必须正常列出，只有 `Desktop\tmp\` 目录才降级。
+- **三态降级**：`full` 逐条列文件（默认）；`summary` 只出文件数 / 总体积 / 子目录数，不列文件名（适合系统目录）；`skip` 只记一行「已跳过」。规则里 `prefix` 按目录路径前缀匹配、`dirname` 按目录名精确匹配，支持 `except` 例外，并支持 `%USERPROFILE%`（或 `${USERPROFILE}`）占位——会在解析时展开成当前用户目录，所以默认规则对任何账号都成立。**铁律：只匹配目录，绝不匹配文件名**，也绝不用「全路径 contains」判定——`Desktop\tmp.txt` 必须正常列出，只有 `Desktop\tmp\` 目录才降级。
 - 规则载入顺序：`--rules <文件>` -> exe 同目录 `rules.json` -> exe 同目录 `rules.default.json` -> 环境变量 `FASTDISKINFO_RULES` -> 内置默认。
 - `*.stale-<时间戳>\` 是命名方案或指纹变旧之后留下的旧目录，确认没用了可以直接删。
 - 用 Obsidian 把 `<out>` 直接打开为仓库即可，`.obsidian` 会自己生成。
@@ -332,6 +337,7 @@ MIT。见 [LICENSE](LICENSE)。Copyright (c) 2026 SeaqUs。
 - Build with the bundled .NET Framework `csc.exe` (section 9); `/target:exe` is required so `--selftest` can print to the console.
 - Licensed under MIT.
 
-Quick start: put the exe in a permanent folder, run `--config-wizard` to tick the volumes you want tracked (or use the
-tray settings window), then start it with `--daemon --out <dir>` or `--install-autostart` to have it start at logon.
-Finally open `<out>` as an Obsidian vault and start at `_全部存储设备.md`.
+Quick start: put the exe in a permanent folder and double click it — the tray icon appears and the settings window opens.
+Tick the volumes you want tracked and save (ticking "Start with Windows" as well is a good idea). The index itself is
+produced by the resident daemon, so either let the logon entry start it or run `--install-autostart` / `--daemon --out <dir>`
+by hand. Finally open `<out>` as an Obsidian vault and start at `_全部存储设备.md`.
