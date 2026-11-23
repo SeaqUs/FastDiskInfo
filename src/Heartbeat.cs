@@ -1,8 +1,8 @@
 // Heartbeat.cs - 守护心跳文件 / daemon heartbeat file
-// 说明：字段风格对齐本机既有约定（<local-root>\<bridge>\state\agents\daemon-heartbeat.json）：
-//       pid / at（ISO-8601 UTC）/ 业务状态字段。三件套守护可直接按 pid + at 新鲜度判活。
-// Note: the field style follows the existing machine convention (daemon-heartbeat.json):
-//       pid / at (ISO-8601 UTC) plus business state fields, so the service guardian can judge liveness by pid + freshness.
+// 说明：心跳字段与常见守护型工具的 heartbeat 约定保持一致：
+//       pid / at（ISO-8601 UTC）/ 业务状态字段。外部守护可直接按 pid + at 的新鲜度判活。
+// Note: the heartbeat fields follow the common daemon convention (pid, uptime, lastBeatAt and similar):
+//       pid / at (ISO-8601 UTC) plus business state fields, so an external guardian can judge liveness by pid + freshness.
 using System;
 using System.Globalization;
 using System.IO;
