@@ -1,5 +1,7 @@
 # FastDiskInfo
 
+> 本文件是本项目在作者本机的内部运维说明，开源使用者不需要它。
+
 ## 本文件夹用途
 
 FastDiskInfo 项目目录。项目目标：存储设备接入自动索引工具，在存储设备接入时自动扫描并生成 Markdown 索引，输出到 `C:\FastDiskInfo\`。
@@ -8,7 +10,7 @@ FastDiskInfo 项目目录。项目目标：存储设备接入自动索引工具�
 
 ## 当前状态
 
-已实现并交付：参数/日志/状态目录、Everything 与直枚举双引擎、守护、渲染（折叠方案 A）、链接校验、常驻盘配置（config.json）、控制台配置向导、托盘 + 设置窗口。2026-11-23 新增：托盘三态图标（未配置/待命/扫描中）、索引输出目录与笔记层数可配置（GUI + CLI）。
+已实现并交付：参数/日志/状态目录、Everything 与直枚举双引擎、守护、渲染（折叠方案 A）、链接校验、常驻盘配置（config.json）、控制台配置向导、托盘 + 设置窗口。2026-11-23 新增：托盘三态图标（未配置/待命/扫描中）、索引输出目录与笔记层数可配置（GUI + CLI）；同日开源化：开机自启三件套（`--install-autostart` / `--uninstall-autostart` / `--autostart-status`，写 HKCU Run 键、零脚本零提权）、设置窗口「开机自启」勾选框、README 重写、MIT LICENSE 与 `docs/DEPLOYMENT.md`。
 
 ## 构建 / Build
 
@@ -21,7 +23,8 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
     /out:"$bin\FastDiskInfo.exe" $files
 ```
 
-当前源文件数 **24** 个（`src\*.cs`），预期 `0 警告 0 错误`。
+当前源文件数 **25** 个（`src\*.cs`，含 2026-11-23 新增的 `AutoStart.cs`），预期 `0 警告 0 错误`。
+编译口径补充：**必须 `/target:exe`，不能 `/target:winexe`**，否则 `--selftest` 没有控制台输出。
 
 ## 2026-11-23 新增能力速查
 
@@ -37,7 +40,7 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 
 - `.git/` 所在父仓库：`<projects-root>`（本目录在其内，`git init` 已由父仓库覆盖，`dsh-turn-rewind` 可正常快照）。
 - `.gitignore`：忽略 `bin/`、`obj/`、`*.exe`、`*.pdb`、`*.log`、`backup/`。
-- `src/`：全部交付源码（24 个 .cs）。其中 `TrayIconLogic.cs` 是托盘图标的状态判定与绘制层（纯代码绘图，含 4 倍超采样）。
+- `src/`：全部交付源码（25 个 .cs）。其中 `TrayIconLogic.cs` 是托盘图标的状态判定与绘制层（纯代码绘图，含 4 倍超采样）；`AutoStart.cs` 是开机自启的纯函数层（`AutoStartLogic`）+ 注册表层（`AutoStartManager`）。
 - `docs/`：审计报告、缺陷清单等过程文档。
 - `DESIGN.md`：架构与设计文档（含实测数据）。
 - `README.md`：构建命令、参数表、输出结构。
@@ -53,4 +56,4 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 
 ## 最后编辑时间
 
-2026-11-23 04:40
+2026-11-23 19:05

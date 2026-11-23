@@ -7,7 +7,7 @@
 索引只记录**文件大小、建立日期、名称、格式**这类元数据，**从不读取、也从不写入任何文件内容**。
 
 - 平台：Windows x64（只依赖系统自带的 .NET Framework 4.0 或更高版本）
-- 形态：**单个 exe，零外部依赖**，拷过去双击就能用
+- 形态：**单个 exe，零外部依赖**，拷过去就能用（命令行程序，参数见第 4 节）
 - 许可：MIT（见 [LICENSE](LICENSE)）
 - 版本：0.1.0
 
@@ -33,8 +33,11 @@
 
 1. **下载**：拿到 `FastDiskInfo.exe`（Release 页面的产物，或按第 9 节自行编译）。
 2. **放到一个固定目录**，例如 `C:\FastDiskInfo\FastDiskInfo.exe`。放好之后不要再随手挪动——索引状态、日志、开机自启项都以这个路径为基准。
-3. **双击运行**。第一次运行会走一遍向导，列出当前可见的磁盘，勾选你要长期跟踪的盘（例如系统盘），其余不勾、直接确认。
-4. 扫描完成后索引就在 `<out>` 目录下（默认 `C:\FastDiskInfo`）。用 Obsidian 把 `<out>` 打开为仓库，从 `_全部存储设备.md` 开始翻。
+3. **勾选常驻盘**：运行 `FastDiskInfo.exe --config-wizard`，按提示勾选要长期跟踪的盘（例如系统盘），其余不勾；也可以改成运行 `FastDiskInfo.exe --tray`，右键托盘图标选择「设置常驻盘…」。
+4. **启动守护**：`FastDiskInfo.exe --daemon --out C:\FastDiskInfo`（想让它登录时自动起，改用第 3 节的 `--install-autostart`）。首次扫描会比较久，进度会持续打印。
+5. 扫描完成后索引就在 `<out>` 目录下（默认 `C:\FastDiskInfo`）。用 Obsidian 把 `<out>` 打开为仓库，从 `_全部存储设备.md` 开始翻。
+
+> 双击 exe 只会打印帮助（它是个命令行程序，没有参数时不会自己开始扫描）。
 
 只想先看看它扫得对不对，可以只扫单盘、不常驻：
 
@@ -329,5 +332,6 @@ MIT。见 [LICENSE](LICENSE)。Copyright (c) 2026 SeaqUs。
 - Build with the bundled .NET Framework `csc.exe` (section 9); `/target:exe` is required so `--selftest` can print to the console.
 - Licensed under MIT.
 
-Quick start: put the exe somewhere permanent, run it, tick the volumes you want tracked in the first-run wizard,
-then open `<out>` as an Obsidian vault and start at `_全部存储设备.md`.
+Quick start: put the exe in a permanent folder, run `--config-wizard` to tick the volumes you want tracked (or use the
+tray settings window), then start it with `--daemon --out <dir>` or `--install-autostart` to have it start at logon.
+Finally open `<out>` as an Obsidian vault and start at `_全部存储设备.md`.

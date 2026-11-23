@@ -153,8 +153,8 @@ namespace FastDiskInfo
             sb.AppendLine("                                          环境自检 / environment self test");
             sb.AppendLine("  FastDiskInfo.exe --once <盘符> [--engine auto|everything|direct] [--out <目录>]");
             sb.AppendLine("                                          单次扫描后退出 / scan once then exit");
-            sb.AppendLine("  FastDiskInfo.exe --daemon [--out <目录>]  常驻守护（批次 1 尚未实现）");
-            sb.AppendLine("                                          resident daemon (not implemented in batch 1)");
+            sb.AppendLine("  FastDiskInfo.exe --daemon [--out <目录>]  常驻守护：启动扫一次 + 监听卷事件 + 定时刷新");
+            sb.AppendLine("                                          resident daemon: one scan at startup, then volume events and timed refreshes");
             sb.AppendLine("  FastDiskInfo.exe --tray                 系统托盘：勾选常驻盘 / 查看配置 / 退出");
             sb.AppendLine("                                          system tray: pick the persistent volumes, show the configuration, exit");
             sb.AppendLine();
