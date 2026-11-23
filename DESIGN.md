@@ -17,7 +17,7 @@
 3. 输出结构：每盘一个总索引 md；按目录分文件夹存明细 md，深度不超过 5 层；第 6 层及更深全部写入第 5 层 md；必须生成 Obsidian 双链；处理双链名冲突与非法字符；总索引给出映射表。
 
 不可违反的本机铁律（来自 AGENTS.md 与派发要求）：
-- 进程由 `<local-root>\<guardian-script>` 托管常驻；不注册 Windows 服务、不建计划任务、不进启动文件夹。
+- 进程由 `<machine-root>\<guardian-script>` 托管常驻；不注册 Windows 服务、不建计划任务、不进启动文件夹。
 - 代码注释中英双语、换行不空行；全部文件不得包含 emoji；文本一律 UTF-8。
 - 现有文档、配置、他人文件一律先备份再改。
 
@@ -37,8 +37,8 @@
 | 网盘是否被索引 | `U:` 与 `U:\` 的 QUERY2W 得 totitems = **0** | **网盘未被 Everything 索引，必须直枚举兜底** |
 | 驱动器具状 | `C:` Fixed / NTFS / 455.3GB；`E:` Removable / exFAT / 119.1GB；`U:` **Network / CloudFS / 卷标 P123 / 24480GB 容量、23097GB 可用**（CloudDrive+WinFsp 挂载）；`D:`、`Y:`、`Z:` 均不存在 | 派发文书里的 Y: 已不存在，网盘现为 U:；盘符不可写死 |
 | .NET 工具链 | `dotnet --version` 失败（未装 .NET SDK）；`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 可用，已实测编译 4 个探针程序与运行 | 走 csc + .NET Framework 4.x，零第三方依赖 |
-| 沙箱写入边界 | 写 `C:\FastDiskInfo\` 与 `<local-root>\WorkLog\` 均 `Access denied`；写项目工作区正常 | 本轮无法产出索引样例与 WorkLog 留痕；实现阶段须在部署环境验证 |
-| 工作区初始化 | 目录原本不存在，已创建；`init-rewind-workspace.ps1` 报「已在 Git 仓库内（父仓库 <projects-root>）」，快照 4 文件 / 0.02MB，未提权 | 回退可用 |
+| 沙箱写入边界 | 写 `C:\FastDiskInfo\` 与 `<machine-root>\WorkLog\` 均 `Access denied`；写项目工作区正常 | 本轮无法产出索引样例与 WorkLog 留痕；实现阶段须在部署环境验证 |
+| 工作区初始化 | 目录原本不存在，已创建；`init-rewind-workspace.ps1` 报「已在 Git 仓库内（父仓库 <workspace>）」，快照 4 文件 / 0.02MB，未提权 | 回退可用 |
 
 ---
 
@@ -70,7 +70,7 @@
   - `FastDiskInfo.exe`（无参）：常驻守护（device watcher + 任务调度 + 落盘），无窗口、无托盘。
   - `FastDiskInfo.exe --scan-volume <卷标识>`：单卷扫描子进程（可被中断、可续跑）。
 - 守护只负责：检测设备变化 → 排队 → 拉起扫描子进程 → 监控进度 → 汇总写总索引。**重活全部在子进程**，守护被杀死或重启不影响已完成的扫描结果。
-- 部署与托管：由 `<local-root>\<guardian-script>` 增加 `Start-FastDiskInfo` 段落拉起（掉线重拉）；**不注册服务、不建计划任务、不写启动文件夹**。
+- 部署与托管：由 `<machine-root>\<guardian-script>` 增加 `Start-FastDiskInfo` 段落拉起（掉线重拉）；**不注册服务、不建计划任务、不写启动文件夹**。
 - 日志：`<输出根>\_logs\`（UTF-8，按天滚动，保留 14 天）。输出根默认 `C:\FastDiskInfo\`，本机实际部署口径见第二十二节。
 - 单实例：命名互斥体（`Global\FastDiskInfo.Daemon`）；子进程用每个卷各自的互斥体防并发重复扫描。
 
@@ -120,7 +120,7 @@
 ### 8.1 目录结构
 
 ```
-<输出根>\（默认 C:\FastDiskInfo\，本机实际 <local-root>\FastDiskInfo\index\）
+<输出根>\（默认 C:\FastDiskInfo\，本机实际 <machine-root>\FastDiskInfo\index\）
 ├── _全部存储设备.md                     所有卷的总入口（总索引的索引）
 ├── C_OS\                                盘目录：<盘符>_<卷标>
 │   ├── C_OS_index.md                    该盘总索引
@@ -268,7 +268,7 @@ U: 容量 24TB（已用约 1.4TB），CloudFS 虚拟文件系统。实测枚举�
 
 未能完成（受沙箱限制，如实记录）：
 - 无法写 `C:\FastDiskInfo\`：无法产出真实索引样例。
-- 无法写 `<local-root>\WorkLog\`：规则 12 的留痕本轮无法执行。
+- 无法写 `<machine-root>\WorkLog\`：规则 12 的留痕本轮无法执行。
 - 无法验证 SDK DLL 路径（命名管道被禁）。
 
 ---
@@ -481,7 +481,7 @@ FastDiskInfo.exe --daemon
 | # | 项目 | 现状 | 必须上线前处理？ |
 | --- | --- | --- | --- |
 | 1 | **WMI 事件在本机被拒**（`ManagementException: 拒绝访问`） | 只有轮询兜底（15 s 精度） | 需要：在部署环境（非沙箱、普通用户令牌）复核一次；若仍不可用，15 s 轮询亦可接受但要接受延迟 |
-| 2 | **默认输出根 `C:\FastDiskInfo` 的写入权限** | 沙箱与普通用户身份均不可写（Access denied）；本机已改为部署到 `<local-root>\FastDiskInfo\index\`（第二十二节），程序默认值仍保留 `C:\FastDiskInfo` | 已处置：`--selftest` 新增可写兜底，裸跑不再必然失败 |
+| 2 | **默认输出根 `C:\FastDiskInfo` 的写入权限** | 沙箱与普通用户身份均不可写（Access denied）；本机已改为部署到 `<machine-root>\FastDiskInfo\index\`（第二十二节），程序默认值仍保留 `C:\FastDiskInfo` | 已处置：`--selftest` 新增可写兜底，裸跑不再必然失败 |
 | 3 | **C 盘首次全量扫描耗时** | Everything 引擎实测 2382859 条 / 1720.8 s（约 29 分钟） | 必须知情：首次上线要留这段时间；期间索引为 `partial`，守护下次启动会重扫（因状态非 complete） |
 | 4 | **大卷渲染内存** | 渲染把整棵清单读进内存；E:（219 条）与测试树没问题，C 盘 238 万条**未实测** | 必须测一次：建议上线前跑 `--once C:` 完整一次，观察内存峰值（估数百 MB） |
 | 5 | **缺少 `--force` 强制重扫** | 现在只能删 `_state\<卷>.state.json` 达到目的 | 建议补：一个开关，避免教管理员删文件 |
@@ -497,7 +497,7 @@ FastDiskInfo.exe --daemon
 
 ## 十九、独立审计 P0 修复记录（2026-11-11）
 
-独立审阅会话的完整报告见 `docs\BUG-REPORT-20261110.md`（20 条）。本节只记本批次修掉的 P0 五项及附带修复。
+独立审阅会话的完整报告见 `_internal\BUG-REPORT-20261110.md`（内部资料，未纳入版本控制）（20 条）。本节只记本批次修掉的 P0 五项及附带修复。
 
 ### 19.1 FD-01 Everything 引擎没有逐文件索引却被标记 complete
 
@@ -599,15 +599,15 @@ FastDiskInfo.exe --daemon
 
 | 用途 | 本机路径 |
 | --- | --- |
-| 输出根（索引 + `_state` + `_logs`） | `<local-root>\FastDiskInfo\index\` |
-| 可执行文件 | `<local-root>\FastDiskInfo\FastDiskInfo.exe` |
-| 规则文件 | `<local-root>\FastDiskInfo\rules.json` |
-| 日志目录 | `<local-root>\FastDiskInfo\index\_logs\`（日志始终跟随 `--out`） |
+| 输出根（索引 + `_state` + `_logs`） | `<machine-root>\FastDiskInfo\index\` |
+| 可执行文件 | `<machine-root>\FastDiskInfo\FastDiskInfo.exe` |
+| 规则文件 | `<machine-root>\FastDiskInfo\rules.json` |
+| 日志目录 | `<machine-root>\FastDiskInfo\index\_logs\`（日志始终跟随 `--out`） |
 
 启动命令（`--out` 必须显式给出）：
 
 ```powershell
-<local-root>\FastDiskInfo\FastDiskInfo.exe --daemon --out <local-root>\FastDiskInfo\index --rules <local-root>\FastDiskInfo\rules.json
+<machine-root>\FastDiskInfo\FastDiskInfo.exe --daemon --out <machine-root>\FastDiskInfo\index --rules <machine-root>\FastDiskInfo\rules.json
 ```
 
 ### 22.2 `--selftest` 的可写兜底（B5.1）

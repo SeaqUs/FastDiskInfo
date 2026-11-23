@@ -1,7 +1,7 @@
 # CHANGELOG
 
 项目 FastDiskInfo 变更记录。格式：时间 / 做了什么 / 涉及文件 / 大小变化。
-（本文件代替 `<local-root>\WorkLog`：本会话沙箱无法写该目录，改由项目内留痕，之后由有权限的会话转录。）
+（本文件代替 `<machine-root>\WorkLog`：本会话沙箱无法写该目录，改由项目内留痕，之后由有权限的会话转录。）
 
 ---
 
@@ -9,7 +9,7 @@
 
 | 时间 | 动作 | 文件 | 大小 |
 | --- | --- | --- | --- |
-| 09:08 | 发现工作目录不存在，用 write 工具创建（连带 `.gitignore`） | `<projects-root>\FastDiskInfo\` | 新建目录 |
+| 09:08 | 发现工作目录不存在，用 write 工具创建（连带 `.gitignore`） | `<workspace>\FastDiskInfo\` | 新建目录 |
 | 09:10 | 派发的一次性会话完成 git init / `.gitignore` / `DSH_README.md` | `.git/`、`.gitignore`、`DSH_README.md` | `.gitignore` 36 B、`DSH_README.md` 627 B |
 | 09:19 | 探针 1：Everything 窗口类/命名管道/DLL 存在性 | `probe/EverythingProbe.cs` / `.exe` | 5314 / 7680 B |
 | 09:19 | 探针 2：首版 WM_COPYDATA 查询（布局假设错误，被探针 4 取代） | `probe/WmProbe.cs` / `.exe` | 10406 / 9216 B |
@@ -170,7 +170,7 @@
 | 18:30 | **端到端实测 2**：重启守护 → `[startup] E: 已完成且卷指纹未变，跳过`（不重扫） | 无代码改动 | — |
 | 18:31 | **端到端实测 3（孤儿策略）**：守护带 C: 子进程 → 强杀守护 → **子进程仍存活并继续跑** | 无代码改动 | — |
 | 18:32 | 修复 bug 6：Everything 引擎分支不写状态文件 → 守护每次启动都会重扫整卷。新增 `WriteEverythingState`（含指纹、截断时记 partial） | `src\Program.cs` | +1596 B |
-| 18:34 | 接入片段文本落盘（未改脚本） | `docs\integration-guide.md` | 新建 5.0 KB |
+| 18:34 | 接入片段文本落盘（未改脚本） | `_internal\README.md`（接入片段，内部资料，未纳入版本控制） | 新建 5.0 KB |
 
 ### 批次 4 关键实测数据
 
@@ -198,7 +198,7 @@
 | 20:29 | 修 M-3：清单缺失时 fail-loud（`InventoryMissing` + 退出码 9） | `src\Render.cs`、`src\Program.cs` | +24 行 |
 | 20:36 | 修 M-5：规则搜索加入 `exeDir\rules.default.json`，回退内置时显式告警；构建把该文件复制到 `bin\` | `src\Rules.cs` | +10 行 |
 | 20:37 | 修 L-1：全局索引写入加命名互斥；修 L-2：损坏状态文件显式 WARN | `src\Render.cs`、`src\ScanState.cs` | +30 行 |
-| 20:39 | 自查报告落盘 | `docs\SELF-AUDIT-20261110.md` | 新建 11 KB |
+| 20:39 | 自查报告落盘 | `_internal\SELF-AUDIT-20261110.md`（内部资料，未纳入版本控制） | 新建 11 KB |
 | 20:41 | 推送第二 commit `e2bbc2b`（10 files changed, 420 insertions） | — | — |
 
 **自查结论**：高 3 项全修（深层重复 / `[[` 悬空链 / **卷指纹碰撞**）；中 6 项修 5（剩「失败退避」待拍板）；低 5 项修 2（内存峰值、单守护限制、竞态窗口已写明现状）。
@@ -206,7 +206,7 @@
 
 ## 2026-11-11 03:50-05:05 独立审计 P0 修复（FD-01/02/03/04/05/07）
 
-独立审阅会话产出 `docs\BUG-REPORT-20261110.md`（20 条，其中高危 4 条），本批次只修协调方指定的 P0 五项。
+独立审阅会话产出 `_internal\BUG-REPORT-20261110.md`（内部资料，未纳入版本控制）（20 条，其中高危 4 条），本批次只修协调方指定的 P0 五项。
 
 | 时间 | 编号 | 动作 | 文件 | 变化 |
 | --- | --- | --- | --- | --- |
@@ -312,7 +312,7 @@
 9. **FD-13**：`--subtree C:\Windows` → `参数错误：--subtree 必须是相对盘根的路径…` + 退出码 64；`--subtree Android` 正常。
 ## 2026-11-12 03:15-05:15 批次 4（第二轮复查 13 条：R2-01 渲染保护 / R2-02 生成清单 / R2-03~13）
 
-基线 `b242886`，第二轮独立复查报告 `docs\BUG-REPORT-20261112-round2.md`（13 条：严重 1 / 高 1 / 中 5 / 低 6）。
+基线 `b242886`，第二轮独立复查报告 `_internal\BUG-REPORT-20261112-round2.md`（内部资料，未纳入版本控制）（13 条：严重 1 / 高 1 / 中 5 / 低 6）。
 
 | 时间 | 编号 | 动作 | 文件 | 变化 |
 | --- | --- | --- | --- | --- |
