@@ -1,6 +1,6 @@
 ﻿# 构建脚本：封装 README 第 9.1 节的手工 csc 命令 / Build script wrapping the manual csc command from README section 9.1
 # 用途：一条命令把 src\*.cs 编译成 bin\FastDiskInfo.exe / Purpose: one command compiles src\*.cs into bin\FastDiskInfo.exe
-# 背景：本机没有安装 .NET SDK（dotnet build 不可用），因此使用 .NET Framework 自带的 csc.exe / Background: no .NET SDK is installed here, so the built-in .NET Framework csc.exe is used
+# 背景：本机与 CI runner 都使用 .NET Framework 自带的 csc.exe，不依赖 .NET SDK / Background: both this machine and CI runners use the built-in .NET Framework csc.exe, no .NET SDK needed
 # 要点：必须是 /target:exe 而不是 /target:winexe，否则自检（selftest）没有控制台输出 / Note: use /target:exe, not /target:winexe, or the self test prints nothing to the console
 
 $ErrorActionPreference = 'Stop'
@@ -10,10 +10,27 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $src = Join-Path $root 'src'
 $outDir = Join-Path $root 'bin'
 $outExe = Join-Path $outDir 'FastDiskInfo.exe'
+
+# 首选本机已知的 64 位 csc 路径 / preferred known 64-bit csc path
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 if (-not (Test-Path $csc)) {
-    Write-Host "找不到 csc.exe：$csc / csc.exe not found"
+    # 兜底：在 Windows 目录的 Framework64 下扫描所有版本子目录里的 csc.exe / fallback: scan every versioned folder under Framework64 for csc.exe
+    $framework64 = Join-Path $env:WINDIR 'Microsoft.NET\Framework64'
+    $candidates = @()
+    if (Test-Path $framework64) {
+        $candidates = @(Get-ChildItem $framework64 -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'csc.exe') })
+    }
+    # 目录名形如 v2.0.50727 / v3.5 / v4.0.30319，按名字倒序即等价于版本号从高到低 / names look like v4.0.30319, so a descending name sort picks the highest version
+    if ($candidates.Count -gt 0) {
+        $picked = $candidates | Sort-Object Name -Descending | Select-Object -First 1
+        $csc = Join-Path $picked.FullName 'csc.exe'
+        Write-Host "使用兜底 csc 路径 / using fallback csc: $csc"
+    }
+}
+
+if (-not (Test-Path $csc)) {
+    Write-Host "找不到 csc.exe：$csc / csc.exe not found in any Framework64 version folder"
     exit 1
 }
 
