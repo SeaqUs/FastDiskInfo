@@ -10,6 +10,7 @@
 
 | 时间 | 动作 | 文件 | 大小 |
 | --- | --- | --- | --- |
+| — | ⑤ 落盘节奏：`--flush-dirs` / `--flush-secs` **早已可配**（默认 500/10，非硬编码），本次只补文档与实测——60,000 文件/1,800 目录同一子树：默认 9.09 s（3 次落盘）、`2000/30` 7.17 s（0 次）、`1/1` 49.41 s（1,801 次，慢 5.4×）；README/DEPLOYMENT 给出「慢介质用 2000/30、不要用 1/1」的建议，默认值未改 | `README.md`、`docs\DEPLOYMENT.md` | — |
 | — | ④ 并行目录枚举：新增 `--scan-threads`（默认 `min(4,CPU)`，`1`=串行）+ `src\ScanPrefetcher.cs`，只把「目录列举」放到后台预取，主循环仍单线程 DFS，journal/清单/计数写入顺序不变。实测（真实 C 盘整盘 2.46M 条目/485.9 GB/`--engine direct`/`--no-render`）：串行 245.5 s → 4 线程 223.6 s（**-9%**），同配置两次相差 10%；合成树 60k 文件 0.8 s → 0.7 s 且计数完全一致。**负面结论**：SSD 上瓶颈在清单 gzip 压缩与 journal 落盘，并行列举收益不稳定（204.4/223.6/225.3 s 三个样本），另发现整盘 `--once C:` 默认走 Everything 分页而非直枚举，对比必须显式 `--engine direct` | `src\ScanPrefetcher.cs`（新建）、`src\ScanTask.cs`、`src\Args.cs`、`src\Program.cs`、`README.md` | 新建 1 文件 |
 | — | ③ 渲染规模控制：`--depth` 显式降层数时不再被「笔记数少于上一轮」的保护拒绝（只 WARN）；README 补实测对比（depth 2 → 47 篇/48 md/902 KB；depth 5 → 147 篇/124 md/921 KB，**降层数主要省文件数、几乎不省字节**，因为链接集中在 index） | `src\Render.cs`、`src\Program.cs`、`README.md` | — |
 | — | ② 清单改为 gzip（首行 `{"v":2}` 版本头，读端自动识别旧纯文本格式并提示一次）。实测：真实内容子树 8,657 文件 913,019 B → 104,274 B（**8.75×**）；60,000 文件合成树 4,581,908 B → 184,697 B（**24.8×**）；同一卷 gzip 与旧纯文本两种格式渲染结果完全一致（`notes=147 links=8375`）。续写（`--resume`）时先把旧文件流式重写再继续 | `src\Inventory.cs`（新建）、`src\ScanTask.cs`、`src\Program.cs`、`src\Render.cs` | 新建 1 文件 |

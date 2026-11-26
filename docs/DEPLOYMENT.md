@@ -173,6 +173,14 @@ C:\FastDiskInfo\FastDiskInfo.exe --daemon --out C:\FastDiskInfo
 
 相关文档：[README](../README.md)、[DESIGN](../DESIGN.md)、[CHANGELOG](../CHANGELOG.md)。
 
+## 11. 落盘节奏与扫描线程 / Flush cadence and scan threads
+
+`--flush-dirs` / `--flush-secs` 默认 `500` / `10`（每 500 个目录或每 10 秒落盘一次）。被杀掉时最多丢「一个落盘周期」的进度，所以默认值本身就是安全与速度的折中。实测同一 60,000 文件子树：默认 9.09 s（3 次落盘）、`2000/30` 7.17 s（0 次落盘）、`1/1` 49.41 s（1,801 次落盘，慢 5.4 倍）。慢介质（机械盘、网络盘）建议 `2000/30`；**任何情况下都不要用 `1/1`**。
+
+`--scan-threads` 控制并行目录枚举，默认 `min(4, CPU)`、`1` 为串行。本机 C 盘整盘实测 245.5 s → 223.6 s（约 -9%），同配置两次可差 10%——SSD 上真正的瓶颈是清单压缩与 journal 落盘，机械盘/网盘上收益更明显。
+
+`--flush-dirs` / `--flush-secs` default to `500` / `10`. A killed run loses at most one flush period, so the default already trades safety against speed. On the same 60,000-file subtree: default 9.09 s (3 flushes), `2000/30` 7.17 s (0 flushes), `1/1` 49.41 s (1,801 flushes, 5.4x slower). Use `2000/30` on slow media and never `1/1`. `--scan-threads` defaults to `min(4, CPU)` (`1` = serial); on the author's C: drive a full run went 245.5 s → 223.6 s (-9%) with up to 10% run-to-run noise.
+
 ## 10. 可选加速器：Everything（建议安装）
 
 大盘首次全量扫描时，装一个 [Everything](https://www.voidtools.com/) 会明显更快：程序检测到它在运行就自动借用其索引（只用 `WM_COPYDATA`，不内嵌 DLL、不建命名管道、不需要 Everything SDK、不需要管理员权限），没装或没运行则自动退回直枚举，功能完全一致。参考量级见 [README](../README.md) 第 11 节的本机实测（本机样本，仅供参考）。注意 Everything 默认只索引 NTFS 固定盘，exFAT 的 U 盘与读卡器总是走直枚举。
