@@ -2,6 +2,17 @@
 # 背景：干净 runner 上没有 Everything，自检会把这一条计为 problems 并返回 1，属于环境差异而非代码缺陷 / Background: a clean runner has no Everything, which the self test counts as one problem and returns 1, an environment gap rather than a code defect
 # 原则：只有逐条判定行末尾的 " FAIL" 与 "SMOKE FAILED" 视为真实断言失败；其余 problems 超出环境容差即判红 / Principle: only per-case verdict lines ending with " FAIL" and "SMOKE FAILED" count as real assertion failures; any other problems beyond the environment tolerance fail the job
 # 注意：本文件必须保存为 UTF-8 with BOM，否则 Windows PowerShell 5.1 会按 ANSI 解码导致中文引号被吞（CI 上曾因此解析失败）/ Note: this file must stay UTF-8 with BOM, otherwise Windows PowerShell 5.1 decodes it as ANSI and Chinese quotes break parsing
+# 警告账本：自检会故意触发若干 WARN（例如用例本身就在验证「配置里的网盘条目被忽略」），这些属于预期告警；
+# 账本把它们标成 expected-warn 并看得见地打印出来，而未入账的告警在 -StrictWarnings 下会直接判红 / warning ledger:
+# the self test deliberately triggers some WARN lines (a case literally verifies that a network config entry is
+# ignored). They are marked expected-warn and still printed; any warning outside the ledger fails the run under
+# -StrictWarnings.
+
+param(
+    # 严格模式：出现未入账告警即判红（CI 使用它，防止新的意外告警被静默吞掉）/ strict mode: any warning outside the
+    # ledger fails the run. CI uses it so new unexpected warnings can never be swallowed silently.
+    [switch]$StrictWarnings
+)
 
 $ErrorActionPreference = 'Continue'
 
@@ -16,17 +27,62 @@ $logPath = Join-Path $repoRoot 'selftest.log'
 # 环境容差：干净 runner 上唯一允许的问题是 Everything 缺失 / environment tolerance: the only tolerated problem on a clean runner is the missing Everything
 $maxEnvironmentalProblems = 1
 
+# 预期告警名单（子串匹配）：本次特性故意触发 + 已知环境会稳定产生的 WARN。
+# 名单外的 WARN 会被记为 unexpected-warn，在 -StrictWarnings 下判红。
+# expected warning ledger (substring match): triggered on purpose by the current feature set plus warnings the known
+# environments always produce. Anything outside it becomes an unexpected-warn and fails the run under -StrictWarnings.
+$expectedWarnPatterns = @(
+    '拒绝写 complete：缺少 finishedAt',                       # [STATEGUARD] 用例故意构造的半截状态 / the state guard case builds a half state on purpose
+    '网盘不支持常驻，已忽略配置里的该条目',                    # [CONFIG] network-entry 用例故意写入网盘条目 / the network-entry case writes a network entry on purpose
+    'indexDepth 越界，已夹到合法区间',                        # 越界用例故意触发 / the clamping cases go out of range on purpose
+    '非交互环境，拒绝进入向导',                               # 向导在无交互控制台时的正常拒绝 / the wizard correctly refuses without a console
+    '读不到可用空间，指纹末字段改用占位符',                    # 未就绪卷（本机 D:）的正常降级 / a not-ready volume degrades normally
+    '已废弃，仅保留解析'                                      # 废弃参数提示（若未来用例显式给出该参数）/ the deprecated flag notice
+)
+
 if (-not (Test-Path $exePath)) {
     Write-Host "::error::self test aborted, executable not found: $exePath"
     exit 1
 }
 
+# 允许通过环境变量给自检追加参数（负对照：PROBE 时传 --selftest-warn-probe 证明账本能拒绝未知告警）
+# extra arguments may be supplied through an environment variable; the negative control passes --selftest-warn-probe
+$extraArgs = @()
+if ($env:FD_SELFTEST_EXTRA_ARGS) { $extraArgs = $env:FD_SELFTEST_EXTRA_ARGS.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) }
+
 # 运行自检并把 stdout/stderr 一并写入日志 / run the self test and capture stdout plus stderr into the log
-& $exePath --selftest *> $logPath
+& $exePath --selftest @extraArgs *> $logPath
 $code = $LASTEXITCODE
 
 Get-Content $logPath | ForEach-Object { Write-Host $_ }
 Write-Host "selftest exit code = $code"
+
+# ---- 警告账本 / warning ledger ----
+$warnLines = @(Select-String -Path $logPath -Pattern '\[WARN')
+$unexpectedWarns = New-Object System.Collections.ArrayList
+foreach ($w in $warnLines) {
+    $lineText = $w.Line
+    $matched = $false
+    foreach ($p in $expectedWarnPatterns) {
+        if ($lineText -like ('*' + $p + '*')) { $matched = $true; break }
+    }
+    if ($matched) {
+        Write-Host ('  expected-warn  : ' + $lineText)
+    } else {
+        [void]$unexpectedWarns.Add($lineText)
+        Write-Host ('  unexpected-warn: ' + $lineText)
+    }
+}
+$expectedCount = $warnLines.Count - $unexpectedWarns.Count
+Write-Host "warn-ledger: total=$($warnLines.Count) expected=$expectedCount unexpected=$($unexpectedWarns.Count)"
+
+if ($unexpectedWarns.Count -gt 0) {
+    if ($StrictWarnings) {
+        Write-Host "::error::unexpected warning(s) rejected by the ledger under -StrictWarnings (count=$($unexpectedWarns.Count))"
+        exit 1
+    }
+    Write-Host "::warning::ledger saw $($unexpectedWarns.Count) warning(s) outside the expected list; they do not count as problems, add -StrictWarnings to fail on them"
+}
 
 if ($code -eq 0) {
     Write-Host 'PASS: 自检全绿 / self test passed with problems=0'

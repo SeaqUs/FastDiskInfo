@@ -45,10 +45,12 @@ jobs:
 
       # 自检：逻辑放在 scripts/ci/selftest.ps1（UTF-8 with BOM，可安全写中文）
       # 这里只留一条纯 ASCII 调用；-ExecutionPolicy Bypass 避免 runner 执行策略拦截脚本
+      # -StrictWarnings 打开警告账本的严格模式：出现预期名单外的 WARN 即判红，避免新告警被静默吞掉
       # Self test: the logic lives in scripts/ci/selftest.ps1 (UTF-8 with BOM, Chinese safe there)
       # this step stays a single pure-ASCII invocation; -ExecutionPolicy Bypass avoids policy blocks on the runner
+      # -StrictWarnings enables the strict side of the warning ledger: any WARN outside the expected list fails the job
       - name: Self test / 自检
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ci/selftest.ps1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ci/selftest.ps1 -StrictWarnings
 
       - name: Upload exe / 上传产物
         uses: actions/upload-artifact@v4

@@ -383,6 +383,15 @@ namespace FastDiskInfo
 
             Console.WriteLine("[LOG] " + (Log.LogDirectory ?? "(console only)"));
 
+            // 负对照钩子：默认关闭。开启时故意打一条「不在预期警告名单里」的 WARN，
+            // 用来证明 scripts\ci\selftest.ps1 的警告账本能拒绝未知警告（-StrictWarnings 下判红）。
+            // negative-control hook, off by default. When enabled it emits a WARN that is deliberately absent from the
+            // expected list, proving the warning ledger in scripts\ci\selftest.ps1 rejects unknown warnings under -StrictWarnings.
+            if (s_options.SelftestWarnProbe)
+            {
+                Log.Warn("[selftest] negative-control-probe: 这条警告故意不在预期名单里，用于验证警告账本 / this warning is deliberately not on the expected list");
+            }
+
             Console.WriteLine("[DRIVES]");
             foreach (DriveInfo di in SafeGetDrives())
             {
@@ -815,9 +824,8 @@ namespace FastDiskInfo
                 //     a machine without one (the CI runner only has the fixed drives C: and D:) is a SKIP, not a failure.
                 //     Otherwise the case becomes an environment-dependent false red that can never prove the branch.
                 Console.WriteLine("  live fingerprints / 真实卷指纹:");
-                bool sawNumber = false;
-                bool sawNetworkDash = false;
-                bool sawNetworkVolume = false;
+                var liveTypes = new List<DriveType>();
+                var liveTails = new List<string>();
                 DriveInfo[] liveDrives = SafeGetDrives();
                 for (int i = 0; i < liveDrives.Length; i++)
                 {
@@ -833,23 +841,65 @@ namespace FastDiskInfo
                     }
                     string tail = liveFp.Substring(liveFp.LastIndexOf('|') + 1);
                     Console.WriteLine("    " + di.Name + " " + liveFp);
-                    if (di.DriveType == DriveType.Network) sawNetworkVolume = true;
-                    if (string.Equals(tail, ScanPolicy.FingerprintFreePlaceholder, StringComparison.Ordinal))
-                    {
-                        if (di.DriveType == DriveType.Network) sawNetworkDash = true;
-                    }
-                    else if (di.DriveType == DriveType.Fixed || di.DriveType == DriveType.Removable)
-                    {
-                        sawNumber = true;
-                    }
+                    liveTypes.Add(di.DriveType);
+                    liveTails.Add(tail);
                 }
-                bool fpLive = sawNumber && (!sawNetworkVolume || sawNetworkDash);
-                Console.WriteLine("  live-shape     -> numeric-fixed/removable=" + sawNumber +
-                                  " network-present=" + sawNetworkVolume +
-                                  " network-placeholder=" + sawNetworkDash +
-                                  (sawNetworkVolume ? "" : " (无网盘卷，网盘分支记 SKIP / no network volume, network branch skipped)") +
-                                  (fpLive ? " OK" : " FAIL"));
-                if (!fpLive) fpProblems++;
+                // 判定走纯函数，真实卷与合成卷用同一套逻辑 / the verdict is a pure function shared by live and synthetic data
+                ScanPolicy.LiveShapeResult liveShape = ScanPolicy.EvaluateLiveShape(liveTypes, liveTails);
+                Console.WriteLine("  live-shape     -> numeric-fixed/removable=" + liveShape.SawNumber +
+                                  " network-present=" + liveShape.SawNetworkVolume +
+                                  " network-placeholder=" + liveShape.SawNetworkPlaceholder +
+                                  (liveShape.SawNetworkVolume ? "" : " (无网盘卷，网盘分支记 SKIP / no network volume, network branch skipped)") +
+                                  (liveShape.Ok ? " OK" : " FAIL"));
+                if (!liveShape.Ok) fpProblems++;
+
+                // 14) 合成卷列表回归：让「没有网盘的机器」这条分支在本机（有网盘）与 CI runner（只有固定盘）上
+                //     都能被测到，而不是只能靠真实硬件碰运气；同时证明该判定没有变成「永远通过」。
+                //     四组输入：只有固定盘（须 SKIP 网盘且通过）、固定盘+网盘占位（通过）、
+                //     固定盘+网盘却是数字（必须判红）、固定盘末字段是占位符（必须判红）。
+                // 14) synthetic regression over drive lists so the "no network volume" branch is testable on this machine
+                //     (which has one) and on the CI runner (fixed drives only) instead of depending on hardware luck; it
+                //     also proves the predicate did not degenerate into "always passes". Four inputs: fixed only (skips
+                //     the network half and passes), fixed plus a network placeholder (passes), fixed plus a network volume
+                //     carrying a number (must fail), fixed volume carrying the placeholder (must fail).
+                var synthLocalTypes = new List<DriveType>();
+                var synthLocalTails = new List<string>();
+                synthLocalTypes.Add(DriveType.Fixed);
+                synthLocalTails.Add("29995266048");
+                ScanPolicy.LiveShapeResult synthLocalOnly = ScanPolicy.EvaluateLiveShape(synthLocalTypes, synthLocalTails);
+
+                var synthBothTypes = new List<DriveType>();
+                var synthBothTails = new List<string>();
+                synthBothTypes.Add(DriveType.Fixed);
+                synthBothTails.Add("4194316288");
+                synthBothTypes.Add(DriveType.Network);
+                synthBothTails.Add("-");
+                ScanPolicy.LiveShapeResult synthBoth = ScanPolicy.EvaluateLiveShape(synthBothTypes, synthBothTails);
+
+                var synthBadNetTypes = new List<DriveType>();
+                var synthBadNetTails = new List<string>();
+                synthBadNetTypes.Add(DriveType.Fixed);
+                synthBadNetTails.Add("4194316288");
+                synthBadNetTypes.Add(DriveType.Network);
+                synthBadNetTails.Add("123456");
+                ScanPolicy.LiveShapeResult synthBadNetwork = ScanPolicy.EvaluateLiveShape(synthBadNetTypes, synthBadNetTails);
+
+                var synthBadLocalTypes = new List<DriveType>();
+                var synthBadLocalTails = new List<string>();
+                synthBadLocalTypes.Add(DriveType.Fixed);
+                synthBadLocalTails.Add("-");
+                ScanPolicy.LiveShapeResult synthBadLocal = ScanPolicy.EvaluateLiveShape(synthBadLocalTypes, synthBadLocalTails);
+
+                bool fpSynth = synthLocalOnly.Ok && !synthLocalOnly.SawNetworkVolume && synthLocalOnly.SawNumber &&
+                               synthBoth.Ok && synthBoth.SawNetworkPlaceholder &&
+                               !synthBadNetwork.Ok && !synthBadLocal.Ok;
+                Console.WriteLine("  live-shape-synth-> local-only=" + synthLocalOnly.Ok +
+                                  "(net-skip=" + (!synthLocalOnly.SawNetworkVolume) + ")" +
+                                  " both-ok=" + synthBoth.Ok +
+                                  " net-number=" + synthBadNetwork.Ok +
+                                  " local-dash=" + synthBadLocal.Ok +
+                                  (fpSynth ? " OK" : " FAIL"));
+                if (!fpSynth) fpProblems++;
 
                 if (fpProblems > 0)
                 {

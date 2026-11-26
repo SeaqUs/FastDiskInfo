@@ -143,6 +143,11 @@ namespace FastDiskInfo
         // 预留：只跑谷时窗口（本轮不实现语义，仅记录）/ reserved: off-peak only flag, logged but not enforced
         internal bool OffPeakOnly = false;
 
+        // 负对照钩子：自检时额外打一条「不在预期名单里」的 WARN，用来证明警告账本会拒绝未知警告（默认关闭）
+        // negative-control hook: the self test emits one extra WARN that is NOT on the expected list. Off by default;
+        // it exists only to prove the warning ledger rejects unknown warnings.
+        internal bool SelftestWarnProbe = false;
+
         internal string ParseError = null;
 
         // --export-tray-icons 的目标目录（内部诊断用，不进正式帮助）/ the target directory of --export-tray-icons
@@ -261,6 +266,14 @@ namespace FastDiskInfo
                 if (string.Equals(key, "--offpeak-only", StringComparison.OrdinalIgnoreCase))
                 {
                     o.OffPeakOnly = true;
+                    continue;
+                }
+                if (string.Equals(key, "--selftest-warn-probe", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 负对照钩子：自检时额外打一条预期名单外的 WARN，用于证明警告账本能拒绝未知警告
+                    // negative-control hook: emit one WARN outside the expected list so the warning ledger can be proven
+                    // to reject unknown warnings
+                    o.SelftestWarnProbe = true;
                     continue;
                 }
                 if (string.Equals(key, "--daemon", StringComparison.OrdinalIgnoreCase))

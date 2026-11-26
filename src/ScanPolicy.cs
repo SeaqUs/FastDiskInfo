@@ -9,6 +9,7 @@
 //   enumeration errors and applied a ">= 10% errors means interrupted" rule, so dirsDone=2 / errorDirs=1 (50%)
 //   marked every empty volume interrupted and its index could never be built.
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 
@@ -76,6 +77,53 @@ namespace FastDiskInfo
         // 可用空间字段的占位符：常驻盘、网盘、以及读取失败时都填它
         // placeholder of the free-bytes field: used for persistent volumes, network volumes and read failures
         internal const string FingerprintFreePlaceholder = "-";
+
+        // 真实卷指纹形状判定结果 / the verdict for the live fingerprint shape check
+        internal struct LiveShapeResult
+        {
+            // 判定是否通过 / whether the shape check passed
+            internal bool Ok;
+            // 是否见到「固定盘/可移动盘带数字末字段」/ whether a numeric last field was seen on a local volume
+            internal bool SawNumber;
+            // 本机是否存在网盘卷 / whether a network volume exists on this machine
+            internal bool SawNetworkVolume;
+            // 网盘末字段是否就是占位符 / whether the network volume ended in the placeholder
+            internal bool SawNetworkPlaceholder;
+        }
+
+        // 真实卷指纹形状的纯函数判定：输入每块盘的类型与末字段，得出是否通过。
+        // 规则：固定盘/可移动盘必须至少有一个带数字末字段；网盘必须带 "-" 占位。
+        // 关键：机器上没有网盘时该分支按 SKIP 处理（Ok 不受它影响），否则在只有固定盘的 CI runner 上
+        // 这条用例会假红，而且永远无法证明网盘分支本身是否正确。
+        // Pure verdict for the live fingerprint shape: feed it each drive's type and last field.
+        // Rule: at least one fixed/removable volume must carry a numeric last field, and a network volume must carry
+        // the "-" placeholder. Crucially, a machine without any network volume skips that half (it does not affect Ok),
+        // otherwise the case goes falsely red on a runner that only has fixed drives and the network branch could never
+        // be proven at all.
+        internal static LiveShapeResult EvaluateLiveShape(IList<DriveType> types, IList<string> tails)
+        {
+            LiveShapeResult result = new LiveShapeResult();
+            result.Ok = false;
+            if (types == null || tails == null) return result;
+            int count = types.Count < tails.Count ? types.Count : tails.Count;
+            for (int i = 0; i < count; i++)
+            {
+                string tail = tails[i] == null ? string.Empty : tails[i];
+                bool placeholder = tail.Length == 0 ||
+                                   string.Equals(tail, FingerprintFreePlaceholder, StringComparison.Ordinal);
+                if (types[i] == DriveType.Network)
+                {
+                    result.SawNetworkVolume = true;
+                    if (placeholder) result.SawNetworkPlaceholder = true;
+                }
+                else if (types[i] == DriveType.Fixed || types[i] == DriveType.Removable)
+                {
+                    if (!placeholder) result.SawNumber = true;
+                }
+            }
+            result.Ok = result.SawNumber && (!result.SawNetworkVolume || result.SawNetworkPlaceholder);
+            return result;
+        }
 
         // 指纹里是否该填「可用空间」（而不是占位符）。
         // 规则（管理员 2026-11-26 拍板）：只有「非常驻」的固定盘与可移动盘填真实可用空间——
