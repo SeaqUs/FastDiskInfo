@@ -341,3 +341,25 @@ Quick start: put the exe in a permanent folder and double click it — the tray 
 Tick the volumes you want tracked and save (ticking "Start with Windows" as well is a good idea). The index itself is
 produced by the resident daemon, so either let the logon entry start it or run `--install-autostart` / `--daemon --out <dir>`
 by hand. Finally open `<out>` as an Obsidian vault and start at `_全部存储设备.md`.
+
+## 脱敏占位符说明 / Redaction placeholders
+
+为保证可公开性，本仓库的历史提交与少量文档中使用下列占位符替换原作者本地环境的真实名称与路径。
+To keep this repository publishable, the following placeholders replace the original author's
+real machine names and paths in history and in a few documents.
+
+| 占位符 / Placeholder | 含义 / Meaning |
+|---|---|
+| `<user>` | Windows 账户名 / the Windows account name |
+| `<host>` | 计算机名 / the machine (host) name |
+| `<home>` | 用户主目录，通常为 `C:\Users\<user>` / the user profile directory |
+| `<local-root>` | 作者机器上自建的部署根目录 / a self-hosted deployment root on the author's machine |
+| `<projects-root>` | 作者机器上自建的源码根目录 / a self-hosted source-code root |
+| `<bridge>` | 自建的消息桥接组件 / a self-hosted message bridge component |
+| `<guardian-script>` | 自建的服务守护脚本 / a self-hosted service guardian script |
+| `<temp-root>` | 会话级临时目录根 / a per-session temporary directory root |
+| `12345678` / `87654321` | 虚构的卷序列号示例，不对应任何真实设备 / fictional volume serial examples |
+
+这些占位符只影响文档与代码注释的可读性，不影响任何功能；程序运行时使用的真实路径由使用者自行配置。
+These placeholders only affect documentation readability and never change behaviour; real paths at
+runtime are supplied by whoever deploys the program.
