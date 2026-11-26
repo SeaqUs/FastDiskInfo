@@ -26,54 +26,29 @@ jobs:
         uses: actions/checkout@v4
 
       # 构建：与本地完全同一条路径（powershell + build.ps1）/ Build: exactly the same path as local (powershell + build.ps1)
+      # 注意：run: 的内联脚本会被 Actions 落成「UTF-8 无 BOM」的临时 .ps1，Windows PowerShell 5.1 会按 ANSI 解码
+      # 因此这里只允许 ASCII，任何中文都只能出现在 # 注释或 name 字段里
+      # Note: inline run scripts are materialised as a UTF-8 file without BOM, which Windows PowerShell 5.1 decodes as ANSI
+      # so this block must stay pure ASCII; Chinese is only allowed in # comments and the name field
       - name: Build / 构建
         shell: powershell
         run: |
           & .\build.ps1
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::build.ps1 构建失败 / build.ps1 failed with exit code $LASTEXITCODE"
+            Write-Host "::error::build.ps1 failed with exit code $LASTEXITCODE"
             exit 1
           }
           if (-not (Test-Path .\bin\FastDiskInfo.exe)) {
-            Write-Host "::error::构建产物缺失 / build output missing: bin\FastDiskInfo.exe"
+            Write-Host "::error::build output missing: bin\FastDiskInfo.exe"
             exit 1
           }
 
-      # 自检：干净 runner 上没有 Everything，自检会把这一条记成 problems 并返回 1
-      # 因此断言写成「环境感知」：真实断言失败（FAIL / SMOKE FAILED）必红，缺 Everything 造成的唯一差异放行
-      # Self test: a clean runner has no Everything, which the self test counts as one problem and returns 1
-      # The assertion is therefore environment-aware: real assertion failures are fatal, the missing-Everything gap is tolerated
+      # 自检：逻辑放在 scripts/ci/selftest.ps1（UTF-8 with BOM，可安全写中文）
+      # 这里只留一条纯 ASCII 调用；-ExecutionPolicy Bypass 避免 runner 执行策略拦截脚本
+      # Self test: the logic lives in scripts/ci/selftest.ps1 (UTF-8 with BOM, Chinese safe there)
+      # this step stays a single pure-ASCII invocation; -ExecutionPolicy Bypass avoids policy blocks on the runner
       - name: Self test / 自检
-        shell: powershell
-        run: |
-          $log = 'selftest.log'
-          & .\bin\FastDiskInfo.exe --selftest *> $log
-          $code = $LASTEXITCODE
-          Get-Content $log
-          Write-Host "selftest exit code = $code"
-
-          if ($code -eq 0) {
-            Write-Host '自检全绿 / self test passed with problems=0'
-            exit 0
-          }
-
-          # 只匹配逐条判定行末尾的 " FAIL" 与 SMOKE FAILED；不要用宽松的 FAIL 匹配，
-          # 否则 [RESULT] FAILED 这一汇总行也会被算成断言失败（缺 Everything 时必然出现该行）
-          # Only per-case verdict lines ending with " FAIL" and SMOKE FAILED count; a loose FAIL match would also hit
-          # the [RESULT] FAILED summary line, which always appears when Everything is missing
-          $failLines = @(Select-String -Path $log -Pattern '(^|\s)FAIL$|SMOKE FAILED')
-          $problemLine = Select-String -Path $log -Pattern 'problems=(\d+)' | Select-Object -Last 1
-          $problems = 999
-          if ($problemLine) { $problems = [int]$problemLine.Matches[0].Groups[1].Value }
-          $everythingGap = @(Select-String -Path $log -Pattern 'available=false').Count -gt 0
-
-          if ($problems -le 1 -and $everythingGap -and $failLines.Count -eq 0) {
-            Write-Host "::warning::自检在 CI 上因缺少 Everything 降级（problems=$problems），断言用例全部通过 / self test degraded only by the missing Everything on CI"
-            exit 0
-          }
-
-          Write-Host "::error::自检失败（problems=$problems，FAIL 行 $($failLines.Count) 条）/ self test failed"
-          exit 1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ci/selftest.ps1
 
       - name: Upload exe / 上传产物
         uses: actions/upload-artifact@v4
