@@ -269,6 +269,9 @@ $files = Get-ChildItem "$src\*.cs" | ForEach-Object { $_.FullName }
 - **必须是 `/target:exe`，不能是 `/target:winexe`**，否则 `--selftest` 没有控制台输出，等于看不见自检结果。
 - **源文件用通配收集，不要手写清单**：手写清单迟早和代码漂移（历史上就因为漏写一个源文件，导致「照抄编译命令必失败」）。
 
+也可直接 `powershell -File build.ps1`（PowerShell 7 上则为 `pwsh -File build.ps1`）：脚本封装了上面这条 csc 命令（源文件同样用 `src\*.cs` 通配收集），产物固定输出到 `bin\FastDiskInfo.exe`，适合一条命令构建。
+本机没有安装 .NET SDK（`dotnet build` 报 "No .NET SDKs were found"），因此仓库不提供 `.csproj`；装了 SDK 之后再补项目文件才有意义。
+
 ### 9.2 自检
 
 ```powershell
