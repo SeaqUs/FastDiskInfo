@@ -129,6 +129,7 @@ FastDiskInfo.exe --uninstall-autostart
 | `--include <C:,D:>` | 空 | 守护只管理列出的卷 |
 | `--no-inventory` | 否 | 不写清单文件 |
 | `--flush-dirs <N>` / `--flush-secs <N>` | `500` / `10` | 每 N 个目录或每 N 秒把进度落盘一次 |
+| `--scan-threads <N>` | `min(4, CPU)` | 并行目录枚举的线程数；`1` = 完全串行。只并行「目录列举」，journal / 清单 / 计数的写入顺序不变。实测本机 C 盘整盘（2.46M 条目、485.9 GB、`--engine direct`）**245.5 s → 223.6 s（约 -9%）**，同配置两次相差可达 10%，说明 SSD 上真正的瓶颈是清单 gzip 压缩与 journal 落盘；机械盘与网盘上收益预期更明显，写盘不吃紧时可试 8 |
 | `--progress-secs <N>` | `5` | 进度输出间隔 |
 | `--poll-secs <N>` / `--heartbeat-secs <N>` | `15` / `10` | 守护轮询与心跳间隔 |
 | `--debounce-secs <N>` | `60` | 常规卷事件的去抖时间 |

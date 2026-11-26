@@ -2592,6 +2592,9 @@ namespace FastDiskInfo
                 scanOptions.Resume = s_options.Resume;
                 scanOptions.FlushDirs = s_options.FlushDirs;
                 scanOptions.FlushSecs = s_options.FlushSecs;
+        // ④ 并行枚举线程数：命令行没给（0）时沿用 ScanOptions 的默认 min(4, CPU)
+        // ④ listing threads: keep ScanOptions' default of min(4, CPU) when the flag is absent
+        if (s_options.ScanThreads > 0) scanOptions.ScanThreads = s_options.ScanThreads;
                 scanOptions.ProgressSecs = s_options.ProgressSecs;
                 scanOptions.WriteInventory = s_options.WriteInventory;
                 scanOptions.MaxEntries = s_options.MaxEntries;

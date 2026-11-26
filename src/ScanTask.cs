@@ -29,6 +29,16 @@ namespace FastDiskInfo
         internal long MaxEntries = 0;          // 0 = 不限 / unlimited
         internal int SlowMs = 0;               // 每目录延迟毫秒，仅测试用 / per-directory delay, test only
         internal string Fingerprint = null;    // 卷指纹（守护传入）/ volume fingerprint passed in by the daemon
+        // ④ 并行预取的线程数：1 = 完全串行（旧行为），默认 min(4, CPU)；只并行「目录列举」，写盘顺序不变
+        // ④ prefetch threads: 1 means fully serial (the old behaviour), default min(4, CPU). Only the listings run in
+        // parallel; the order of everything written to disk stays the same.
+        internal int ScanThreads = ScanOptions.DefaultScanThreads();
+
+        internal static int DefaultScanThreads()
+        {
+            int cpu = Environment.ProcessorCount;
+            return cpu < 4 ? (cpu < 1 ? 1 : cpu) : 4;
+        }
     }
 
     internal sealed class ScanResult
@@ -286,6 +296,8 @@ namespace FastDiskInfo
 
             var counters = state.Counters;
             var buffer = new List<FoundEntry>(512);
+            // ④ 本层待预取的子目录（每层处理完就交给后台线程）/ ④ child directories to prefetch for this level
+            var prefetchDirs = new List<string>();
             var sw = Stopwatch.StartNew();
             int dirsSinceFlush = 0;
             DateTime lastFlush = DateTime.Now;
@@ -304,6 +316,15 @@ namespace FastDiskInfo
             Console.CancelKeyPress += handler;
 
             int rootLen = scanRoot.EndsWith(@"\", StringComparison.Ordinal) ? scanRoot.Length : scanRoot.Length + 1;
+
+            // ④ 并行目录列举：主循环仍是单线程 DFS，只是把「下一批子目录的列举」提前放到后台线程
+            // ④ parallel listings: the main loop stays a single-threaded DFS; only the next batch of child listings runs
+            // ahead on background threads
+            ScanPrefetcher prefetch = opt.ScanThreads > 1 ? new ScanPrefetcher(opt.ScanThreads) : null;
+            if (prefetch != null)
+            {
+                Log.Info("[scan] 并行目录枚举 threads=" + prefetch.Threads + "（写盘顺序不变 / write order unchanged）");
+            }
 
             try
             {
@@ -324,7 +345,10 @@ namespace FastDiskInfo
                     }
 
                     int err;
-                    DirectEnumerator.EnumerateChildren(dir, buffer, out err);
+                    if (prefetch == null || !prefetch.TryTake(dir, buffer, out err))
+                    {
+                        DirectEnumerator.EnumerateChildren(dir, buffer, out err);
+                    }
                     if (err != 0)
                     {
                         // 已知 Windows 保护目录（System Volume Information 等）在空盘上必然 E_ACCESSDENIED：
@@ -379,6 +403,7 @@ namespace FastDiskInfo
                                 string child = Path.Combine(dir, e.Name);
                                 stack.Add(child);
                                 journal.Append("push", child);
+                                if (prefetch != null) prefetchDirs.Add(child);
                             }
                         }
                         else
@@ -408,6 +433,18 @@ namespace FastDiskInfo
                     dirsSinceFlush++;
                     result.DirsScannedThisRun++;
                     dirsDone++;
+
+                    // ④ 把这一层要遍历的子目录交给后台预取（只影响耗时，不影响写盘顺序）。
+                    // 栈是 LIFO：最后 push 的子目录最先被处理，所以逆序提交，让「下一个要扫的」最先进预取队列。
+                    // ④ hand this level's child directories to the background prefetcher; only the wall clock changes.
+                    // The stack is LIFO, so the last pushed child is scanned first: submit in reverse so the directory
+                    // that is scanned next enters the prefetch queue first.
+                    if (prefetch != null && prefetchDirs.Count > 0)
+                    {
+                        prefetchDirs.Reverse();
+                        prefetch.Prefetch(prefetchDirs);
+                        prefetchDirs.Clear();
+                    }
 
                     // 测试专用：放慢扫描，便于在确定时机杀进程验证续跑
                     // test only: slow the walk down so a kill can be timed precisely
@@ -545,6 +582,17 @@ namespace FastDiskInfo
             {
                 Console.CancelKeyPress -= handler;
                 journal.Dispose();
+
+                // ④ 预取线程收尾并记录命中率（命中率过低说明磁盘已饱和，再加线程没有意义）
+                // ④ shut the prefetcher down and log its hit rate: a low rate means the disk is already saturated
+                if (prefetch != null)
+                {
+                    Log.Info(string.Format(CultureInfo.InvariantCulture,
+                        "[scan] 并行枚举收尾 threads={0} hits={1} misses={2}",
+                        prefetch.Threads, prefetch.Hits, prefetch.Misses));
+                    prefetch.Dispose();
+                    prefetch = null;
+                }
 
                 // ① 队列回收：只删 queue 文件，绝不动 state.json；失败只告警，不影响扫描结果与退出码
                 // ① reclaim the queue: only the queue file is removed, never state.json. A failure only warns and never

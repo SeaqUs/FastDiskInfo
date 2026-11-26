@@ -84,6 +84,7 @@ namespace FastDiskInfo
         internal string Subtree = null;        // --subtree <相对路径> 只扫子树 / scan a subtree only
         internal int FlushDirs = 500;          // --flush-dirs 每 N 个目录落盘一次 / persist every N directories
         internal int FlushSecs = 10;           // --flush-secs 每 N 秒落盘一次 / persist every N seconds
+        internal int ScanThreads = 0;          // --scan-threads 并行目录枚举线程数（0 = 用默认 min(4,CPU)）/ listing threads, 0 = default
         internal int ProgressSecs = 5;         // --progress-secs 进度输出间隔 / progress interval
         internal bool WriteInventory = true;   // --no-inventory 关闭清单 / disable the inventory file
         internal long MaxEntries = 0;          // --max-entries 上限（测试用）/ entry cap for tests
@@ -188,6 +189,7 @@ namespace FastDiskInfo
             sb.AppendLine("  --subtree <相对路径> 只扫盘内某个子树 / scan one subtree under the drive root");
             sb.AppendLine("  --flush-dirs <N>    每 N 个目录落盘一次，默认 500 / persist every N directories");
             sb.AppendLine("  --flush-secs <N>    每 N 秒落盘一次，默认 10 / persist every N seconds");
+            sb.AppendLine("  --scan-threads <N>  并行目录枚举线程数，默认 min(4,CPU)，1=串行 / parallel listing threads, 1 = serial");
             sb.AppendLine("  --progress-secs <N> 进度输出间隔，默认 5 / progress interval, default 5");
             sb.AppendLine("  --no-inventory      不写清单文件 / do not write the inventory file");
             sb.AppendLine("  --max-entries <N>   条目上限（测试用，0=不限）/ entry cap for tests");
@@ -409,6 +411,20 @@ namespace FastDiskInfo
                         return o;
                     }
                     o.FlushSecs = n;
+                    continue;
+                }
+                if (string.Equals(key, "--scan-threads", StringComparison.OrdinalIgnoreCase))
+                {
+                    // ④ 并行目录枚举的线程数：1 = 串行（旧行为），上限 16 防止把机械盘/host 打满
+                    // ④ listing threads: 1 is the old serial behaviour; the upper bound keeps a spinning disk or a host busy
+                    string v = NextValue(args, ref i);
+                    int n;
+                    if (v == null || !int.TryParse(v, out n) || n < 1 || n > 16)
+                    {
+                        o.ParseError = "--scan-threads 需要 1..16 的整数 / --scan-threads needs an integer in 1..16";
+                        return o;
+                    }
+                    o.ScanThreads = n;
                     continue;
                 }
                 if (string.Equals(key, "--progress-secs", StringComparison.OrdinalIgnoreCase))
