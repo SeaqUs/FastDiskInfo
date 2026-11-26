@@ -93,6 +93,15 @@ namespace FastDiskInfo
         // built-in default of five.
         private static int s_maxNoteDepth = ConfigStore.DefaultIndexDepth;
 
+        // 用户是否在命令行显式给了 --depth：显式降层数时允许笔记数减少（③）
+        // whether --depth was given explicitly: an explicit lower depth is allowed to write fewer notes (③)
+        private static bool s_depthExplicit;
+
+        internal static void SetDepthExplicit(bool explicitDepth)
+        {
+            s_depthExplicit = explicitDepth;
+        }
+
         // 设置层数（越界一律夹到 1..5，保证任何调用路径都拿不到非法值）
         // set the depth; anything out of range is clamped into 1..5 so no call path can install an illegal value
         internal static void SetMaxNoteDepth(int depth)
@@ -495,8 +504,10 @@ namespace FastDiskInfo
                     collisions[0], collisions[1]));
             }
 
-            // R2-01 第二道闸门：与本轮计划笔记数比较，归零或骤减（不足一半）一律拒绝
-            // R2-01 second gate: refuse when the planned note count is zero or drops below half of the previous run
+            // R2-01 第二道闸门：与本轮计划笔记数比较，归零或骤减（不足一半）一律拒绝。
+            // 例外：用户显式降 --depth 时笔记数本来就会减少，那不是清单出了问题，只提示不拒绝（③）。
+            // R2-01 second gate: refuse when the planned note count is zero or drops below half of the previous run.
+            // Exception: an explicit lower --depth legitimately writes fewer notes, so that case only warns (③).
             stats.PlannedNotes = CountPlannedNotes(root);
             if (inventoryProblem == null && previous != null && previous.Notes.Length > 0)
             {
@@ -508,9 +519,20 @@ namespace FastDiskInfo
                 }
                 else if (stats.PlannedNotes * 2 < prevNotes)
                 {
-                    inventoryProblem = string.Format(CultureInfo.InvariantCulture,
+                    string fewer = string.Format(CultureInfo.InvariantCulture,
                         "本轮计划 {0} 篇，不足上一轮 {1} 篇的一半 / this run plans {0} notes, fewer than half of the previous {1}",
                         stats.PlannedNotes, prevNotes);
+                    if (s_depthExplicit)
+                    {
+                        // 显式降层数：这是用户要求的效果，不是清单损坏
+                        // an explicit lower depth is the requested effect, not a damaged inventory
+                        Log.Warn("[render] 显式 --depth 生效，笔记数按层数减少（" + fewer +
+                                 "）；旧的高层笔记文件不会被本次渲染更新 / explicit --depth in effect: " + fewer);
+                    }
+                    else
+                    {
+                        inventoryProblem = fewer;
+                    }
                 }
             }
 

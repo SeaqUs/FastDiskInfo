@@ -216,6 +216,21 @@ FastDiskInfo.exe --uninstall-autostart
 - `*.stale-<时间戳>\` 是命名方案或指纹变旧之后留下的旧目录，确认没用了可以直接删。
 - 用 Obsidian 把 `<out>` 直接打开为仓库即可，`.obsidian` 会自己生成。
 
+### 渲染规模控制 / Render scale
+
+笔记层数由 `--depth 1..5` 控制（优先级：`--depth` > `config.json` 的 `indexDepth` > 内置默认 5）。层数越少，独立笔记文件越少，更深的内容折叠进祖先笔记。
+
+实测对比（同一份清单，8,657 个文件、326 个目录，本机样本、仅供参考）：
+
+| `--depth` | 笔记数 | 产出 md 文件 | 产出总字节 |
+| --- | --- | --- | --- |
+| 2 | 47 | 48 | 约 902 KB |
+| 5（默认） | 147 | 124 | 约 921 KB |
+
+两点结论：**降层数主要减少文件数，几乎不减少字节数**——链接都集中在每个卷的 `*_index.md` 里（本机 C 盘实测单个 index 有 31,201 条链接），所以「5,000 个小文件的元数据压力」远大于它们的体积本身；如果你在意的是文件数（SSD 元数据、同步工具开销），降 `--depth` 是最直接的办法。显式给出 `--depth` 时，渲染不再把「本轮笔记数少于上一轮」当成清单损坏而拒绝（只有清单缺失/为空/格式异常才拒绝）。
+
+Note depth is set with `--depth 1..5` (explicit `--depth` beats `config.json`'s `indexDepth`, which beats the built-in default of 5). A lower depth writes fewer standalone notes and folds deeper content into its ancestors. Measured on the author's machine for one inventory (8,657 files, 326 directories): depth 2 gives 47 notes / 48 md files / ~902 KB, depth 5 gives 147 notes / 124 md files / ~921 KB — **a lower depth cuts the number of files far more than the number of bytes**, because the links live in each volume's `*_index.md`. An explicit `--depth` is no longer refused when this run plans fewer notes than the previous one.
+
 ## 7. 常见问题
 
 **第一次扫描很慢？**

@@ -203,6 +203,9 @@ namespace FastDiskInfo
                                 : (cfg != null ? "config.json/indexDepth" : "默认 / default");
             s_options.IndexDepth = ConfigStore.ResolveIndexDepth(s_options.IndexDepth, s_options.DepthExplicit, cfg);
             Renderer.SetMaxNoteDepth(s_options.IndexDepth);
+            // ③ 记录 --depth 是否显式给出：显式降层数时渲染不再把「笔记数少于上一轮」当成清单损坏
+            // ③ record whether --depth was explicit so an intentional lower depth is not refused as a shrunk inventory
+            Renderer.SetDepthExplicit(s_options.DepthExplicit);
             Log.Info("[config] 笔记层数 / note depth: " + s_options.IndexDepth.ToString(CultureInfo.InvariantCulture) +
                      " (来源 / source: " + depthSource + ")");
 
