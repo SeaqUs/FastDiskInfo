@@ -264,7 +264,7 @@ U: 容量 24TB（已用约 1.4TB），CloudFS 虚拟文件系统。实测枚举�
 - 环境实测结论（第二节，全部为本轮实测）。
 - 联网调研结论（第三节）。
 - 本设计文档。
-- 探针程序：`probe/EverythingProbe.cs`（窗口/管道/DLL 可达性）、`probe/WmProbe.cs`（首版查询，布局错误已废弃）、`probe/Query2Probe.cs`（QUERY2W 可行性 + 盘规模）、`probe/HexProbe.cs`（回复布局精确判定）。
+- 探针程序（源码现置于 `_internal/probe/`，属内部资料、不纳入版本控制）：`EverythingProbe.cs`（窗口/管道/DLL 可达性）、`WmProbe.cs`（首版查询，布局错误已废弃）、`Query2Probe.cs`（QUERY2W 可行性 + 盘规模）、`HexProbe.cs`（回复布局精确判定）。
 
 未能完成（受沙箱限制，如实记录）：
 - 无法写 `C:\FastDiskInfo\`：无法产出真实索引样例。
