@@ -8,7 +8,7 @@
 
 - 平台：Windows x64（只依赖系统自带的 .NET Framework 4.0 或更高版本）
 - 形态：**单个 exe，零外部依赖**，拷过去就能用（命令行程序，参数见第 4 节）
-- 许可：MIT（见 [LICENSE](LICENSE)）
+- 许可：**PolyForm Noncommercial 1.0.0**（source-available，非开源；见 [LICENSE](LICENSE)）
 - 版本：0.1.0
 
 ---
@@ -319,9 +319,39 @@ tmp\                本地编译与测试产物（不进版本库）
 
 ## 10. 许可
 
-MIT。见 [LICENSE](LICENSE)。Copyright (c) 2026 SeaqUs。
+本项目采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)**。Copyright (c) 2026 SeaqUs。
+
+**这是 source-available（源码公开），不是 open source（开源）。** PolyForm Noncommercial 1.0.0 未通过 OSI 认证，不属于 OSI 定义的开源许可；源码公开是为了让使用者能审计、构建、二次开发，而不是放弃商业权利。
+
+**免费使用范围（非商业）**：个人使用、研究与实验、测试、学习、业余爱好项目、私人娱乐；以及注册慈善机构、教育机构、公共研究机构、公共安全或卫生机构、环保机构、政府机构的非商业使用。
+
+**商业用途需另行授权**：如果你要在公司内部生产环境使用、或把它（含二次开发版本）用于任何产生收入的产品与服务，请通过仓库 Issues 或主页联系方式提出申请，说明使用场景与规模。
+
+其它两点常被问到的事实：本项目**不内嵌 Everything**（只在检测到它正在运行时通过 WM_COPYDATA 借用其索引，否则自动退回直枚举，见第 11 节）；运行时只依赖 Windows 自带的 .NET Framework，不随包分发任何第三方代码。
 
 ---
+
+## 11. 可选加速器：Everything
+
+程序自带的直枚举引擎零依赖、开箱即用，但它要真的把目录树走一遍，大盘会慢。若本机安装了 [Everything](https://www.voidtools.com/)，程序会**自动**借用它的索引，速度提升明显——**不需要安装 Everything SDK，也不需要管理员权限**。
+
+- **怎么通信**：只用 `WM_COPYDATA`（`QUERY2W = 18`，协议常量来自 Everything SDK 的 `everything_ipc.h`）向**正在运行的** Everything 窗口发查询。程序**不内嵌、不加载** Everything 的 DLL，也**不建命名管道**，Everything 关掉就完全不涉及它。
+- **装了并在运行**：自动使用其索引，日志里是 `engine=everything`。
+- **没装或没运行**：自动退回直枚举，日志里是 `engine=direct reason='everything unavailable'`，**功能完全一致**（同样的清单、同样的笔记、同样的双链），只是慢一些。
+- **只索引 NTFS 固定盘**：Everything 默认不索引 exFAT 的 U 盘、读卡器等可移动介质，这些卷实际上**总是**走直枚举，属正常现象。
+
+本机实测对比（**本机样本、仅供参考**，你的机器与文件数不同，数字会变）：
+
+| 引擎 | 规模 | 耗时 |
+| --- | --- | --- |
+| 直枚举 | 1,911,433 个文件 / 488 GB | 549.7 s（约 3,478 文件/秒） |
+| Everything 索引 | 2,495,344 条条目 | 179.7 s |
+
+设置窗口里会直接显示当前引擎状态（「扫描引擎：Everything（已连接）」或「扫描引擎：直枚举（未检测到 Everything）」），守护启动横幅也会打印一行汇总，便于判断「这次为什么慢」。
+
+## 12. 开发工具说明
+
+本项目在开发过程中使用 AI 编程助手（DeepSeek 系列模型 / DeepSeek Harness）辅助编写、审查与测试代码。**全部代码的著作权归仓库作者所有**，AI 工具不享有著作权，也不是本项目的版权人或共同作者。AI 辅助产生的代码在合并前均经过构建、自检与人工复核。
 
 ## English
 
@@ -338,12 +368,26 @@ MIT。见 [LICENSE](LICENSE)。Copyright (c) 2026 SeaqUs。
 - Start with Windows is handled by the exe itself through the `HKCU\...\Run` key: `--install-autostart`, `--uninstall-autostart`, `--autostart-status`, or just tick the box in the tray settings window. It is idempotent and needs no elevation.
 - Two scan engines: Everything's WM_COPYDATA IPC (fastest, needs Everything running) and direct `FindFirstFileExW` enumeration (zero dependencies), with automatic fallback.
 - Build with the bundled .NET Framework `csc.exe` (section 9); `/target:exe` is required so `--selftest` can print to the console.
-- Licensed under MIT.
+- Source-available under the PolyForm Noncommercial License 1.0.0 (not an OSI-approved open source licence); commercial use requires a separate licence.
 
 Quick start: put the exe in a permanent folder and double click it — the tray icon appears and the settings window opens.
 Tick the volumes you want tracked and save (ticking "Start with Windows" as well is a good idea). The index itself is
 produced by the resident daemon, so either let the logon entry start it or run `--install-autostart` / `--daemon --out <dir>`
 by hand. Finally open `<out>` as an Obsidian vault and start at `_全部存储设备.md`.
+
+### Optional accelerator: Everything
+
+The bundled direct enumerator needs nothing installed, but it has to walk the whole tree, which is slow on large disks. If [Everything](https://www.voidtools.com/) is installed **and running**, the program automatically borrows its index — **no Everything SDK, no administrator rights**.
+
+- It talks to the running Everything window over `WM_COPYDATA` (`QUERY2W = 18`, constants from the Everything SDK's `everything_ipc.h`). It never embeds or loads Everything's DLL and never opens a named pipe; with Everything closed, it is not involved at all.
+- Everything running: its index is used (`engine=everything`). Not installed or not running: automatic fallback to direct enumeration (`engine=direct reason='everything unavailable'`) with identical output, just slower.
+- Everything indexes NTFS fixed disks only by default, so exFAT USB sticks and card readers always go through direct enumeration.
+- Measured on the author's machine (**a sample, for reference only**): direct enumeration 1,911,433 files / 488 GB in 549.7 s (~3,478 files/s); Everything index 2,495,344 entries in 179.7 s.
+- The settings window shows the current engine ("Scan engine: Everything (connected)" or "Scan engine: direct (Everything not detected)"), and the daemon startup banner prints a one-line summary.
+
+### Development tooling
+
+AI coding assistants (DeepSeek models / DeepSeek Harness) were used to help write, review and test code. **Copyright in all code remains with the repository author**; the AI tools hold no copyright and are neither the licensor nor co-authors of this project. Every AI-assisted change was built, self-tested and reviewed by hand before being merged.
 
 ## 脱敏占位符说明 / Redaction placeholders
 

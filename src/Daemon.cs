@@ -197,6 +197,10 @@ namespace FastDiskInfo
                 Program.AppVersion, opt.OutRoot, string.Join(",", opt.Include.ToArray()),
                 opt.PollSecs, opt.HeartbeatSecs, opt.DebounceSecs, opt.StartupScan));
 
+            // 引擎汇总：首次判定前先说明「当前机器会用哪个引擎」，便于排查「这次为什么慢」
+            // an engine summary before the first decision, so a slow run can be explained at a glance
+            Log.Info("[daemon] 扫描引擎 / scan engine: " + SettingsForm.EngineStatusText());
+
             var poll = new PollVolumeWatcher();
             poll.Prime();
             // 交给事件处理做「噪声识别」的交叉核对 / handed to the event handler so it can cross-check phantom arrivals

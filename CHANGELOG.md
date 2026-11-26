@@ -14,6 +14,9 @@
 | — | 网盘统一按 `--max-age-hours` 复查（本机 360 小时 = 15 天），`--network-rescan-hours` 降级为「仅解析 + 启动 WARN」 | `src\Args.cs`、`src\Daemon.cs`、`src\ScanPolicy.cs` | — |
 | — | 网盘禁止设为常驻盘：设置页勾不上并标注、向导列表标注「网盘不常驻」且 Apply 跳过、`config.json` 残留网盘条目加载时忽略并 WARN、保存时清理 | `src\TrayLogic.cs`、`src\SettingsForm.cs`、`src\ConfigWizard.cs`、`src\Config.cs` | — |
 | — | 自检新增用例：free-differs（非常驻盘可用空间变动必判不同）、free-same（常驻盘必判相同）、free-unknown（`-` 占位不判变化）、network-place（网盘必为占位）、live-shape（真实卷指纹形状）、live-rows-net（真实网盘行不可勾选）、network-entry（配置忽略 + 保存清理）、net-rescan-depr 与 depr-warn-text（废弃参数只解析 + WARN 文案） | `src\Program.cs` | — |
+| — | 许可证更换：`License: MIT -> PolyForm Noncommercial 1.0.0（禁止未经授权的商业使用）`。此前以 MIT 发布的副本仍受当时的 MIT 约束；本仓库自本次提交起适用新许可 | `LICENSE`、`README.md`、`CONTRIBUTING.md` | — |
+| — | 新增 `CONTRIBUTING.md`：提交 PR 即视为同意贡献以 PolyForm Noncommercial 1.0.0 发布，并允许版权方另行以其他许可（含商业许可）分发 | `CONTRIBUTING.md` | 新建 |
+| — | 引擎可见性：设置窗口新增一行只读引擎状态、守护启动横幅补引擎汇总、README 新增「可选加速器：Everything」一节（不内嵌 DLL、不建管道，仅 WM_COPYDATA）、DEPLOYMENT 补一句可选安装建议 | `src\SettingsForm.cs`、`src\Daemon.cs`、`README.md`、`docs\DEPLOYMENT.md` | — |
 | — | README / DEPLOYMENT / DESIGN / `--help` 文本同步 | `README.md`、`docs\DEPLOYMENT.md`、`DESIGN.md`、`src\Args.cs` | — |
 
 ## 2026-11-10 09:06-09:26 第一阶段（设计）

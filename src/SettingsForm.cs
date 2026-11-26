@@ -58,6 +58,12 @@ namespace FastDiskInfo
         private readonly Label _depthLabel = new Label();
         private readonly Label _outRootHint = new Label();
 
+        // ---- 扫描引擎状态 / the scan engine status ----
+        // 只读显示，打开窗口时刷新一次；放在索引设置区最后一行，便于用户判断「这次为什么慢」
+        // read only, refreshed when the window opens, placed on the last row of the index area so users can tell why a
+        // run was slow
+        private readonly Label _engineLabel = new Label();
+
         // ---- 开机自启 / start with Windows ----
         // 勾选框与状态提示 / the tick box and the state hint
         private readonly CheckBox _autoStartBox = new CheckBox();
@@ -161,7 +167,7 @@ namespace FastDiskInfo
         {
             var panel = new Panel();
             panel.Dock = DockStyle.Bottom;
-            panel.Height = 150;
+            panel.Height = 178;
             panel.Padding = new Padding(0);
 
             // 第一行：索引输出目录 / first row: the index output root
@@ -242,7 +248,29 @@ namespace FastDiskInfo
             panel.Controls.Add(depthHint);
             panel.Controls.Add(_autoStartBox);
             panel.Controls.Add(_autoStartHint);
+
+            // 第四行：扫描引擎状态（只读，无交互控件、不进配置文件）
+            // fourth row: the scan engine status, read only, no interactive control and nothing written to the configuration
+            _engineLabel.Text = "扫描引擎 / scan engine: " + EngineStatusText();
+            _engineLabel.Location = new Point(12, 148);
+            _engineLabel.Size = new Size(664, 22);
+            _engineLabel.ForeColor = Color.DimGray;
+            _engineLabel.TextAlign = ContentAlignment.MiddleLeft;
+            panel.Controls.Add(_engineLabel);
             return panel;
+        }
+
+        // 当前扫描引擎的描述：Everything 在运行就用其索引，否则退回直枚举（功能一致，只是慢）
+        // a description of the current scan engine: Everything's index while it runs, otherwise direct enumeration with the
+        // same output, only slower
+        internal static string EngineStatusText()
+        {
+            // 探测只是 FindWindow：不建立连接、不加载 DLL、不建管道 / the probe is FindWindow only, so no connection, no DLL and no pipe
+            if (EverythingClient.IsAvailable())
+            {
+                return "Everything（已连接 / connected）";
+            }
+            return "直枚举（未检测到 Everything / not detected）";
         }
 
         // 数字框的取值范围不允许越界值（配置里若被改坏过，这里先夹住再显示）

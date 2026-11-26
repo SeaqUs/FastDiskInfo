@@ -172,3 +172,7 @@ C:\FastDiskInfo\FastDiskInfo.exe --daemon --out C:\FastDiskInfo
 ---
 
 相关文档：[README](../README.md)、[DESIGN](../DESIGN.md)、[CHANGELOG](../CHANGELOG.md)。
+
+## 10. 可选加速器：Everything（建议安装）
+
+大盘首次全量扫描时，装一个 [Everything](https://www.voidtools.com/) 会明显更快：程序检测到它在运行就自动借用其索引（只用 `WM_COPYDATA`，不内嵌 DLL、不建命名管道、不需要 Everything SDK、不需要管理员权限），没装或没运行则自动退回直枚举，功能完全一致。参考量级见 [README](../README.md) 第 11 节的本机实测（本机样本，仅供参考）。注意 Everything 默认只索引 NTFS 固定盘，exFAT 的 U 盘与读卡器总是走直枚举。
