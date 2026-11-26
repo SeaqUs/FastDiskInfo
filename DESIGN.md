@@ -668,7 +668,7 @@ FastDiskInfo.exe --daemon
 ### 24.2 三层抑制
 
 1. **噪声识别（主修）**：WMI 到达事件到达时，若该盘符在**上一次轮询快照**里就已经存在，且期间没有收到过它的移除事件，判为噪声——只记 INFO，不触发扫描。依据是「轮询一直看得见它 = 它没有离开过」。
-2. **网络卷额外约束**：`DriveType.Network` 的卷，必须见过**「移除 → 到达」配对**，或距上次扫描超过 `--network-rescan-hours`（默认 6 小时）才允许重扫；网络卷的去抖单独用 `--network-debounce-secs`（默认 600 秒，其余卷仍是 60 秒）。
+2. **网络卷额外约束**：`DriveType.Network` 的卷，必须见过**「移除 → 到达」配对**才允许按事件重扫；没有配对时只按 `--max-age-hours` 周期复查（2026-11-26 起 `--network-rescan-hours` 已废弃，仅保留解析并打 WARN）。网络卷的去抖单独用 `--network-debounce-secs`（默认 600 秒，其余卷仍是 60 秒）。
 3. **心跳标签只在真处理时写**：`LastEvent` 原先在 `OnArrival` 入口就写，于是被去抖/忽略吞掉的重复事件会覆盖标签，造成「心跳说 poll、日志说 wmi」的自相矛盾。现在只有事件**真的被接受并安排扫描**时才写。
 
 ### 24.3 为什么不会把热插拔修死
@@ -858,7 +858,7 @@ FastDiskInfo.exe --daemon
 
 ### 28.3 为什么网络盘不受影响
 
-网络盘已有 `--network-rescan-hours`（默认 **6 小时**）的刷新语义，并且还要与「移除 -> 到达」配对规则一起看。若把 15 天阈值套到网盘上，反而比现在的 6 小时**更慢**，等于把既有的关键能力削弱。因此生效范围由 `ScanPolicy.IsAgeRefreshScope` 卡死：只有 `DriveType.Fixed` 与 `DriveType.Removable` 在范围内，`Network` 与 `CDRom` 明确排除。
+2026-11-26 规则变更：网盘统一改由 `--max-age-hours` 管辖（与常驻盘同一口径，本机 360 小时 = 15 天），原 `--network-rescan-hours` 废弃（仅保留解析 + 启动 WARN），并且**网盘禁止设为常驻盘**。因此 `ScanPolicy.IsAgeRefreshScope` 的范围是 `Fixed` / `Removable` / `Network`，`CDRom` 仍排除。
 
 ### 28.4 为什么必须做卷存在性前置判定
 
@@ -939,7 +939,7 @@ ConfigStore       { DefaultPath(outRoot), Load(path), Save(path, cfg) }
 | --- | --- |
 | **勾选**（在 `PersistentVolumes` 里） | 守护启动时参与检查；**受 `--max-age-hours` 定期刷新管辖** |
 | **未勾选** | 维持今天的现有行为：插入到达 → 指纹比对 → 决定是否扫。**不因未勾选就完全不理** |
-| 网络盘 | 两种情况下都仍走 `--network-rescan-hours`（默认 6 小时），不受 `--max-age-hours` 影响 |
+| 网络盘 | 统一走 `--max-age-hours`（本机 15 天）；不能设为常驻盘，指纹末字段固定填 `-` 占位 |
 
 因此 `--max-age-hours` 的生效范围从「所有 Fixed/Removable」**收窄为「仅常驻盘」**：`IsAgeRefreshCandidate` 里增加了 `s_config.IsPersistent(VolumeIdentity.Serial8(drive))` 闸门。
 

@@ -86,6 +86,14 @@ namespace FastDiskInfo
         public bool Add(PersistentVolume v)
         {
             if (v == null || string.IsNullOrEmpty(v.Serial)) return false;
+            // 网盘不允许常驻（2026-11-26 规则）：这里再兜一层，GUI 之外调用也不会写进来
+            // network volumes must never be persistent (rule of 2026-11-26): guard here too so non-GUI callers cannot
+            if (ConfigStore.IsNetworkType(v.DriveType))
+            {
+                Log.Warn("[config] 网盘不支持常驻，已忽略该条目 / network volumes cannot be persistent, entry ignored: serial=" +
+                         v.Serial + " type=" + v.DriveType);
+                return false;
+            }
             string serial = v.Serial.Trim();
             if (serial.Length == 0) return false;
             if (IsPersistent(serial)) return false;
@@ -171,6 +179,33 @@ namespace FastDiskInfo
         // 内置默认输出根 / the built-in default output root
         internal const string DefaultOutRoot = @"C:\FastDiskInfo";
 
+        // 卷类型字符串是否表示网盘（与 DriveInfo.DriveType.Network 同名，忽略大小写）
+        // whether a volume type string means a network volume (same name as DriveInfo.DriveType.Network, case-insensitive)
+        internal static bool IsNetworkType(string driveType)
+        {
+            if (string.IsNullOrEmpty(driveType)) return false;
+            return string.Equals(driveType.Trim(), "Network", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 清理常驻清单里的网盘条目（2026-11-26 规则：网盘禁止常驻），返回清理条数
+        // drops network entries from the persistent list (rule of 2026-11-26) and returns how many were removed
+        internal static int RemoveNetworkEntries(VolumeConfig cfg)
+        {
+            if (cfg == null || cfg.PersistentVolumes == null) return 0;
+            int removed = 0;
+            for (int i = cfg.PersistentVolumes.Count - 1; i >= 0; i--)
+            {
+                PersistentVolume v = cfg.PersistentVolumes[i];
+                if (v == null) continue;
+                if (!IsNetworkType(v.DriveType)) continue;
+                Log.Warn("[config] 保存时清理网盘常驻条目 / dropping a network volume while saving: serial=" + v.Serial +
+                         " letter=" + v.Letter + " type=" + v.DriveType);
+                cfg.PersistentVolumes.RemoveAt(i);
+                removed++;
+            }
+            return removed;
+        }
+
         // 默认路径：<outRoot>\config.json / default path: <outRoot>\config.json
         public static string DefaultPath(string outRoot)
         {
@@ -218,6 +253,10 @@ namespace FastDiskInfo
         {
             if (string.IsNullOrEmpty(path)) throw new ArgumentNullException("path");
             if (cfg == null) cfg = new VolumeConfig();
+
+            // 落盘前顺手清理历史遗留的网盘常驻条目（2026-11-26 规则：网盘禁止常驻）
+            // clean up historical network entries before writing (rule of 2026-11-26: network volumes cannot be persistent)
+            RemoveNetworkEntries(cfg);
 
             string dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
@@ -441,7 +480,24 @@ namespace FastDiskInfo
                 string obj = text.Substring(ob, oe - ob + 1);
                 PersistentVolume v = ParseVolume(obj);
                 if (v == null) return null;
-                if (!string.IsNullOrEmpty(v.Serial)) cfg.PersistentVolumes.Add(v);
+                if (!string.IsNullOrEmpty(v.Serial))
+                {
+                    // 历史配置里可能残留网盘条目：2026-11-26 起网盘禁止常驻，加载时忽略并告警，
+                    // 下次保存时由 Save 顺手清理（内存里也不保留，否则设置页还会显示它已常驻）
+                    // a historical configuration may still hold a network volume: since 2026-11-26 network volumes
+                    // cannot be persistent, so the entry is ignored with a WARN and cleaned up on the next save. It is
+                    // not kept in memory either, otherwise the settings window would still show it as persistent.
+                    if (ConfigStore.IsNetworkType(v.DriveType))
+                    {
+                        Log.Warn("[config] 网盘不支持常驻，已忽略配置里的该条目 / network volumes cannot be persistent, " +
+                                 "the configuration entry is ignored: serial=" + v.Serial + " letter=" + v.Letter +
+                                 " type=" + v.DriveType);
+                    }
+                    else
+                    {
+                        cfg.PersistentVolumes.Add(v);
+                    }
+                }
                 pos = oe + 1;
             }
             return cfg;

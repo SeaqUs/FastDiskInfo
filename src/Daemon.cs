@@ -50,7 +50,12 @@ namespace FastDiskInfo
         // 网络卷（网盘）的去抖时长与「无移除配对时」的最短重扫间隔（小时）
         // network volumes: debounce length and the minimum rescan interval when no removal/arrival pair was seen
         internal int NetworkDebounceSecs = 600;
+        // 已废弃：网盘不再按本阈值复查（2026-11-26 起改由 MaxAgeHours 统一管辖），值只用于启动告警
+        // deprecated: network volumes are no longer refreshed by this threshold (MaxAgeHours governs them since
+        // 2026-11-26); the value only feeds the startup warning
         internal double NetworkRescanHours = 6.0;
+        // 用户是否显式给了 --network-rescan-hours / whether --network-rescan-hours was given explicitly
+        internal bool NetworkRescanHoursSet = false;
         // 固定盘 / 可移动盘定期刷新阈值（小时），0 = 禁用 / periodic refresh threshold in hours, 0 disables it
         internal double MaxAgeHours = 0.0;
         // 常驻盘配置文件路径；null 用默认 <out>\\config.json / configuration path, null means the default <out>\\config.json
@@ -146,14 +151,19 @@ namespace FastDiskInfo
                              " addedAt=" + pv.AddedAt);
                 }
             }
+            // --network-rescan-hours 自 2026-11-26 起不再生效：网盘改由 --max-age-hours 统一管辖。
+            // 保留解析只为避免老配置直接报错退出，这里显式告警，免得有人以为它还在起作用。
+            // --network-rescan-hours has had no effect since 2026-11-26: network volumes are governed by
+            // --max-age-hours now. Parsing is kept so old configurations do not fail to start; this WARN makes it clear.
+            string obsoleteNote = ObsoleteNetworkRescanNote(opt);
+            if (obsoleteNote != null) Log.Warn(obsoleteNote);
             if (opt.ChildStuckSeconds > 0)
             {
                 // 测试钩子同时缩短「状态停滞」阈值，便于用几秒钟验证回收逻辑
                 // the test hook shortens the stale-state threshold too, so reaping can be verified within seconds
                 ChildStuckAfter = TimeSpan.FromSeconds(opt.ChildStuckSeconds);
                 ChildStateStaleAfter = TimeSpan.FromSeconds(Math.Min(opt.ChildStuckSeconds, 5));
-            }
-            s_stateDir = Path.Combine(opt.OutRoot, "_state");
+            }            s_stateDir = Path.Combine(opt.OutRoot, "_state");
             if (!Directory.Exists(s_stateDir)) Directory.CreateDirectory(s_stateDir);
 
             // 单实例：同一份输出根只允许一个守护 / singleton: one daemon per output root
@@ -339,12 +349,17 @@ namespace FastDiskInfo
             why = null;
             if (s_opt == null || s_opt.MaxAgeHours <= 0) return false;
             if (st == null || st.ScanState != "complete" || string.IsNullOrEmpty(st.FinishedAt)) return false;
-            // 定期刷新只作用于「用户勾选的常驻盘」：未勾选的盘维持既有行为（插入到达 -> 指纹比对 -> 决定是否扫）
-            // the periodic refresh only applies to volumes the user marked persistent; everything else keeps the current
-            // behaviour: arrival, fingerprint comparison, then a decision whether to scan
-            if (s_config == null || !s_config.IsPersistent(VolumeIdentity.Serial8(drive))) return false;
+            // 定期刷新作用于「用户勾选的常驻盘」与「全部网盘」：
+            // 2026-11-26 规则变更后，网盘禁止设为常驻盘，但网盘同样由 --max-age-hours 管辖（本机 15 天），
+            // 所以这里对网盘放行；其余未勾选的固定/可移动盘维持既有行为（插入到达 -> 指纹比对 -> 决定是否扫）。
+            // The periodic refresh applies to user-selected persistent volumes and to every network volume: since the
+            // 2026-11-26 rule change network volumes can no longer be persistent yet they are still governed by
+            // --max-age-hours (15 days here), so they pass here; other non-persistent fixed/removable volumes keep the
+            // current behaviour: arrival, fingerprint comparison, then a decision whether to scan.
             DriveType type;
             if (!TryGetDriveType(drive, out type)) return false;
+            bool persistent = s_config != null && s_config.IsPersistent(VolumeIdentity.Serial8(drive));
+            if (!persistent && type != DriveType.Network) return false;
             if (!ScanPolicy.IsAgeRefreshScope(type)) return false;
             DateTime now = DateTime.UtcNow;
             double hours;
@@ -499,8 +514,14 @@ namespace FastDiskInfo
             s_lastRemovalUtc[drive] = DateTime.UtcNow;
         }
 
-        // 网络卷的重扫规则：必须见过「移除 -> 到达」配对，或距上次扫描超过阈值，否则视为噪声
-        // network volumes only rescan after a real removal/arrival pair, or when the last scan is older than the threshold
+        // 网络卷的重扫规则：必须见过「移除 -> 到达」配对，否则视为噪声（交给 --max-age-hours 定期复查）。
+        // 2026-11-26 规则变更：网盘不再按 --network-rescan-hours（原默认 6 小时）复查，改由 --max-age-hours 管辖
+        // （本机 360 小时 = 15 天），所以这里删掉了「距上次扫描超过 N 小时就放行」的旧分支——网盘的定期刷新
+        // 统一由 IsAgeRefreshCandidate + 每小时到期检查承担。
+        // network volumes only rescan after a real removal/arrival pair, otherwise the arrival counts as noise and the
+        // periodic --max-age-hours check takes over. Rule change on 2026-11-26: network volumes no longer refresh on
+        // --network-rescan-hours (6 hours by default) but on --max-age-hours (360 hours here), so the old "older than N
+        // hours means allow" branch is gone; the periodic refresh is IsAgeRefreshCandidate plus the hourly due check.
         private static bool NetworkArrivalAllowed(string drive, DriveRuntime rt, out string why)
         {
             why = null;
@@ -512,11 +533,9 @@ namespace FastDiskInfo
                 return true;
             }
             if (rt.LastHandledUtc == DateTime.MinValue) return true;
-            double hours = (DateTime.UtcNow - rt.LastHandledUtc).TotalHours;
-            if (hours >= s_opt.NetworkRescanHours) return true;
             why = string.Format(CultureInfo.InvariantCulture,
-                "网络卷既没有移除配对，距上次扫描只有 {0:F1} 小时（阈值 {1:F1} 小时）/ no removal pair and the last scan is only {0:F1}h old (threshold {1:F1}h)",
-                hours, s_opt.NetworkRescanHours);
+                "网络卷没有移除配对（本卷不再按 --network-rescan-hours 复查，定期刷新改由 --max-age-hours 管辖）/ " +
+                "no removal pair for this network volume; it is no longer refreshed by --network-rescan-hours but by --max-age-hours");
             return false;
         }
 
@@ -948,25 +967,86 @@ namespace FastDiskInfo
             return ScanStateFile.LoadAndAdopt(ScanStateFile.PathFor(s_stateDir, VolumeIdentity.Key(drive)), out adopted);
         }
 
-        // 卷指纹：类型 + 卷标 + 文件系统 + 容量 + 卷序列号
+        // --network-rescan-hours 的弃用提示（纯函数，便于自检断言；未显式给出时返回 null，
+        // 避免默认值也天天喊 WARN）
+        // the deprecation note for --network-rescan-hours, as a pure function so the self test can assert on it. It
+        // returns null when the flag was not given explicitly, so the built-in default never spams the log.
+        internal static string ObsoleteNetworkRescanNote(DaemonOptions opt)
+        {
+            if (opt == null || !opt.NetworkRescanHoursSet) return null;
+            return string.Format(CultureInfo.InvariantCulture,
+                "[config] --network-rescan-hours {0:F1} 已忽略：网盘现已统一按 --max-age-hours 复查（当前 {1:F1} 小时）/ " +
+                "ignored: network volumes are now refreshed by --max-age-hours ({1:F1} hours)",
+                opt.NetworkRescanHours, opt.MaxAgeHours);
+        }
+
+        // 卷指纹（v3）：类型 + 卷标 + 文件系统 + 容量 + 卷序列号 + 可用空间
         // 说明：仅靠「类型+卷标+格式+容量」会让两块同型号同容量的 U 盘碰撞（都被当成同一个卷而跳过扫描），
         //       因此加入 GetVolumeInformation 的卷序列号；取不到序列号时退回 "na"，由容量/卷标兜底。
-        // volume fingerprint: type + label + filesystem + capacity + volume serial number
+        //       v3 再给末尾加一个「可用空间」字段：非常驻的固定盘/可移动盘填真实可用空间（已用空间一变就重扫），
+        //       常驻盘与网盘填 "-" 占位（内容变动不触发重扫，继续走 --max-age-hours 周期复查）。
+        // volume fingerprint (v3): type + label + filesystem + capacity + volume serial number + free space
         // note: type/label/filesystem/capacity alone collide for two identical drives, which would wrongly skip a scan,
         //       so the volume serial number is included; when it cannot be read "na" is used and the other parts carry the weight.
+        //       v3 appends a free-space field: non-persistent fixed and removable volumes record the real free bytes so
+        //       any change of used space triggers a rescan, while persistent and network volumes use the "-" placeholder
+        //       and keep the periodic --max-age-hours refresh instead.
         internal static string Fingerprint(string drive)
         {
             try
             {
                 var di = new DriveInfo(drive.Substring(0, 1));
                 string serial = DirectEnumerator.VolumeSerial(di.Name);
-                return string.Format(CultureInfo.InvariantCulture, "v2|{0}|{1}|{2}|{3}|{4}",
-                    di.DriveType, di.VolumeLabel, di.DriveFormat, di.TotalSize, serial);
+                bool persistent = s_config != null && s_config.IsPersistent(VolumeIdentity.Serial8(drive));
+                bool useFree = ScanPolicy.FingerprintUsesFreeBytes(di.DriveType, persistent);
+                long freeBytes = 0;
+                if (useFree && !TryReadFreeBytes(drive, di, out freeBytes))
+                {
+                    // 读不到可用空间：退回占位符，绝不能让一次读取失败变成「内容变了」而全量重扫
+                    // cannot read the free space: fall back to the placeholder, a read failure must never look like a
+                    // content change and trigger a full rescan
+                    useFree = false;
+                    LogFreeBytesUnavailable(drive);
+                }
+                return ScanPolicy.VolumeFingerprint(di.DriveType.ToString(), di.VolumeLabel, di.DriveFormat,
+                    di.TotalSize, serial, freeBytes, useFree);
             }
             catch (Exception ex)
             {
-                return "v2|unknown|" + ex.GetType().Name;
+                return "v3|unknown|" + ex.GetType().Name;
             }
+        }
+
+        // 读取卷当前可用空间；网络抖动、权限不足、卷刚拔掉都可能失败
+        // reads the volume's current free space; network jitter, missing permissions or an unplugged volume can fail
+        private static bool TryReadFreeBytes(string drive, DriveInfo di, out long freeBytes)
+        {
+            freeBytes = 0;
+            try
+            {
+                if (!di.IsReady) return false;
+                freeBytes = di.AvailableFreeSpace;
+                return freeBytes >= 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // 每块盘只告警一次，避免轮询把日志刷满 / warn once per drive so polling does not flood the log
+        private static readonly HashSet<string> s_freeBytesWarned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        private static void LogFreeBytesUnavailable(string drive)
+        {
+            string key = VolumeIdentity.Letter(drive);
+            lock (s_freeBytesWarned)
+            {
+                if (!s_freeBytesWarned.Add(key)) return;
+            }
+            Log.Warn("[fingerprint] " + drive + " 读不到可用空间，指纹末字段改用占位符 " + ScanPolicy.FingerprintFreePlaceholder +
+                     "（本卷不会因此被判成内容变化，重扫交给 --max-age-hours）/ cannot read the free space, the last " +
+                     "fingerprint field falls back to the placeholder so this volume is never mistaken for a content change");
         }
     }
 }

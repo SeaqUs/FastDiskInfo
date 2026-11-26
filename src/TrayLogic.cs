@@ -33,12 +33,24 @@ namespace FastDiskInfo
         // 容量文本，如 "465.8 GB" / capacity text such as "465.8 GB"
         public string SizeText = string.Empty;
 
-        // 是否允许用户把它勾上：在线的盘总能勾；离线的盘只允许「取消已勾选的」而不能新增
-        // whether the user may tick it: an online volume always can; an offline one only if it is already persistent,
-        // so it can be unticked but never newly added
+        // 是否允许用户把它勾上：在线的盘总能勾；离线的盘只允许「取消已勾选的」而不能新增；
+        // 网盘一律不允许（2026-11-26 规则：网盘禁止常驻，改由 --max-age-hours 定期复查）
+        // whether the user may tick it: an online volume always can; an offline one only if it is already persistent, so
+        // it can be unticked but never newly added; network volumes never can (rule of 2026-11-26: network volumes cannot
+        // be persistent and are refreshed by --max-age-hours instead)
         internal bool CanBeChecked
         {
-            get { return Online || IsPersistent; }
+            get
+            {
+                if (IsNetwork) return false;
+                return Online || IsPersistent;
+            }
+        }
+
+        // 是否网盘 / whether this row is a network volume
+        internal bool IsNetwork
+        {
+            get { return ConfigStore.IsNetworkType(DriveType); }
         }
 
         // 列表里显示的一行文本 / the text of one line in the list
@@ -51,7 +63,10 @@ namespace FastDiskInfo
             string type = string.IsNullOrEmpty(DriveType) ? "未知" : DriveType;
             string size = Online ? (string.IsNullOrEmpty(SizeText) ? "容量未知" : SizeText) : TrayLogic.OfflineText;
             string label = string.IsNullOrEmpty(Label) ? string.Empty : Label + "  ";
-            return mark + " " + letter + "  " + label + "(" + type + ", " + size + ")";
+            // 网盘额外标注：勾选框对它无效，免得用户以为勾了会生效
+            // network volumes carry an extra note because ticking is disabled for them
+            string note = IsNetwork ? TrayLogic.NetworkNoPersistentText : string.Empty;
+            return mark + " " + letter + "  " + label + "(" + type + ", " + size + ")" + note;
         }
 
         // CheckedListBox 直接显示 ToString() 的结果 / the CheckedListBox renders whatever ToString() returns
@@ -66,6 +81,10 @@ namespace FastDiskInfo
     {
         // 离线盘在界面上的统一说法 / the single wording used for an offline volume in the UI
         internal const string OfflineText = "离线";
+
+        // 网盘行尾的附加说明：网盘不支持常驻（2026-11-26 规则）
+        // trailing note for network rows: network volumes cannot be persistent (rule of 2026-11-26)
+        internal const string NetworkNoPersistentText = "  [网盘不支持常驻]";
 
         // 枚举本机当前可见且已就绪的卷 / enumerate the volumes that are visible and ready right now
         internal static List<TrayVolumeRow> ScanOnlineVolumes()

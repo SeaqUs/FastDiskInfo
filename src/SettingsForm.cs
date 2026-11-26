@@ -111,6 +111,7 @@ namespace FastDiskInfo
             Panel indexPanel = BuildIndexPanel();
 
             _hintLabel.Text = "勾选的盘为常驻盘，会参与定期刷新；未勾选的盘仍会在插入时比对指纹并可能扫描。" + Environment.NewLine +
+                              "网盘不支持常驻（勾不上），它统一按 --max-age-hours 定期复查。" + Environment.NewLine +
                               "标记为「离线」的盘当前不可见，只能取消勾选，不能新增。";
             _hintLabel.TextAlign = ContentAlignment.MiddleLeft;
 

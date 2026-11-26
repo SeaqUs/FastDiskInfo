@@ -675,14 +675,17 @@ namespace FastDiskInfo
                 }
             }
 
-            // [FINGERPRINT] 指纹比较的表驱动用例（重点：容量为 0 视为未知，其余字段仍须一致）
-            // [FINGERPRINT] table-driven cases for the fingerprint comparison: a zero capacity means unknown, every
-            // other field must still match exactly
+            // [FINGERPRINT] 指纹比较的表驱动用例（v3：末字段是可用空间，占位符"-"表示未知）
+            // [FINGERPRINT] table-driven cases for the v3 fingerprint: the last field carries the free space and the
+            // placeholder "-" means unknown
             Console.WriteLine("[FINGERPRINT]");
             {
                 int fpProblems = 0;
-                string realSize = "v2|Network|P123|CloudFS|26285199851520|00000000";
-                string zeroSize = "v2|Network|P123|CloudFS|0|00000000";
+
+                // v3 格式：v3|类型|卷标|文件系统|总容量|序列号|可用空间（网盘与常驻盘填 "-"）
+                // v3 layout: v3|type|label|filesystem|totalSize|serial|freeBytes ("-" for network and persistent volumes)
+                string realSize = "v3|Network|P123|CloudFS|26285199851520|00000000|-";
+                string zeroSize = "v3|Network|P123|CloudFS|0|00000000|-";
 
                 // 1) 一侧容量为 0（网盘未就绪）必须视为同一块盘，两个方向都要成立
                 // 1) a zero capacity on either side must count as the same disk, in both directions
@@ -702,32 +705,33 @@ namespace FastDiskInfo
                 // 3) 两侧非 0 且容量不同 = 换了盘，必须不等（换盘识别不能丢）
                 // 3) two non-zero but different capacities mean a different disk and must compare unequal
                 bool fpDiffSize = !ScanPolicy.FingerprintEqual(
-                    "v2|Network|P123|CloudFS|100000000000|00000000",
-                    "v2|Network|P123|CloudFS|200000000000|00000000");
+                    "v3|Network|P123|CloudFS|100000000000|00000000|-",
+                    "v3|Network|P123|CloudFS|200000000000|00000000|-");
                 Console.WriteLine("  diff-size      -> " + fpDiffSize + (fpDiffSize ? " OK" : " FAIL"));
                 if (!fpDiffSize) fpProblems++;
 
                 // 4) 序列号不同必须不等（容量都是 0 也一样）
                 // 4) a different serial must compare unequal, even when both capacities are zero
-                bool fpDiffSerial = !ScanPolicy.FingerprintEqual(zeroSize, "v2|Network|P123|CloudFS|0|11111111") &&
-                                    !ScanPolicy.FingerprintEqual(realSize, "v2|Network|P123|CloudFS|26285199851520|11111111");
+                bool fpDiffSerial = !ScanPolicy.FingerprintEqual(zeroSize, "v3|Network|P123|CloudFS|0|11111111|-") &&
+                                    !ScanPolicy.FingerprintEqual(realSize, "v3|Network|P123|CloudFS|26285199851520|11111111|-");
                 Console.WriteLine("  diff-serial    -> " + fpDiffSerial + (fpDiffSerial ? " OK" : " FAIL"));
                 if (!fpDiffSerial) fpProblems++;
 
-                // 5) 类型 / 卷标 / 文件系统任一不同都必须不等
-                // 5) a different type, label or filesystem must compare unequal
+                // 5) 类型 / 卷标 / 文件系统任一不同都必须不等；版本前缀不同（v2 六段 vs v3 七段）也必须不等
+                // 5) a different type, label or filesystem must compare unequal; a different version prefix (v2 with six
+                //    fields against v3 with seven) must compare unequal as well
                 bool fpDiffField =
-                    !ScanPolicy.FingerprintEqual("v2|Removable|2|NTFS|0|CA83EDE9", "v2|Network|2|NTFS|0|CA83EDE9") &&
-                    !ScanPolicy.FingerprintEqual("v2|Removable|2|NTFS|0|CA83EDE9", "v2|Removable|3|NTFS|0|CA83EDE9") &&
-                    !ScanPolicy.FingerprintEqual("v2|Removable|2|NTFS|0|CA83EDE9", "v2|Removable|2|exFAT|0|CA83EDE9") &&
-                    !ScanPolicy.FingerprintEqual("v2|Removable|2|NTFS|0|CA83EDE9", "v3|Removable|2|NTFS|0|CA83EDE9");
+                    !ScanPolicy.FingerprintEqual("v3|Removable|2|NTFS|0|CA83EDE9|-", "v3|Network|2|NTFS|0|CA83EDE9|-") &&
+                    !ScanPolicy.FingerprintEqual("v3|Removable|2|NTFS|0|CA83EDE9|-", "v3|Removable|3|NTFS|0|CA83EDE9|-") &&
+                    !ScanPolicy.FingerprintEqual("v3|Removable|2|NTFS|0|CA83EDE9|-", "v3|Removable|2|exFAT|0|CA83EDE9|-") &&
+                    !ScanPolicy.FingerprintEqual("v3|Removable|2|NTFS|0|CA83EDE9|-", "v2|Removable|2|NTFS|0|CA83EDE9");
                 Console.WriteLine("  diff-field     -> " + fpDiffField + (fpDiffField ? " OK" : " FAIL"));
                 if (!fpDiffField) fpProblems++;
 
                 // 6) 容量一侧为 0 的 U 盘场景同样成立（容错不能只对网络盘生效）
                 // 6) the same tolerance holds for removable media, it is not network-only
                 bool fpRemovable = ScanPolicy.FingerprintEqual(
-                    "v2|Removable|2|NTFS|0|CA83EDE9", "v2|Removable|2|NTFS|2466246656|CA83EDE9");
+                    "v3|Removable|2|NTFS|0|CA83EDE9|-", "v3|Removable|2|NTFS|2466246656|CA83EDE9|-");
                 Console.WriteLine("  removable-zero -> " + fpRemovable + (fpRemovable ? " OK" : " FAIL"));
                 if (!fpRemovable) fpProblems++;
 
@@ -739,10 +743,10 @@ namespace FastDiskInfo
                     fpMalformed = !ScanPolicy.FingerprintEqual("", realSize) &&
                                   !ScanPolicy.FingerprintEqual(realSize, "") &&
                                   !ScanPolicy.FingerprintEqual(null, null) &&
-                                  !ScanPolicy.FingerprintEqual("v2|Network|P123", realSize) &&
+                                  !ScanPolicy.FingerprintEqual("v3|Network|P123", realSize) &&
                                   !ScanPolicy.FingerprintEqual("garbage", "garbage2") &&
-                                  !ScanPolicy.FingerprintEqual(realSize, "v2|Network|P123|CloudFS|x|00000000") &&
-                                  !ScanPolicy.FingerprintEqual("v2|Network|P123|CloudFS|x|00000000", realSize);
+                                  !ScanPolicy.FingerprintEqual(realSize, "v3|Network|P123|CloudFS|x|00000000|-") &&
+                                  !ScanPolicy.FingerprintEqual("v3|Network|P123|CloudFS|x|00000000|-", realSize);
                 }
                 catch (Exception)
                 {
@@ -753,10 +757,88 @@ namespace FastDiskInfo
 
                 // 8) 非数字容量字段两侧完全相同 -> 相等（逐字比较的回退分支）
                 // 8) an identical non-numeric capacity field compares equal through the literal fallback
-                bool fpLiteral = ScanPolicy.FingerprintEqual("v2|Network|P123|CloudFS|x|00000000",
-                                                             "v2|Network|P123|CloudFS|x|00000000");
+                bool fpLiteral = ScanPolicy.FingerprintEqual("v3|Network|P123|CloudFS|x|00000000|-",
+                                                             "v3|Network|P123|CloudFS|x|00000000|-");
                 Console.WriteLine("  literal-field  -> " + fpLiteral + (fpLiteral ? " OK" : " FAIL"));
                 if (!fpLiteral) fpProblems++;
+
+                // 9) 占位符语义：一侧 "-"、另一侧数字 -> 视为未知，不判变化（读不到可用空间不得误触发重扫）
+                // 9) placeholder semantics: "-" against a number means unknown, never a content change
+                bool fpFreeUnknown = ScanPolicy.FingerprintEqual("v3|Removable|2|NTFS|2466246656|CA83EDE9|-",
+                                                                 "v3|Removable|2|NTFS|2466246656|CA83EDE9|123456") &&
+                                     ScanPolicy.FingerprintEqual("v3|Removable|2|NTFS|2466246656|CA83EDE9|123456",
+                                                                 "v3|Removable|2|NTFS|2466246656|CA83EDE9|-");
+                Console.WriteLine("  free-unknown   -> " + fpFreeUnknown + (fpFreeUnknown ? " OK" : " FAIL"));
+                if (!fpFreeUnknown) fpProblems++;
+
+                // 10) 正向对照：非常驻的固定盘 / 可移动盘，只有可用空间不同 -> 指纹必须不同（会触发重扫）
+                // 10) positive control: for non-persistent fixed and removable volumes a differing free space must make
+                //     the fingerprints differ, which is exactly what triggers a rescan
+                bool freeForRemovable = ScanPolicy.FingerprintUsesFreeBytes(DriveType.Removable, false);
+                bool freeForFixed = ScanPolicy.FingerprintUsesFreeBytes(DriveType.Fixed, false);
+                string nonPersistA = ScanPolicy.VolumeFingerprint("Removable", "2", "NTFS", 2466246656, "CA83EDE9", 1000000, freeForRemovable);
+                string nonPersistB = ScanPolicy.VolumeFingerprint("Removable", "2", "NTFS", 2466246656, "CA83EDE9", 2000000, freeForRemovable);
+                bool fpFreeDiffers = freeForRemovable && freeForFixed &&
+                                     !string.Equals(nonPersistA, nonPersistB, StringComparison.Ordinal) &&
+                                     !ScanPolicy.FingerprintEqual(nonPersistA, nonPersistB);
+                Console.WriteLine("  free-differs   -> " + fpFreeDiffers +
+                                  " (uses-free: removable=" + freeForRemovable + " fixed=" + freeForFixed + ")" +
+                                  (fpFreeDiffers ? " OK" : " FAIL"));
+                if (!fpFreeDiffers) fpProblems++;
+
+                // 11) 负向对照：常驻盘，只有可用空间不同 -> 指纹必须相同（内容变动不触发重扫，交给 --max-age-hours）
+                // 11) negative control: for a persistent volume a differing free space must leave the fingerprint equal, so
+                //     content changes never trigger an immediate rescan and --max-age-hours stays in charge
+                bool freeForPersistent = ScanPolicy.FingerprintUsesFreeBytes(DriveType.Fixed, true);
+                string persistA = ScanPolicy.VolumeFingerprint("Fixed", "OS", "NTFS", 500000000000, "AAAA1111", 1000000, freeForPersistent);
+                string persistB = ScanPolicy.VolumeFingerprint("Fixed", "OS", "NTFS", 500000000000, "AAAA1111", 2000000, freeForPersistent);
+                bool fpFreeSame = !freeForPersistent &&
+                                  string.Equals(persistA, persistB, StringComparison.Ordinal) &&
+                                  ScanPolicy.FingerprintEqual(persistA, persistB);
+                Console.WriteLine("  free-same      -> " + fpFreeSame +
+                                  " (uses-free: persistent=" + freeForPersistent + ")" + (fpFreeSame ? " OK" : " FAIL"));
+                if (!fpFreeSame) fpProblems++;
+
+                // 12) 网盘也必须走占位符（网盘无论勾选与否都不因内容变动触发重扫）
+                // 12) network volumes must use the placeholder too, persistent or not
+                bool fpNetworkPlaceholder = !ScanPolicy.FingerprintUsesFreeBytes(DriveType.Network, false) &&
+                                            !ScanPolicy.FingerprintUsesFreeBytes(DriveType.Network, true);
+                Console.WriteLine("  network-place  -> " + fpNetworkPlaceholder + (fpNetworkPlaceholder ? " OK" : " FAIL"));
+                if (!fpNetworkPlaceholder) fpProblems++;
+
+                // 13) 真实卷打印：C:（固定）、E:（可移动）应带数字末字段，U:（网盘）末字段必须是 "-"
+                // 13) live print: C: (fixed) and E: (removable) carry a numeric last field while U: (network) must end in "-"
+                Console.WriteLine("  live fingerprints / 真实卷指纹:");
+                bool sawNumber = false;
+                bool sawNetworkDash = false;
+                DriveInfo[] liveDrives = SafeGetDrives();
+                for (int i = 0; i < liveDrives.Length; i++)
+                {
+                    DriveInfo di = liveDrives[i];
+                    string liveFp;
+                    try
+                    {
+                        liveFp = Daemon.Fingerprint(di.Name);
+                    }
+                    catch (Exception ex)
+                    {
+                        liveFp = "v3|unreadable|" + ex.GetType().Name;
+                    }
+                    string tail = liveFp.Substring(liveFp.LastIndexOf('|') + 1);
+                    Console.WriteLine("    " + di.Name + " " + liveFp);
+                    if (string.Equals(tail, ScanPolicy.FingerprintFreePlaceholder, StringComparison.Ordinal))
+                    {
+                        if (di.DriveType == DriveType.Network) sawNetworkDash = true;
+                    }
+                    else if (di.DriveType == DriveType.Fixed || di.DriveType == DriveType.Removable)
+                    {
+                        sawNumber = true;
+                    }
+                }
+                bool fpLive = sawNumber && sawNetworkDash;
+                Console.WriteLine("  live-shape     -> numeric-fixed/removable=" + sawNumber + " network-placeholder=" + sawNetworkDash +
+                                  (fpLive ? " OK" : " FAIL"));
+                if (!fpLive) fpProblems++;
 
                 if (fpProblems > 0)
                 {
@@ -814,11 +896,15 @@ namespace FastDiskInfo
                 Console.WriteLine("  iso-path         -> " + isoTilt + (isoTilt ? " OK" : " FAIL"));
                 if (!isoTilt) ageProblems++;
 
-                // 6) 生效范围：固定盘与可移动盘在范围内，网络盘与光驱不在（网络盘仍走 6 小时规则）
-                // 6) scope: fixed and removable volumes are in scope, network and cdrom are not (they keep their own rule)
+                // 6) 生效范围：固定盘、可移动盘与网盘在范围内，光驱不在。
+                //    2026-11-26 规则变更：网盘不再走 --network-rescan-hours（原 6 小时），改由 --max-age-hours 管辖，
+                //    因此网络盘必须为 true；光驱仍排除（不参与定期刷新）。
+                // 6) scope: fixed, removable and network volumes are in scope while cdrom is not.
+                //    Rule change on 2026-11-26: network volumes no longer follow --network-rescan-hours (6 hours) but
+                //    --max-age-hours, so Network must be true here; cdrom stays excluded.
                 bool scope = ScanPolicy.IsAgeRefreshScope(DriveType.Fixed) &&
                              ScanPolicy.IsAgeRefreshScope(DriveType.Removable) &&
-                             !ScanPolicy.IsAgeRefreshScope(DriveType.Network) &&
+                             ScanPolicy.IsAgeRefreshScope(DriveType.Network) &&
                              !ScanPolicy.IsAgeRefreshScope(DriveType.CDRom);
                 Console.WriteLine("  scope            -> " + scope + (scope ? " OK" : " FAIL"));
                 if (!scope) ageProblems++;
@@ -841,6 +927,42 @@ namespace FastDiskInfo
                 Console.WriteLine("  args-validation  -> " + argsOk + " (默认/default=" + okDefault.MaxAgeHours +
                                   ")" + (argsOk ? " OK" : " FAIL"));
                 if (!argsOk) ageProblems++;
+
+                // 8) --network-rescan-hours 降级为「仅解析」：给了值不报错、能记下，且默认不标记为显式给出。
+                //    2026-11-26 规则：网盘改由 --max-age-hours 管辖，本参数启动时只打一行 WARN。
+                // 8) --network-rescan-hours is parse-only now: a value must parse without an error, be recorded, and the
+                //    explicit flag must stay false by default. Rule of 2026-11-26: --max-age-hours governs network
+                //    volumes and this flag only produces one WARN at startup.
+                Options netExplicit = ArgParser.Parse(new string[] { "--daemon", "--network-rescan-hours", "6" });
+                Options netDefault = ArgParser.Parse(new string[] { "--daemon" });
+                bool netIgnored = string.IsNullOrEmpty(netExplicit.ParseError) &&
+                                  netExplicit.NetworkRescanHoursSet &&
+                                  Math.Abs(netExplicit.NetworkRescanHours - 6.0) < 0.001 &&
+                                  !netDefault.NetworkRescanHoursSet;
+                Console.WriteLine("  net-rescan-depr  -> " + netIgnored +
+                                  " (explicit-set=" + netExplicit.NetworkRescanHoursSet +
+                                  " value=" + netExplicit.NetworkRescanHours.ToString(CultureInfo.InvariantCulture) +
+                                  " default-set=" + netDefault.NetworkRescanHoursSet + ")" +
+                                  (netIgnored ? " OK" : " FAIL"));
+                if (!netIgnored) ageProblems++;
+
+                // 9) 弃用提示只在用户显式给参数时出现（默认值不该天天喊 WARN），且文案要说明改由 --max-age-hours 管辖
+                // 9) the deprecation note only appears when the flag was given explicitly, and its text must point at
+                //    --max-age-hours as the new owner of the network refresh
+                var warnOpt = new DaemonOptions();
+                warnOpt.NetworkRescanHours = 6.0;
+                warnOpt.NetworkRescanHoursSet = true;
+                warnOpt.MaxAgeHours = 360.0;
+                var quietOpt = new DaemonOptions();
+                string noteWanted = Daemon.ObsoleteNetworkRescanNote(warnOpt);
+                string noteQuiet = Daemon.ObsoleteNetworkRescanNote(quietOpt);
+                bool deprNote = noteWanted != null && noteQuiet == null &&
+                                noteWanted.IndexOf("max-age-hours", StringComparison.Ordinal) >= 0 &&
+                                noteWanted.IndexOf("6.0", StringComparison.Ordinal) >= 0 &&
+                                noteWanted.IndexOf("360.0", StringComparison.Ordinal) >= 0;
+                Console.WriteLine("  depr-warn-text   -> " + deprNote + " (explicit=" + (noteWanted != null) +
+                                  " default=" + (noteQuiet != null) + ")" + (deprNote ? " OK" : " FAIL"));
+                if (!deprNote) ageProblems++;
 
                 if (ageProblems > 0)
                 {
@@ -983,6 +1105,28 @@ namespace FastDiskInfo
                                       (legacy == null ? "?" : legacy.OutRoot) + "' indexDepth=" +
                                       (legacy == null ? -1 : legacy.IndexDepth) + (case8 ? " OK" : " FAIL"));
                     if (!case8) cfgProblems++;
+
+                    // 8b) 历史配置里的网盘常驻条目必须在加载时被忽略，并在下次保存时被清理。
+                    //     2026-11-26 规则：网盘禁止常驻，它改由 --max-age-hours 定期复查。
+                    // 8b) a historical network entry must be ignored while loading and dropped on the next save.
+                    //     Rule of 2026-11-26: network volumes cannot be persistent and follow --max-age-hours instead.
+                    string netPath = Path.Combine(cfgRoot, "legacy-network.json");
+                    File.WriteAllText(netPath,
+                        "{\n  \"version\": 1,\n  \"persistentVolumes\": [\n" +
+                        "    { \"serial\": \"AAAA1111\", \"label\": \"OS\", \"letter\": \"C:\", \"driveType\": \"Fixed\", \"addedAt\": \"\" },\n" +
+                        "    { \"serial\": \"EEEE5555\", \"label\": \"P123\", \"letter\": \"U:\", \"driveType\": \"Network\", \"addedAt\": \"\" }\n" +
+                        "  ]\n}\n", new UTF8Encoding(false));
+                    VolumeConfig netCfg = ConfigStore.Load(netPath);
+                    bool netIgnoredOnLoad = netCfg != null && netCfg.PersistentVolumes.Count == 1 &&
+                                            netCfg.IsPersistent("AAAA1111") && !netCfg.IsPersistent("EEEE5555");
+                    ConfigStore.Save(netPath, netCfg);
+                    string savedNetText = File.ReadAllText(netPath, new UTF8Encoding(false));
+                    bool netCleanedOnSave = savedNetText.IndexOf("EEEE5555", StringComparison.Ordinal) < 0 &&
+                                            savedNetText.IndexOf("AAAA1111", StringComparison.Ordinal) >= 0;
+                    bool case8b = netIgnoredOnLoad && netCleanedOnSave;
+                    Console.WriteLine("  network-entry   -> load-ignored=" + netIgnoredOnLoad +
+                                      " save-cleaned=" + netCleanedOnSave + (case8b ? " OK" : " FAIL"));
+                    if (!case8b) cfgProblems++;
 
                     // 9) indexDepth=0 / 99 越界必须被夹到 1 / 5，并且留下一条 WARN
                     // 9) indexDepth 0 and 99 must be clamped to 1 and 5 and must leave a WARN behind
@@ -1700,6 +1844,53 @@ namespace FastDiskInfo
                                       " oldOffline=" + rowOfflineOld.CanBeChecked +
                                       " online=" + rowOnlineFresh.CanBeChecked + (case10 ? " OK" : " FAIL"));
                     if (!case10) trayProblems++;
+
+                    // 2026-11-26 规则：网盘禁止设为常驻盘——在线网盘也不可勾选，且行尾带说明
+                    // rule of 2026-11-26: network volumes can never be persistent, so even an online network row cannot
+                    // be ticked and its text carries the note
+                    var rowNetwork = new TrayVolumeRow();
+                    rowNetwork.Serial = "EEEE5555";
+                    rowNetwork.Label = "P123";
+                    rowNetwork.Letter = "U:";
+                    rowNetwork.DriveType = "Network";
+                    rowNetwork.Online = true;
+                    rowNetwork.IsPersistent = false;
+                    bool networkBlocked = !rowNetwork.CanBeChecked &&
+                                          rowNetwork.IsNetwork &&
+                                          rowNetwork.DisplayText().Contains(TrayLogic.NetworkNoPersistentText);
+                    Console.WriteLine("  network-no-persist-> checkable=" + rowNetwork.CanBeChecked + " note=" +
+                                      rowNetwork.DisplayText().Contains(TrayLogic.NetworkNoPersistentText) +
+                                      (networkBlocked ? " OK" : " FAIL"));
+                    if (!networkBlocked) trayProblems++;
+
+                    // 真实卷证据：用设置页同一个 TrayLogic.BuildRows 构造行，逐行打印可勾选状态与文本，
+                    // 网盘行必须不可勾选（这台机器上有 U: 网盘；没有网盘时该用例记 SKIP 而不是判红）
+                    // live evidence: build the rows with the very same TrayLogic.BuildRows the settings window uses and
+                    // print each row's checkable state and text; a network row must not be checkable (this machine has a
+                    // U: network volume; on a machine without one the case reports SKIP instead of failing)
+                    bool liveNetworkBlocked = true;
+                    bool sawLiveNetwork = false;
+                    List<TrayVolumeRow> liveRows = TrayLogic.BuildRows(new VolumeConfig());
+                    for (int ri = 0; ri < liveRows.Count; ri++)
+                    {
+                        TrayVolumeRow lr = liveRows[ri];
+                        Console.WriteLine("    row[" + ri + "] checkable=" + lr.CanBeChecked + " network=" + lr.IsNetwork +
+                                          " text=" + lr.DisplayText());
+                        if (lr.IsNetwork)
+                        {
+                            sawLiveNetwork = true;
+                            if (lr.CanBeChecked) liveNetworkBlocked = false;
+                        }
+                    }
+                    if (!sawLiveNetwork)
+                    {
+                        Console.WriteLine("  live-rows-net    -> SKIP 本机没有网盘卷 / no network volume on this machine");
+                    }
+                    else
+                    {
+                        Console.WriteLine("  live-rows-net    -> " + liveNetworkBlocked + (liveNetworkBlocked ? " OK" : " FAIL"));
+                        if (!liveNetworkBlocked) trayProblems++;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -2872,6 +3063,9 @@ namespace FastDiskInfo
             opt.QueryTimeoutMs = s_options.TimeoutExplicit ? s_options.QueryTimeoutMs : opt.QueryTimeoutMs;
             opt.NetworkDebounceSecs = s_options.NetworkDebounceSecs;
             opt.NetworkRescanHours = s_options.NetworkRescanHours;
+            // 该参数自 2026-11-26 起只保留解析，透传给守护仅用于启动告警
+            // the flag is parse-only since 2026-11-26; passing it on only feeds the startup warning
+            opt.NetworkRescanHoursSet = s_options.NetworkRescanHoursSet;
             // 定期刷新阈值：0（默认）表示禁用，此时行为与未引入该参数时完全一致
             // periodic refresh threshold: 0 (the default) disables it, keeping the behaviour identical to before
             opt.MaxAgeHours = s_options.MaxAgeHours;

@@ -77,6 +77,9 @@ namespace FastDiskInfo
                 string size = r == null || string.IsNullOrEmpty(r.SizeText) ? "--" : r.SizeText;
                 bool online = r != null && r.Online;
                 bool persistent = r != null && r.IsPersistent;
+                // 网盘在「常驻」列显式标注不支持，避免用户以为可以选它（2026-11-26 规则：网盘禁止常驻）
+                // network rows say "not supported" in the persistent column so nobody expects to select them
+                bool network = r != null && ConfigStore.IsNetworkType(r.DriveType);
                 string label = r == null || string.IsNullOrEmpty(r.Label) ? "(无卷标)" : r.Label;
                 string serial = r == null || string.IsNullOrEmpty(r.Serial) ? "(无序列号)" : r.Serial;
                 body.Add(new string[]
@@ -86,7 +89,7 @@ namespace FastDiskInfo
                     type,
                     size,
                     online ? "在线" : "离线",
-                    persistent ? "[已常驻]" : "",
+                    network ? "[网盘不常驻]" : (persistent ? "[已常驻]" : ""),
                     label,
                     serial,
                 });
@@ -306,6 +309,9 @@ namespace FastDiskInfo
                 if (r == null || string.IsNullOrEmpty(r.Serial)) continue;
                 if (!want.Contains(r.Serial.Trim())) continue;
                 if (cfg.IsPersistent(r.Serial)) continue;
+                // 网盘不支持常驻：即使被输入选中也直接跳过（2026-11-26 规则）
+                // network volumes cannot be persistent: skip them even when the input selected them
+                if (ConfigStore.IsNetworkType(r.DriveType)) continue;
 
                 var v = new PersistentVolume();
                 v.Serial = r.Serial;

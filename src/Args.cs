@@ -121,10 +121,17 @@ namespace FastDiskInfo
         internal string SimulateRemoval = null;
         internal bool DisablePhantomFilter = false;
         internal int NetworkDebounceSecs = 600;
+        // 已废弃：网盘不再按本阈值复查（2026-11-26 起改由 MaxAgeHours 统一管辖）。
+        // 参数仍然可解析以免老配置直接报错退出，但启动时会打一行 WARN 说明它不再生效。
+        // deprecated: network volumes are no longer refreshed by this threshold (since 2026-11-26 MaxAgeHours governs
+        // them). The flag is still parsed so old configurations do not fail to start, but a WARN is logged at startup.
         internal double NetworkRescanHours = 6.0;
-        // 固定盘 / 可移动盘的定期刷新阈值（小时），0 = 禁用；不影响网络盘（网络盘仍走 NetworkRescanHours）
-        // periodic refresh threshold in hours for fixed and removable volumes, 0 = disabled; network volumes keep
-        // NetworkRescanHours and are unaffected
+        // 用户是否显式给了 --network-rescan-hours（给了才需要打那一行 WARN）
+        // whether --network-rescan-hours was given explicitly, which is the only case that needs the startup WARN
+        internal bool NetworkRescanHoursSet = false;
+        // 定期刷新阈值（小时），0 = 禁用；作用于常驻盘、非常驻固定/可移动盘？——不，见下一行
+        // periodic refresh threshold in hours, 0 = disabled; applies to persistent volumes and to every network volume
+        // (network volumes moved here on 2026-11-26 and are no longer governed by NetworkRescanHours)
         internal double MaxAgeHours = 0.0;
         // 常驻盘配置路径；null 表示用默认 <out>\\config.json；ShowConfigOnly 为 --config 不带值时只读打印
         // persistent volume configuration path; null means the default <out>\\config.json. ShowConfigOnly is set when
@@ -183,8 +190,10 @@ namespace FastDiskInfo
             sb.AppendLine("  --verify-links      机械校验所有 Obsidian 双链 / mechanically verify every wiki link");
             sb.AppendLine("  --rules <文件>      指定规则文件 / use a specific rules file");
             sb.AppendLine("  --no-render         扫描后不做渲染 / skip rendering after a scan");
-            sb.AppendLine("  --max-age-hours <N> 常驻盘定期刷新阈值（小时，0=禁用，默认 0）；网络盘不受影响");
-            sb.AppendLine("                      periodic refresh for persistent volumes in hours, 0 disables it, network excluded");
+            sb.AppendLine("  --max-age-hours <N> 定期刷新阈值（小时，0=禁用，默认 0）：常驻盘与网盘都按它复查");
+            sb.AppendLine("                      periodic refresh for persistent volumes and network volumes in hours, 0 disables it");
+            sb.AppendLine("  --network-rescan-hours <N> 已废弃，仅保留解析（网盘改由 --max-age-hours 管辖，启动会打 WARN）");
+            sb.AppendLine("                      deprecated, parsed only; network volumes are governed by --max-age-hours now");
             sb.AppendLine("  --config [路径]     常驻盘配置文件，默认 <out>\\config.json；不带参数时只打印当前配置");
             sb.AppendLine("                      persistent volume config file, defaults to <out>\\config.json; without a value it only");
             sb.AppendLine("                      prints the current configuration");
@@ -466,7 +475,10 @@ namespace FastDiskInfo
                     {
                         o.ParseError = "--network-rescan-hours 需要 0..8760 的数字"; return o;
                     }
+                    // 仅保留解析：值记下来但不再驱动任何判定，启动时打一行 WARN
+                    // parse only: the value is recorded but drives nothing, a WARN is logged at startup
                     o.NetworkRescanHours = d;
+                    o.NetworkRescanHoursSet = true;
                     continue;
                 }                if (string.Equals(key, "--simulate-arrival", StringComparison.OrdinalIgnoreCase))
                 {

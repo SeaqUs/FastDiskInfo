@@ -63,12 +63,48 @@ namespace FastDiskInfo
             return errorDirs * 10 >= dirsDone;
         }
 
-        // 卷指纹的字段数：v2|类型|卷标|文件系统|总容量|序列号
-        // field count of a volume fingerprint: v2|type|label|filesystem|totalSize|serial
-        internal const int FingerprintFields = 6;
+        // 卷指纹的字段数：v3|类型|卷标|文件系统|总容量|序列号|可用空间
+        // field count of a volume fingerprint: v3|type|label|filesystem|totalSize|serial|freeBytes
+        internal const int FingerprintFields = 7;
 
         // 指纹里「总容量」字段的下标 / index of the total-size field inside a fingerprint
         private const int FingerprintSizeIndex = 4;
+
+        // 指纹里「可用空间」字段的下标（v3 新增）/ index of the free-bytes field added in v3
+        private const int FingerprintFreeIndex = 6;
+
+        // 可用空间字段的占位符：常驻盘、网盘、以及读取失败时都填它
+        // placeholder of the free-bytes field: used for persistent volumes, network volumes and read failures
+        internal const string FingerprintFreePlaceholder = "-";
+
+        // 指纹里是否该填「可用空间」（而不是占位符）。
+        // 规则（管理员 2026-11-26 拍板）：只有「非常驻」的固定盘与可移动盘填真实可用空间——
+        // 这样它们的内容/已用空间一变就立刻触发重扫；常驻盘继续走 --max-age-hours 周期复查，
+        // 网盘一律不因内容变动触发重扫（同常驻盘口径，改由 --max-age-hours 管辖）。
+        // Whether the fingerprint carries the real free bytes instead of the placeholder.
+        // Rule (decided 2026-11-26): only non-persistent fixed and removable volumes record the real free bytes, so
+        // any change to their used space triggers an immediate rescan; persistent volumes keep the periodic
+        // --max-age-hours refresh, and network volumes never rescan on content changes at all.
+        internal static bool FingerprintUsesFreeBytes(DriveType type, bool persistent)
+        {
+            if (persistent) return false;
+            return type == DriveType.Fixed || type == DriveType.Removable;
+        }
+
+        // 构造函数化指纹（纯函数，便于表驱动自测）。
+        // 参数 includeFreeBytes 决定末字段写真实可用空间还是 "-" 占位符。
+        // Builds a fingerprint as a pure function so the table-driven self test can drive it directly.
+        // includeFreeBytes decides whether the last field is the real free space or the "-" placeholder.
+        internal static string VolumeFingerprint(string type, string label, string fileSystem, long totalSize,
+                                                string serial, long freeBytes, bool includeFreeBytes)
+        {
+            string last = includeFreeBytes
+                ? freeBytes.ToString(CultureInfo.InvariantCulture)
+                : FingerprintFreePlaceholder;
+            return string.Format(CultureInfo.InvariantCulture, "v3|{0}|{1}|{2}|{3}|{4}|{5}",
+                type ?? string.Empty, label ?? string.Empty, fileSystem ?? string.Empty, totalSize,
+                serial ?? string.Empty, last);
+        }
 
         // 比较两个卷指纹是否代表同一块盘。
         // 关键例外：网络盘（CloudDrive/WinFsp 之类）未就绪时 TotalSize 读出来是 0，就绪后变成真实容量，
@@ -111,11 +147,40 @@ namespace FastDiskInfo
                     if (sizeA != sizeB) return false;
                     continue;
                 }
+                if (i == FingerprintFreeIndex)
+                {
+                    // 占位符（常驻盘 / 网盘 / 读取失败）一律视为「未知」，不参与比较：
+                    // 这样「读不到可用空间」绝不会被误判成「内容变了」而触发全量重扫。
+                    // The placeholder (persistent volume, network volume, or a read failure) means "unknown" and is
+                    // skipped, so failing to read the free space can never look like a content change.
+                    if (IsFreePlaceholder(a[i]) || IsFreePlaceholder(b[i])) continue;
+                    long freeA;
+                    long freeB;
+                    bool parsedFreeA = long.TryParse(a[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out freeA);
+                    bool parsedFreeB = long.TryParse(b[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out freeB);
+                    // 解析不出来退回逐字比较：垃圾串不能被当成「未知」而放过
+                    // fall back to a literal comparison when the field is not numeric; garbage must not count as unknown
+                    if (!parsedFreeA || !parsedFreeB)
+                    {
+                        if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
+                        continue;
+                    }
+                    if (freeA != freeB) return false;
+                    continue;
+                }
                 if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
             }
             return true;
         }
 
+        // 可用空间字段是不是占位符（空串也按占位符处理，宁可少判一次变化也不要误扫）
+        // Whether the free-bytes field is a placeholder; an empty value counts as one too, so a missing value can
+        // never force a spurious rescan
+        private static bool IsFreePlaceholder(string field)
+        {
+            if (string.IsNullOrEmpty(field)) return true;
+            return string.Equals(field, FingerprintFreePlaceholder, StringComparison.Ordinal);
+        }
         // 固定盘 / 可移动盘的定期刷新：上次扫描收尾时间距现在超过阈值小时数即到期。
         // 语义要点（与需求严格对齐）：maxAgeHours<=0 表示禁用、恒为 false；finishedAt 缺失表示「不是一次完成的扫描」，
         // 交给现有的「非 complete 就扫」逻辑判断，这里不重复判；finishedAt 落在未来（时钟回拨或脏数据）一律视为未到期，
@@ -161,13 +226,16 @@ namespace FastDiskInfo
             return true;
         }
 
-        // 定期刷新只作用于固定盘与可移动盘：网络盘仍走 NetworkRescanHours（默认 6 小时），
-        // 把 15 天阈值套到网盘上反而比现有的 6 小时更慢，所以这里显式排除
-        // The periodic refresh applies to fixed and removable volumes only. Network volumes keep NetworkRescanHours
-        // (6 hours by default); a 15 day threshold would refresh them less often than today, so they are excluded here.
+        // 定期刷新的生效范围：固定盘、可移动盘，以及网盘。
+        // 2026-11-26 规则变更：网盘不再走 --network-rescan-hours（原默认 6 小时），改由 --max-age-hours 统一管辖
+        // （本机 360 小时 = 15 天），与常驻盘同一口径；因此 Network 已纳入本范围。
+        // Scope of the periodic refresh: fixed, removable and network volumes.
+        // Rule change on 2026-11-26: network volumes no longer follow --network-rescan-hours (6 hours by default) but
+        // are governed by --max-age-hours (360 hours = 15 days here) exactly like persistent volumes, so Network is
+        // inside this scope now.
         internal static bool IsAgeRefreshScope(DriveType type)
         {
-            return type == DriveType.Fixed || type == DriveType.Removable;
+            return type == DriveType.Fixed || type == DriveType.Removable || type == DriveType.Network;
         }
     }
 }

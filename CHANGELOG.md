@@ -6,6 +6,16 @@
 
 ---
 
+## Unreleased（2026-11-26）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| — | 卷指纹 v2 → v3：末字段加入「可用空间」，**仅非常驻的固定盘/可移动盘**写真实字节数，常驻盘与网盘写 `-` 占位；比对时 `-` 视为未知、不判内容变化。代价：版本号升级会让所有盘一次性重扫 | `src\ScanPolicy.cs`、`src\Daemon.cs`、`src\Program.cs` | — |
+| — | 网盘统一按 `--max-age-hours` 复查（本机 360 小时 = 15 天），`--network-rescan-hours` 降级为「仅解析 + 启动 WARN」 | `src\Args.cs`、`src\Daemon.cs`、`src\ScanPolicy.cs` | — |
+| — | 网盘禁止设为常驻盘：设置页勾不上并标注、向导列表标注「网盘不常驻」且 Apply 跳过、`config.json` 残留网盘条目加载时忽略并 WARN、保存时清理 | `src\TrayLogic.cs`、`src\SettingsForm.cs`、`src\ConfigWizard.cs`、`src\Config.cs` | — |
+| — | 自检新增用例：free-differs（非常驻盘可用空间变动必判不同）、free-same（常驻盘必判相同）、free-unknown（`-` 占位不判变化）、network-place（网盘必为占位）、live-shape（真实卷指纹形状）、live-rows-net（真实网盘行不可勾选）、network-entry（配置忽略 + 保存清理）、net-rescan-depr 与 depr-warn-text（废弃参数只解析 + WARN 文案） | `src\Program.cs` | — |
+| — | README / DEPLOYMENT / DESIGN / `--help` 文本同步 | `README.md`、`docs\DEPLOYMENT.md`、`DESIGN.md`、`src\Args.cs` | — |
+
 ## 2026-11-10 09:06-09:26 第一阶段（设计）
 
 | 时间 | 动作 | 文件 | 大小 |
