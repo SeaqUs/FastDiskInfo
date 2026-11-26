@@ -2702,7 +2702,7 @@ namespace FastDiskInfo
                 string inventoryPath = Path.Combine(stateDir, VolumeIdentity.Key(drive) + ".inventory.jsonl");
                 string driveRoot = ArgParser.DriveRoot(drive);
                 long inventoryLines = 0;
-                StreamWriter inventory = null;
+                InventoryWriter inventory = null;
 
                 // FD-08：Everything 引擎原先完全没有续跑能力，29 分钟的全量翻页被任何中断打回原点。
                 // 现在把「清单已有行数」当作 offset 锚点（翻页是按名字升序的，行数即已处理条数），
@@ -2718,11 +2718,14 @@ namespace FastDiskInfo
                 {
                     try
                     {
-                        int lines = 0;
-                        using (var counter = new StreamReader(new FileStream(inventoryPath, FileMode.Open, FileAccess.Read, FileShare.Read), Encoding.UTF8))
+                        // 清单可能是 gzip（新格式）或纯文本（旧格式），计数统一走 Inventory；旧格式顺带提示会被重写
+                        // the inventory may be gzip (current) or plain text (legacy); counting goes through Inventory and a
+                        // legacy file is flagged because this run rewrites it in the current format
+                        if (Inventory.IsLegacy(inventoryPath))
                         {
-                            while (counter.ReadLine() != null) lines++;
+                            Log.Warn("[once] 清单是旧格式（纯文本），本次续跑后会被重写为 gzip / legacy plain-text inventory detected, it is rewritten as gzip by this run: " + inventoryPath);
                         }
+                        long lines = Inventory.CountLines(inventoryPath);
                         if (lines > 0)
                         {
                             resuming = true;
@@ -2742,10 +2745,9 @@ namespace FastDiskInfo
                 {
                     try
                     {
-                        if (!resuming && File.Exists(inventoryPath)) File.Delete(inventoryPath);
-                        inventory = new StreamWriter(new FileStream(inventoryPath,
-                            resuming ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.Read),
-                            new UTF8Encoding(false));
+                        // 新建写 gzip；续写时 InventoryWriter 先把旧内容流式重写再继续
+                        // a fresh run writes gzip; on resume InventoryWriter streams the old content into a new file first
+                        inventory = new InventoryWriter(inventoryPath, resuming);
                     }
                     catch (Exception ex)
                     {

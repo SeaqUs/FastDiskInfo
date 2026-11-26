@@ -106,8 +106,10 @@ namespace FastDiskInfo
             var stack = new List<string>();
             var doneSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             ScanJournal journal;
-            StreamWriter inventory = null;
             long inventoryLines = 0;
+            // 清单写入器：内部是 gzip，续写时先流式重写旧文件（详见 Inventory.cs）
+            // the inventory writer wraps gzip and rewrites the old file on resume (see Inventory.cs)
+            InventoryWriter inventory = null;
             // ① 完成态才回收队列文件；真正的删除放在 finally 里（journal 句柄关闭后文件才可删）
             // ① the queue file is reclaimed only on a completed scan; the delete itself happens in the finally block
             // because the file cannot be removed while the journal handle is still open
@@ -266,8 +268,9 @@ namespace FastDiskInfo
             {
                 try
                 {
-                    inventory = new StreamWriter(new FileStream(inventoryPath, FileMode.Append, FileAccess.Write, FileShare.Read),
-                        new UTF8Encoding(false));
+                    // 新建或续写都由 InventoryWriter 处理：新建写 gzip，续写先把旧文件流式重写再继续
+                    // InventoryWriter handles both cases: a fresh gzip file, or a streamed rewrite before appending
+                    inventory = new InventoryWriter(inventoryPath, resuming);
                 }
                 catch (Exception ex)
                 {
@@ -362,7 +365,7 @@ namespace FastDiskInfo
                                 inventory.Write("{\"p\":");
                                 inventory.Write(Json.Quote(Combine(relDir, e.Name)));
                                 inventory.Write(",\"d\":1}");
-                                inventory.Write('\n');
+                                inventory.WriteLine(string.Empty);
                                 inventoryLines++;
                             }
 

@@ -10,6 +10,7 @@
 
 | 时间 | 动作 | 文件 | 大小 |
 | --- | --- | --- | --- |
+| — | ② 清单改为 gzip（首行 `{"v":2}` 版本头，读端自动识别旧纯文本格式并提示一次）。实测：真实内容子树 8,657 文件 913,019 B → 104,274 B（**8.75×**）；60,000 文件合成树 4,581,908 B → 184,697 B（**24.8×**）；同一卷 gzip 与旧纯文本两种格式渲染结果完全一致（`notes=147 links=8375`）。续写（`--resume`）时先把旧文件流式重写再继续 | `src\Inventory.cs`（新建）、`src\ScanTask.cs`、`src\Program.cs`、`src\Render.cs` | 新建 1 文件 |
 | — | ① 扫描完成后回收队列：`state=complete` 且无未决目录时删除 `_state\<vol>.queue.jsonl`（本机实测 67,746 B / 296,780 B 两种规模均回收；`partial`/中断态一律保留，`--resume` 仍可续跑收敛） | `src\ScanTask.cs` | — |
 | — | 卷指纹 v2 → v3：末字段加入「可用空间」，**仅非常驻的固定盘/可移动盘**写真实字节数，常驻盘与网盘写 `-` 占位；比对时 `-` 视为未知、不判内容变化。代价：版本号升级会让所有盘一次性重扫 | `src\ScanPolicy.cs`、`src\Daemon.cs`、`src\Program.cs` | — |
 | — | 网盘统一按 `--max-age-hours` 复查（本机 360 小时 = 15 天），`--network-rescan-hours` 降级为「仅解析 + 启动 WARN」 | `src\Args.cs`、`src\Daemon.cs`、`src\ScanPolicy.cs` | — |

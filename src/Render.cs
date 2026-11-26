@@ -172,7 +172,7 @@ namespace FastDiskInfo
 
             if (!File.Exists(inventoryPath)) return root;
 
-            using (var reader = new StreamReader(new FileStream(inventoryPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), Encoding.UTF8))
+            using (var reader = Inventory.OpenReader(inventoryPath))
             {
                 string line;
                 while ((line = reader.ReadLine()) != null)
@@ -444,15 +444,9 @@ namespace FastDiskInfo
                     }
                     else
                     {
-                        long valid = 0;
-                        using (var counter = new StreamReader(new FileStream(inventoryPath, FileMode.Open, FileAccess.Read, FileShare.Read), Encoding.UTF8))
-                        {
-                            string line;
-                            while ((line = counter.ReadLine()) != null)
-                            {
-                                if (line.Trim().Length > 0) valid++;
-                            }
-                        }
+                        // 行数统计走 Inventory（自动解压并跳过版本头行）
+                        // the line count goes through Inventory, which decompresses and skips the header line
+                        long valid = Inventory.CountLines(inventoryPath);
                         stats.InventoryLines = valid;
                         if (valid == 0) inventoryProblem = "清单没有任何有效行 / inventory has no valid lines";
                     }
@@ -478,6 +472,13 @@ namespace FastDiskInfo
                 // without an inventory there are no entries: fail loudly instead of writing an empty index
                 stats.InventoryMissing = true;
                 Log.Error("[render] 清单缺失 / inventory missing: " + inventoryPath);
+            }
+
+            // 旧格式（纯文本 JSONL）仍能读，但提示一次：下次扫描会写成 gzip
+            // a legacy plain-text inventory is still readable; warn once because the next scan rewrites it as gzip
+            if (File.Exists(inventoryPath) && Inventory.IsLegacy(inventoryPath))
+            {
+                Log.Warn("[render] 清单是旧格式（纯文本），已按旧格式读取 / legacy plain-text inventory read as-is: " + inventoryPath);
             }
 
             DirNode root = BuildTree(inventoryPath, volumeRoot);
