@@ -10,6 +10,7 @@
 
 | 时间 | 动作 | 文件 | 大小 |
 | --- | --- | --- | --- |
+| — | ① 扫描完成后回收队列：`state=complete` 且无未决目录时删除 `_state\<vol>.queue.jsonl`（本机实测 67,746 B / 296,780 B 两种规模均回收；`partial`/中断态一律保留，`--resume` 仍可续跑收敛） | `src\ScanTask.cs` | — |
 | — | 卷指纹 v2 → v3：末字段加入「可用空间」，**仅非常驻的固定盘/可移动盘**写真实字节数，常驻盘与网盘写 `-` 占位；比对时 `-` 视为未知、不判内容变化。代价：版本号升级会让所有盘一次性重扫 | `src\ScanPolicy.cs`、`src\Daemon.cs`、`src\Program.cs` | — |
 | — | 网盘统一按 `--max-age-hours` 复查（本机 360 小时 = 15 天），`--network-rescan-hours` 降级为「仅解析 + 启动 WARN」 | `src\Args.cs`、`src\Daemon.cs`、`src\ScanPolicy.cs` | — |
 | — | 网盘禁止设为常驻盘：设置页勾不上并标注、向导列表标注「网盘不常驻」且 Apply 跳过、`config.json` 残留网盘条目加载时忽略并 WARN、保存时清理 | `src\TrayLogic.cs`、`src\SettingsForm.cs`、`src\ConfigWizard.cs`、`src\Config.cs` | — |

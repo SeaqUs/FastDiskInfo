@@ -108,6 +108,10 @@ namespace FastDiskInfo
             ScanJournal journal;
             StreamWriter inventory = null;
             long inventoryLines = 0;
+            // ① 完成态才回收队列文件；真正的删除放在 finally 里（journal 句柄关闭后文件才可删）
+            // ① the queue file is reclaimed only on a completed scan; the delete itself happens in the finally block
+            // because the file cannot be removed while the journal handle is still open
+            bool reclaimQueue = false;
 
             bool resuming = false;
             if (opt.Resume)
@@ -491,6 +495,13 @@ namespace FastDiskInfo
                 state.FinishedAt = state.ScanState == "complete" ? ScanStateFile.NowUtcIso() : string.Empty;
                 state.Save(statePath);
 
+                // ① 完成且无未决目录 = 队列已无续跑价值，回收它（本机 C 盘实测遗留 102.5 MB）。
+                // partial / interrupted 一律保留：那是 --resume 的唯一依据，删了就等于丢掉断点。
+                // ① complete with no pending directories means the journal has no resume value any more (the author's C:
+                // drive carried a 102.5 MB leftover). partial and interrupted always keep it, because it is the only
+                // input --resume has: dropping it would throw the breakpoint away.
+                reclaimQueue = state.ScanState == "complete" && stack.Count == 0;
+
                 result.Counters = counters;
                 result.ScanState = state.ScanState;
                 result.ElapsedMs = sw.ElapsedMilliseconds;
@@ -531,6 +542,27 @@ namespace FastDiskInfo
             {
                 Console.CancelKeyPress -= handler;
                 journal.Dispose();
+
+                // ① 队列回收：只删 queue 文件，绝不动 state.json；失败只告警，不影响扫描结果与退出码
+                // ① reclaim the queue: only the queue file is removed, never state.json. A failure only warns and never
+                // touches the scan result or the exit code.
+                if (reclaimQueue)
+                {
+                    try
+                    {
+                        if (File.Exists(journalPath))
+                        {
+                            long reclaimed = new FileInfo(journalPath).Length;
+                            File.Delete(journalPath);
+                            Log.Info("[scan] 队列已回收 / queue reclaimed: bytes=" + reclaimed + " path=" + journalPath);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("[scan] 队列文件回收失败（不影响本次结果）/ failed to reclaim the queue file: " + ex.Message);
+                    }
+                }
+
                 if (inventory != null)
                 {
                     try { inventory.Flush(); inventory.Dispose(); } catch { }

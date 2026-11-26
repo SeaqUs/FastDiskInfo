@@ -37,7 +37,8 @@ $expectedWarnPatterns = @(
     'indexDepth 越界，已夹到合法区间',                        # 越界用例故意触发 / the clamping cases go out of range on purpose
     '非交互环境，拒绝进入向导',                               # 向导在无交互控制台时的正常拒绝 / the wizard correctly refuses without a console
     '读不到可用空间，指纹末字段改用占位符',                    # 未就绪卷（本机 D:）的正常降级 / a not-ready volume degrades normally
-    '已废弃，仅保留解析'                                      # 废弃参数提示（若未来用例显式给出该参数）/ the deprecated flag notice
+    '已废弃，仅保留解析',                                      # 废弃参数提示（若未来用例显式给出该参数）/ the deprecated flag notice
+    '队列文件回收失败'                                         # ① 队列回收失败只告警（磁盘占用/权限异常时才出现）/ a failed queue reclaim only warns, IO errors only
 )
 
 if (-not (Test-Path $exePath)) {
