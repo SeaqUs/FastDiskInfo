@@ -806,11 +806,18 @@ namespace FastDiskInfo
                 Console.WriteLine("  network-place  -> " + fpNetworkPlaceholder + (fpNetworkPlaceholder ? " OK" : " FAIL"));
                 if (!fpNetworkPlaceholder) fpProblems++;
 
-                // 13) 真实卷打印：C:（固定）、E:（可移动）应带数字末字段，U:（网盘）末字段必须是 "-"
-                // 13) live print: C: (fixed) and E: (removable) carry a numeric last field while U: (network) must end in "-"
+                // 13) 真实卷打印：固定盘/可移动盘的末字段必须是数字，网盘的末字段必须是 "-" 占位。
+                //     断言分两半，且第二半以「机器上确实存在网盘」为前提：
+                //     没有网盘的机器（CI runner 只有 C:/D: 两个固定盘）不算失败，记 SKIP 并说明原因——
+                //     否则这条用例就成了「环境依赖的假红」，反过来也永远不可能证明网盘分支真的生效。
+                // 13) live print: fixed and removable volumes must end in a number while network volumes must end in the
+                //     "-" placeholder. The assertion has two halves and the second one requires a network volume to exist:
+                //     a machine without one (the CI runner only has the fixed drives C: and D:) is a SKIP, not a failure.
+                //     Otherwise the case becomes an environment-dependent false red that can never prove the branch.
                 Console.WriteLine("  live fingerprints / 真实卷指纹:");
                 bool sawNumber = false;
                 bool sawNetworkDash = false;
+                bool sawNetworkVolume = false;
                 DriveInfo[] liveDrives = SafeGetDrives();
                 for (int i = 0; i < liveDrives.Length; i++)
                 {
@@ -826,6 +833,7 @@ namespace FastDiskInfo
                     }
                     string tail = liveFp.Substring(liveFp.LastIndexOf('|') + 1);
                     Console.WriteLine("    " + di.Name + " " + liveFp);
+                    if (di.DriveType == DriveType.Network) sawNetworkVolume = true;
                     if (string.Equals(tail, ScanPolicy.FingerprintFreePlaceholder, StringComparison.Ordinal))
                     {
                         if (di.DriveType == DriveType.Network) sawNetworkDash = true;
@@ -835,8 +843,11 @@ namespace FastDiskInfo
                         sawNumber = true;
                     }
                 }
-                bool fpLive = sawNumber && sawNetworkDash;
-                Console.WriteLine("  live-shape     -> numeric-fixed/removable=" + sawNumber + " network-placeholder=" + sawNetworkDash +
+                bool fpLive = sawNumber && (!sawNetworkVolume || sawNetworkDash);
+                Console.WriteLine("  live-shape     -> numeric-fixed/removable=" + sawNumber +
+                                  " network-present=" + sawNetworkVolume +
+                                  " network-placeholder=" + sawNetworkDash +
+                                  (sawNetworkVolume ? "" : " (无网盘卷，网盘分支记 SKIP / no network volume, network branch skipped)") +
                                   (fpLive ? " OK" : " FAIL"));
                 if (!fpLive) fpProblems++;
 
