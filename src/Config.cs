@@ -61,6 +61,12 @@ namespace FastDiskInfo
         // 扫描完成后是否弹一次托盘气泡，默认开 / whether a tray balloon is shown when a scan finishes, on by default
         public bool ScanNotify = true;
 
+        // 扫描引擎：auto（默认：整盘→直枚举、子树→保留默认判定）/ everything / direct
+        // 只影响守护 spawn 子进程时传不传 --engine，不影响手工 --once 的默认行为
+        // the scan engine: auto (whole volumes go direct, subtrees keep the default), everything or direct.
+        // It only decides whether the daemon passes --engine to its child; a manual --once keeps its own default.
+        public string ScanEngine = "auto";
+
         // 某个序列号是否在常驻清单里（大小写不敏感；空序列号一律 false）
         // whether a serial number is in the persistent list (case-insensitive; an empty serial is always false)
         public bool IsPersistent(string serial)
@@ -387,6 +393,7 @@ namespace FastDiskInfo
             // booleans are written as literals: the Json helpers only read strings and numbers, and true/false is what
             // people expect when they edit the file by hand
             sb.Append("  \"scanNotify\": ").Append(cfg.ScanNotify ? "true" : "false").Append(",\n");
+            sb.Append("  \"scanEngine\": ").Append(Json.Quote(ScanPolicy.NormalizeScanEngine(cfg.ScanEngine, false))).Append(",\n");
             sb.Append("  \"persistentVolumes\": [");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
@@ -485,6 +492,13 @@ namespace FastDiskInfo
                     while (p2 < text.Length && (text[p2] == ' ' || text[p2] == '\t' || text[p2] == '\r' || text[p2] == '\n')) p2++;
                     cfg.ScanNotify = !(p2 + 4 <= text.Length && string.Compare(text, p2, "fals", 0, 4, StringComparison.OrdinalIgnoreCase) == 0);
                 }
+            }
+            // 旧配置没有 scanEngine 键时按 auto；取值非法则归一为 auto 并留 WARN
+            // an old configuration without scanEngine gets auto; an unknown value normalises to auto with a WARN
+            if (text.IndexOf("\"scanEngine\"", StringComparison.Ordinal) >= 0)
+            {
+                string rawEngine = Json.GetString(text, "scanEngine", string.Empty);
+                cfg.ScanEngine = ScanPolicy.NormalizeScanEngine(rawEngine, true);
             }
 
             // 逐个对象提取（花括号配对，容忍字符串里的花括号）

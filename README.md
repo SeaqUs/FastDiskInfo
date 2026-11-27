@@ -131,6 +131,7 @@ FastDiskInfo.exe --uninstall-autostart
 | `--include <C:,D:>` | 空 | 守护只管理列出的卷 |
 | `--no-inventory` | 否 | 不写清单文件 |
 | `--flush-dirs <N>` / `--flush-secs <N>` | `500` / `10` | 每 N 个目录或每 N 秒把进度落盘一次。越密越安全（被杀时丢得少）但越慢：实测 60,000 文件 / 1,800 目录同一子树，默认 `500/10` 用时 **9.09 s（3 次落盘）**，`2000/30` 用时 **7.17 s（0 次落盘）**，而 `1/1` 因为每个目录都 fsync 变成 **49.41 s（1,801 次落盘，慢 5.4 倍）**。机械盘、网盘这类慢介质上建议放大到 `2000/30`；**不要设成 `1/1`** |
+| `--engine <auto\|everything\|direct>` | `auto` | 强制扫描引擎。**整盘扫描建议 `direct`**：Everything 分页在整盘上每页都要重建数百万条结果集（实测 C: 跑 27 分钟只推进 38 MB 索引，Everything 同时吃满单核），直枚举同卷约 245–270 秒 |
 | `--scan-threads <N>` | `min(4, CPU)` | 并行目录枚举的线程数；`1` = 完全串行。只并行「目录列举」，journal / 清单 / 计数的写入顺序不变。实测本机 C 盘整盘（2.46M 条目、485.9 GB、`--engine direct`）**245.5 s → 223.6 s（约 -9%）**，同配置两次相差可达 10%，说明 SSD 上真正的瓶颈是清单 gzip 压缩与 journal 落盘；机械盘与网盘上收益预期更明显，写盘不吃紧时可试 8 |
 | `--progress-secs <N>` | `5` | 进度输出间隔 |
 | `--poll-secs <N>` / `--heartbeat-secs <N>` | `15` / `10` | 守护轮询与心跳间隔 |
@@ -176,6 +177,7 @@ FastDiskInfo.exe --uninstall-autostart
 | `version` | 整数 | `1` | 配置结构版本 |
 | `outRoot` | 字符串 | 空（= 内置默认 `C:\FastDiskInfo`） | 索引输出根。留空表示用默认值；优先级：命令行 `--out` > 本字段 > 内置默认 |
 | `indexDepth` | 整数 | `5` | 笔记层数，取值 `1..5`，越界会被夹到范围内；命令行 `--depth` 优先 |
+| `scanEngine` | 字符串 | `auto` | 守护启动扫描时用哪个引擎：`auto` = 整盘强制直枚举、子树保留原判定；`everything` / `direct` = 一律按该值。只影响守护 spawn 的子进程，手工 `--once` 的默认行为不变 |
 | `scanNotify` | 布尔 | `true` | 扫描完成时是否弹托盘气泡；缺少该键的旧配置按 `true` 处理，设置页勾选框与它同步 |
 | `persistentVolumes[]` | 数组 | 空 | 常驻盘列表，每一项代表一块被长期跟踪的卷 |
 | `persistentVolumes[].serial` | 字符串 | — | 8 位十六进制卷序列号，**卷的身份主键**：盘符变了也认得出来 |

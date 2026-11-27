@@ -34,6 +34,53 @@ namespace FastDiskInfo
         // 真实权限问题（例如某个用户目录读不了）仍必须计入枚举错误，否则会把「扫描不完整」掩盖掉。
         // Whether the directory name is one of the known protected ones. Only these exact names qualify; an arbitrary
         // access denial is never treated as a skip, otherwise real permission problems would be hidden as completeness.
+        // 守护 spawn 子进程时的引擎参数：返回 null 表示「不传 --engine」，保留 --once 自己的默认判定。
+        // 背景：整盘走 Everything 分页时，每取一页都要重建 240 万条结果集，实测 C: 跑 27 分钟只推进 38 MB
+        // 索引、Everything 自身吃满单核；直枚举同一卷 245 秒。所以整盘默认强制直枚举，子树仍保留原有判定。
+        // The engine argument the daemon passes when spawning a child; null means "pass no --engine" so the
+        // child keeps its own default decision. Background: paging a whole volume through Everything rebuilds a
+        // 2.4M-row result set per page (C: advanced 38 MB in 27 minutes and pinned one core), while the direct
+        // enumerator finished the same volume in 245 seconds. Whole volumes therefore default to direct; subtrees
+        // keep the previous behaviour.
+        internal static string ResolveSpawnEngine(string configured, bool hasSubtree, out string source)
+        {
+            string mode = NormalizeScanEngine(configured, false);
+            if (mode == "direct")
+            {
+                source = "config/direct";
+                return "direct";
+            }
+            if (mode == "everything")
+            {
+                // 不传参数：Everything 不可用时子进程还能自己回退直枚举，写死 everything 会把回退路径堵掉
+                // nothing is passed, so the child can still fall back to the direct engine when Everything is
+                // unavailable; passing everything explicitly would remove that fallback
+                source = "config/everything（不传，保留回退 / keep fallback）";
+                return null;
+            }
+            if (hasSubtree)
+            {
+                source = "auto/子树保留默认判定 / subtree keeps the default";
+                return null;
+            }
+            source = "auto/整盘强制直枚举 / whole volume forced to direct";
+            return "direct";
+        }
+
+        // scanEngine 取值归一：只认 auto / everything / direct，其他一律当 auto 并留一条 WARN
+        // normalise scanEngine: only auto, everything and direct are accepted, anything else becomes auto with a WARN
+        internal static string NormalizeScanEngine(string configured, bool warn)
+        {
+            if (string.IsNullOrEmpty(configured)) return "auto";
+            string mode = configured.Trim().ToLowerInvariant();
+            if (mode == "auto" || mode == "everything" || mode == "direct") return mode;
+            if (warn)
+            {
+                Log.Warn("[config] scanEngine 取值非法，已按 auto 处理 / scanEngine is not a known value, treated as auto: " + configured);
+            }
+            return "auto";
+        }
+
         internal static bool IsKnownProtectedDir(string dirName)
         {
             if (string.IsNullOrEmpty(dirName)) return false;

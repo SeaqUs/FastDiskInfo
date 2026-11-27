@@ -2341,6 +2341,67 @@ namespace FastDiskInfo
             }
 
             // [DEFAULTMODE] 无参数该走哪个模式 / which mode a launch with no arguments takes
+
+            // 守护 spawn 引擎决策：整盘默认 direct、子树保留默认、配置可覆盖、非法值归一到 auto
+            // daemon spawn engine: whole volumes default to direct, subtrees keep the default, the config overrides it,
+            // and an unknown value normalises to auto
+            Console.WriteLine("[SPAWNENGINE]");
+            {
+                int seProblems = 0;
+                string seSource;
+
+                string seAutoWhole = ScanPolicy.ResolveSpawnEngine("auto", false, out seSource);
+                string seAutoSubtree = ScanPolicy.ResolveSpawnEngine("auto", true, out seSource);
+                string seDirectSubtree = ScanPolicy.ResolveSpawnEngine("direct", true, out seSource);
+                string seEverythingWhole = ScanPolicy.ResolveSpawnEngine("everything", false, out seSource);
+                string seEverythingSubtree = ScanPolicy.ResolveSpawnEngine("everything", true, out seSource);
+                string seMissing = ScanPolicy.ResolveSpawnEngine(null, false, out seSource);
+                string seBogus = ScanPolicy.ResolveSpawnEngine("BOGUS", false, out seSource);
+
+                bool seAutoWholeOk = seAutoWhole == "direct";
+                bool seAutoSubtreeOk = seAutoSubtree == null;
+                bool seDirectSubtreeOk = seDirectSubtree == "direct";
+                bool seEverythingWholeOk = seEverythingWhole == null;
+                bool seEverythingSubtreeOk = seEverythingSubtree == null;
+                bool seMissingOk = seMissing == "direct";
+                bool seBogusOk = seBogus == "direct";
+
+                // 配置往返：写出 scanEngine，读回 direct；缺键默认 auto
+                VolumeConfig seCfg = new VolumeConfig();
+                seCfg.ScanEngine = "direct";
+                string seJson = ConfigStore.Serialize(seCfg);
+                VolumeConfig seBack = ConfigStore.Parse(seJson);
+                bool seRoundTrip = seJson.IndexOf("\"scanEngine\": \"direct\"", StringComparison.Ordinal) >= 0 &&
+                                   seBack != null && seBack.ScanEngine == "direct";
+                VolumeConfig seLegacy = ConfigStore.Parse("{\n  \"version\": 1,\n  \"persistentVolumes\": []\n}\n");
+                bool seLegacyOk = seLegacy != null && seLegacy.ScanEngine == "auto";
+
+                Console.WriteLine("  auto+whole      -> " + (seAutoWhole == null ? "null" : seAutoWhole) + (seAutoWholeOk ? " OK" : " FAIL"));
+                Console.WriteLine("  auto+subtree    -> " + (seAutoSubtree == null ? "null" : seAutoSubtree) + (seAutoSubtreeOk ? " OK" : " FAIL"));
+                Console.WriteLine("  direct+subtree  -> " + (seDirectSubtree == null ? "null" : seDirectSubtree) + (seDirectSubtreeOk ? " OK" : " FAIL"));
+                Console.WriteLine("  everything+whole-> " + (seEverythingWhole == null ? "null" : seEverythingWhole) + (seEverythingWholeOk ? " OK" : " FAIL"));
+                Console.WriteLine("  everything+sub  -> " + (seEverythingSubtree == null ? "null" : seEverythingSubtree) + (seEverythingSubtreeOk ? " OK" : " FAIL"));
+                Console.WriteLine("  missing+whole   -> " + (seMissing == null ? "null" : seMissing) + (seMissingOk ? " OK" : " FAIL"));
+                Console.WriteLine("  bogus+whole     -> " + (seBogus == null ? "null" : seBogus) + (seBogusOk ? " OK" : " FAIL"));
+                Console.WriteLine("  config-roundtrip-> written+read=direct " + seRoundTrip + " / legacy-default-auto " + seLegacyOk +
+                                  ((seRoundTrip && seLegacyOk) ? " OK" : " FAIL"));
+
+                if (!seAutoWholeOk) seProblems++;
+                if (!seAutoSubtreeOk) seProblems++;
+                if (!seDirectSubtreeOk) seProblems++;
+                if (!seEverythingWholeOk) seProblems++;
+                if (!seEverythingSubtreeOk) seProblems++;
+                if (!seMissingOk) seProblems++;
+                if (!seBogusOk) seProblems++;
+                if (!seRoundTrip) seProblems++;
+                if (!seLegacyOk) seProblems++;
+
+                if (seProblems > 0)
+                {
+                    Console.WriteLine("  SPAWNENGINE problems=" + seProblems);
+                    problems += seProblems;
+                }
+            }
             Console.WriteLine("[DEFAULTMODE]");
             {
                 int dmProblems = 0;

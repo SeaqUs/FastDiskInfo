@@ -741,6 +741,20 @@ namespace FastDiskInfo
                 // configured depth instead of the built-in default
                 args.Add("--depth");
                 args.Add(ConfigStore.ClampIndexDepth(s_opt.IndexDepth).ToString(CultureInfo.InvariantCulture));
+                // 引擎：整盘默认强制直枚举（Everything 分页在整盘上几乎走不动，见 ScanPolicy.ResolveSpawnEngine）
+                // the engine: whole volumes are forced to the direct enumerator by default; see ResolveSpawnEngine
+                bool hasSubtree = st != null && st.Engine == "direct" && !string.IsNullOrEmpty(st.Subtree);
+                string engineSource;
+                string spawnEngine = ScanPolicy.ResolveSpawnEngine(
+                    s_config == null ? "auto" : s_config.ScanEngine, hasSubtree, out engineSource);
+                if (!string.IsNullOrEmpty(spawnEngine))
+                {
+                    args.Add("--engine");
+                    args.Add(spawnEngine);
+                }
+                Log.Info("[engine] " + drive + " " + (hasSubtree ? "子树 / subtree" : "整盘 / whole volume") +
+                         " -> " + (string.IsNullOrEmpty(spawnEngine) ? "默认判定 / default" : spawnEngine) +
+                         "（来源 / source: " + engineSource + "）");
                 // 气泡由守护主进程统一发（同一轮多卷才能合并），子进程一律静默
                 // the balloon is shown by the daemon so several volumes can be merged; children stay silent
                 args.Add("--no-notify");
