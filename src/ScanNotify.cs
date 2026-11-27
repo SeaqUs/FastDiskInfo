@@ -317,6 +317,16 @@ namespace FastDiskInfo
         // public entry: when the switch is off nothing happens, not even a ShowBalloonTip call
         internal static bool Notify(IList<ScanOutcome> list)
         {
+            // 开关关闭优先判定：测试与脚本化使用一律靠「--no-notify 或 scanNotify=false」压掉气泡，
+            // 这条必须排在最前面，否则日志会被「无实际工作」掩盖、看不出到底是哪个开关生效的
+            // the switch is checked first: tests and scripted runs rely on --no-notify or scanNotify=false, and this
+            // must come before the idle check so the log says which switch actually took effect
+            if (!Enabled)
+            {
+                Log.Info("[notify] 已关闭（--no-notify 或 scanNotify=false），不显示气泡 / notification disabled by --no-notify or scanNotify=false, no balloon");
+                return false;
+            }
+
             // 本轮没有任何实际工作（全部成功且耗时不足 1 秒）就不打扰：弹「用时 0 秒」只会让人以为没扫
             // never interrupt when nothing was actually done (all complete and under a second): a "0 seconds"
             // balloon only makes people think the scan never ran
@@ -334,11 +344,6 @@ namespace FastDiskInfo
                     Log.Info("[notify] 本轮无实际工作（已是最新），不弹气泡 / nothing to report, skipping the balloon");
                     return false;
                 }
-            }
-            if (!Enabled)
-            {
-                Log.Info("[notify] 已关闭（scanNotify=false），不显示气泡 / disabled by scanNotify, no balloon");
-                return false;
             }
             string title;
             bool warning;
