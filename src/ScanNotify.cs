@@ -166,7 +166,11 @@ namespace FastDiskInfo
             sb.Append(" · 用时 / in ").Append(FormatDuration(o.ElapsedMs));
             sb.Append(" · ").Append(FormatCount(o.Files)).Append(" 文件 / files");
             sb.Append(" / ").Append(FormatCount(o.Folders)).Append(" 目录 / dirs");
-            if (!string.IsNullOrEmpty(o.Note))
+            // 成功完成态绝不显示 Note：调用方可能把上一次的 state.lastError 传进来，
+            // 已扫完却带上「in progress (estimate)」这类旧文本会让人以为没扫完。
+            // A successful run never shows the note: callers may pass a stale state.lastError, and showing
+            // something like "in progress (estimate)" on a finished scan makes it look unfinished.
+            if (!string.IsNullOrEmpty(o.Note) && !IsSuccess(o.State))
             {
                 sb.Append(" · ").Append(o.Note);
             }

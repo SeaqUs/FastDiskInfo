@@ -2345,6 +2345,44 @@ namespace FastDiskInfo
             // 守护 spawn 引擎决策：整盘默认 direct、子树保留默认、配置可覆盖、非法值归一到 auto
             // daemon spawn engine: whole volumes default to direct, subtrees keep the default, the config overrides it,
             // and an unknown value normalises to auto
+
+            // 续跑收尾的一致性闸门：线上 C: 那组脏计数必须被拦下，正常计数必须放行
+            // the resume consistency gate must reject the live C: numbers and accept the normal ones
+            Console.WriteLine("[RESUME]");
+            {
+                int rsProblems = 0;
+                long volC = 488861855744L;   // C: 卷容量 / the C: volume size
+
+                string rsLive = ScanPolicy.ResumeCountersProblem(1545501L, 406499L, 1289071744802L, 379097L, volC);
+                string rsGood = ScanPolicy.ResumeCountersProblem(1962809L, 379474L, 495560178455L, 379474L, volC);
+                string rsTiny = ScanPolicy.ResumeCountersProblem(777L, 88L, 999999999999L, 81L, volC);
+                string rsFloor = ScanPolicy.ResumeCountersProblem(0L, 0L, 0L, 500L, 0L);
+                string rsNoCap = ScanPolicy.ResumeCountersProblem(100L, 10L, 5000L, 0L, 0L);
+
+                bool rsLiveOk = rsLive != null;
+                bool rsGoodOk = rsGood == null;
+                bool rsTinyOk = rsTiny != null;
+                bool rsFloorOk = rsFloor != null;
+                bool rsNoCapOk = rsNoCap == null;
+
+                Console.WriteLine("  live-dirty(1.29TB)   -> " + (rsLive == null ? "null" : "rejected") + (rsLiveOk ? " OK" : " FAIL"));
+                Console.WriteLine("  normal(495GB)        -> " + (rsGood == null ? "null" : "rejected") + (rsGoodOk ? " OK" : " FAIL"));
+                Console.WriteLine("  tiny-dirty           -> " + (rsTiny == null ? "null" : "rejected") + (rsTinyOk ? " OK" : " FAIL"));
+                Console.WriteLine("  below-done-dirs      -> " + (rsFloor == null ? "null" : "rejected") + (rsFloorOk ? " OK" : " FAIL"));
+                Console.WriteLine("  no-volume-info       -> " + (rsNoCap == null ? "null" : "rejected") + (rsNoCapOk ? " OK" : " FAIL"));
+
+                if (!rsLiveOk) rsProblems++;
+                if (!rsGoodOk) rsProblems++;
+                if (!rsTinyOk) rsProblems++;
+                if (!rsFloorOk) rsProblems++;
+                if (!rsNoCapOk) rsProblems++;
+
+                if (rsProblems > 0)
+                {
+                    Console.WriteLine("  RESUME problems=" + rsProblems);
+                    problems += rsProblems;
+                }
+            }
             Console.WriteLine("[SPAWNENGINE]");
             {
                 int seProblems = 0;
@@ -2549,6 +2587,34 @@ namespace FastDiskInfo
                                       ntBack != null && !ntBack.ScanNotify;
                 VolumeConfig ntLegacy = ConfigStore.Parse("{\n  \"version\": 1,\n  \"persistentVolumes\": []\n}\n");
                 bool ntLegacyDefault = ntLegacy != null && ntLegacy.ScanNotify;
+                // 问题 2：上一次的 lastError 不得出现在「已扫完」的气泡里；非成功态仍要带原因
+                // issue 2: a stale lastError must never appear on a finished balloon, while an unfinished run keeps its reason
+                var onStale = new ScanOutcome();
+                onStale.Drive = "C:";
+                onStale.Label = "OS";
+                onStale.State = "complete";
+                onStale.ElapsedMs = 45000;
+                onStale.Files = 1545501;
+                onStale.Folders = 406499;
+                onStale.Note = "in progress (estimate), everything engine, offset=1952000";
+                string staleTitle;
+                bool staleWarn;
+                string staleText = ScanNotify.BuildBatch(new ScanOutcome[] { onStale }, out staleTitle, out staleWarn);
+                bool ntNoStaleNote = staleText.IndexOf("in progress (estimate)", StringComparison.Ordinal) < 0 &&
+                                     staleText.IndexOf("offset=1952000", StringComparison.Ordinal) < 0;
+
+                var onPartialNote = new ScanOutcome();
+                onPartialNote.Drive = "C:";
+                onPartialNote.State = "partial";
+                onPartialNote.Note = "枚举错误 / errors=3";
+                string noteTitle;
+                bool noteWarn;
+                string noteText = ScanNotify.BuildBatch(new ScanOutcome[] { onPartialNote }, out noteTitle, out noteWarn);
+                bool ntPartialKeepsNote = noteText.IndexOf("errors=3", StringComparison.Ordinal) >= 0;
+
+                Console.WriteLine("  success-no-note-> '" + staleText + "'" + (ntNoStaleNote ? " OK" : " FAIL"));
+                Console.WriteLine("  partial-note   -> '" + noteText + "'" + (ntPartialKeepsNote ? " OK" : " FAIL"));
+
                 Console.WriteLine("  config-roundtrip-> written+read=false " + ntCfgRoundTrip +
                                   " / legacy-default-on " + ntLegacyDefault +
                                   ((ntCfgRoundTrip && ntLegacyDefault) ? " OK" : " FAIL"));
@@ -2563,6 +2629,8 @@ namespace FastDiskInfo
                 if (!ntMixed) ntProblems++;
                 if (!ntOffNoDeliver) ntProblems++;
                 if (!ntOnDelivered) ntProblems++;
+                if (!ntNoStaleNote) ntProblems++;
+                if (!ntPartialKeepsNote) ntProblems++;
                 if (!ntCfgRoundTrip) ntProblems++;
                 if (!ntLegacyDefault) ntProblems++;
 

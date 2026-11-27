@@ -763,7 +763,13 @@ namespace FastDiskInfo
                 // resume: the Everything engine resumes too (the inventory line count is the anchor), so do not restrict it
                 // to the direct engine any more; otherwise a 2.5M-entry volume like C: restarts from zero on every interrupt
                 // 上次没扫完 → 续跑（两个引擎都支持；子树只对直枚举有意义）
-                if (st != null && (st.ScanState == "partial" || st.ScanState == "interrupted" || st.ScanState == "running"))
+                // 只有直枚举写下的状态才续跑：别的引擎（Everything 分页）的 counters 与 queue 是两套口径，
+                // 混在一起会把脏计数当成最终结果（2026-11-28 线上 C: 事故）
+                // only resume state written by the direct engine: another engine's counters and this queue follow
+                // different accounting and mixing them accepts dirty numbers as the result (live incident, 2026-11-28)
+                bool resumableEngine = st == null || string.IsNullOrEmpty(st.Engine) ||
+                                       string.Equals(st.Engine, "direct", StringComparison.OrdinalIgnoreCase);
+                if (st != null && resumableEngine && (st.ScanState == "partial" || st.ScanState == "interrupted" || st.ScanState == "running"))
                 {
                     args.Add("--resume");
                     if (st.Engine == "direct" && !string.IsNullOrEmpty(st.Subtree))
@@ -911,7 +917,13 @@ namespace FastDiskInfo
             {
                 outcome.Files = st.Counters.Files;
                 outcome.Folders = st.Counters.Folders;
-                if (!string.IsNullOrEmpty(st.LastError)) outcome.Note = st.LastError;
+                // 只有未完成的轮次才把 lastError 当原因带出去；成功完成时那是上一轮留下的旧文本
+                // only an unfinished run treats lastError as the reason; on a completed run it is stale text from a
+                // previous round
+                if (!ScanNotify.IsSuccess(st.ScanState) && !string.IsNullOrEmpty(st.LastError))
+                {
+                    outcome.Note = st.LastError;
+                }
             }
             lock (s_notifyLock)
             {

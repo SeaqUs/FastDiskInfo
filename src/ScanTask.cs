@@ -184,6 +184,24 @@ namespace FastDiskInfo
                         loaded.Fingerprint = opt.Fingerprint;
                     }
 
+                    // 跨引擎不得续跑：state 被别的引擎（Everything 分页）写过时，counters 与 queue 是两套口径，
+                    // 混在一起就会出现「bytes 超过卷容量」「目录数等于旧值」这类脏结果（2026-11-28 线上事故）。
+                    // A resume must never cross engines: when another engine (Everything paging) wrote the state,
+                    // its counters and this queue follow different accounting, and mixing them produced the live
+                    // incident of 2026-11-28 (byte count above the volume size, folder count equal to the stale one).
+                    string recordedEngine = loaded.Engine == null ? string.Empty : loaded.Engine.Trim();
+                    if (recordedEngine.Length > 0 && !string.Equals(recordedEngine, "direct", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log.Warn("[resume] 状态由其他引擎写下（engine=" + recordedEngine +
+                                 "），拒绝续跑，改为全新直枚举 / state written by another engine, starting a fresh direct scan");
+                        state = NewState(result.VolumeId, scanRoot, opt);
+                        state.StartedAt = ScanStateFile.NowUtcIso();
+                        stack.Add(scanRoot);
+                        resuming = false;
+                    }
+                    else
+                    {
+
                     resuming = true;
                     state = loaded;
                     if (string.IsNullOrEmpty(state.StartedAt))
@@ -241,7 +259,27 @@ namespace FastDiskInfo
                             result.ExitCode = 16;
                             return result;
                         }
+                        // B) 完成收尾前的一致性校验：脏 counters 绝不当作最终结果
+                        // B) consistency check before finishing: dirty counters are never accepted as the result
+                        long volumeBytes = 0;
+                        try { volumeBytes = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(scanRoot))).TotalSize; }
+                        catch { volumeBytes = 0; }
+                        string countersProblem = ScanPolicy.ResumeCountersProblem(
+                            state.Counters.Files, state.Counters.Folders, state.Counters.Bytes, doneSet.Count, volumeBytes);
+                        if (countersProblem != null)
+                        {
+                            Log.Error("[resume] 计数不自洽，拒绝按完成收尾 / counters are inconsistent, refusing to finish: " + countersProblem);
+                            state.ScanState = "interrupted";
+                            state.FinishedAt = string.Empty;
+                            state.LastError = "resume counters inconsistent: " + countersProblem;
+                            try { state.Save(statePath); } catch { }
+                            result.ScanState = "interrupted";
+                            result.Counters = state.Counters;
+                            result.ExitCode = 16;
+                            return result;
+                        }
                         Log.Info("[resume] 无待处理目录且有完整推进证据，按完成收尾 / nothing pending and progress evidence exists, finishing");
+                    }
                     }
                 }
                 else
@@ -533,6 +571,9 @@ namespace FastDiskInfo
                 // only a complete scan records a finish time; partial and interrupted clear it, which pairs with the
                 // hard assertion inside ScanStateFile.Save
                 state.FinishedAt = state.ScanState == "complete" ? ScanStateFile.NowUtcIso() : string.Empty;
+                // 完成时清空 lastError：它是上一轮留下的旧文本，留着会被通知层当成「未扫完」的原因显示
+                // clear lastError on completion: it is stale text from an earlier round and the notifier would show it
+                if (state.ScanState == "complete") state.LastError = string.Empty;
                 state.Save(statePath);
 
                 // ① 完成且无未决目录 = 队列已无续跑价值，回收它（本机 C 盘实测遗留 102.5 MB）。

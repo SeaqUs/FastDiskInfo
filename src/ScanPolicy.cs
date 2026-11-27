@@ -34,6 +34,36 @@ namespace FastDiskInfo
         // 真实权限问题（例如某个用户目录读不了）仍必须计入枚举错误，否则会把「扫描不完整」掩盖掉。
         // Whether the directory name is one of the known protected ones. Only these exact names qualify; an arbitrary
         // access denial is never treated as a skip, otherwise real permission problems would be hidden as completeness.
+        // 续跑收尾前的一致性校验：返回 null 表示通过，否则返回拒绝原因。
+        // 背景（2026-11-28 线上事故）：C: 的 partial 状态里 counters 是 Everything 分页口径写下的脏值
+        // （bytes 1.29 TB，超过该卷 488 GB 总容量），而 queue 里 push 全 done，于是 resume 一行没扫就
+        // 把这个脏值当最终结果标 complete。物理上任何一卷的字节总和都不可能显著超过卷容量，这条不等式是硬闸门。
+        // Consistency check before a resumed run is allowed to finish; null means OK, otherwise the refusal reason.
+        // Background (live incident 2026-11-28): the C: partial state carried counters written by the Everything
+        // paging path (bytes 1.29 TB against a 488 GB volume) while every queued push was already done, so the
+        // resume scanned nothing and marked that dirty value complete. A volume's total byte count can never
+        // meaningfully exceed the volume size, which makes that inequality a hard gate.
+        internal static string ResumeCountersProblem(long files, long folders, long bytes, long doneDirs, long volumeBytes)
+        {
+            // 已扫目录数是最低证据：文件 + 目录数不该少于已完成的目录数
+            // the number of finished directories is the floor: files plus folders cannot be below it
+            if (doneDirs > 0 && files + folders < doneDirs)
+            {
+                return "计数少于已扫目录数 / counters below the number of finished directories: files+" +
+                       "folders=" + (files + folders).ToString(CultureInfo.InvariantCulture) +
+                       " done_dirs=" + doneDirs.ToString(CultureInfo.InvariantCulture);
+            }
+            // 卷容量是硬上界：留 5% 余量给「扫描期间卷在膨胀」与簇对齐误差
+            // the volume size is a hard ceiling; 5% covers a volume growing during the scan and cluster rounding
+            if (volumeBytes > 0 && bytes > volumeBytes + volumeBytes / 20)
+            {
+                return "字节数超过卷容量 / byte count exceeds the volume size: bytes=" +
+                       bytes.ToString(CultureInfo.InvariantCulture) + " volume=" +
+                       volumeBytes.ToString(CultureInfo.InvariantCulture);
+            }
+            return null;
+        }
+
         // 守护 spawn 子进程时的引擎参数：返回 null 表示「不传 --engine」，保留 --once 自己的默认判定。
         // 背景：整盘走 Everything 分页时，每取一页都要重建 240 万条结果集，实测 C: 跑 27 分钟只推进 38 MB
         // 索引、Everything 自身吃满单核；直枚举同一卷 245 秒。所以整盘默认强制直枚举，子树仍保留原有判定。
