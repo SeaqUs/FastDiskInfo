@@ -40,7 +40,8 @@ $expectedWarnPatterns = @(
     '已废弃，仅保留解析',                                      # 废弃参数提示（若未来用例显式给出该参数）/ the deprecated flag notice
     '队列文件回收失败'                                         # ① 队列回收失败只告警（磁盘占用/权限异常时才出现）/ a failed queue reclaim only warns, IO errors only,
     '清单是旧格式'                                            # ② 旧格式清单按纯文本读取时的正常提示 / expected notice when a legacy plain-text inventory is read,
-    '显式 --depth 生效'                                        # ③ 显式降层数时笔记数减少属预期 / an explicit lower depth is expected to write fewer notes
+    '显式 --depth 生效'                                        # ③ 显式降层数时笔记数减少属预期 / an explicit lower depth is expected to write fewer notes,
+    '气泡显示失败'                                            # 无桌面/通知区域不可用时气泡失败只告警 / a balloon failure only warns when no desktop or tray is available
 )
 
 if (-not (Test-Path $exePath)) {

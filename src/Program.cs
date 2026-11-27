@@ -206,6 +206,9 @@ namespace FastDiskInfo
             // ③ 记录 --depth 是否显式给出：显式降层数时渲染不再把「笔记数少于上一轮」当成清单损坏
             // ③ record whether --depth was explicit so an intentional lower depth is not refused as a shrunk inventory
             Renderer.SetDepthExplicit(s_options.DepthExplicit);
+            // 扫描完成通知总开关：config.json 的 scanNotify（默认开）再被 --no-notify 压掉
+            // the notification switch: scanNotify from config.json (on by default), overridden by --no-notify
+            ScanNotify.Enabled = (cfg == null || cfg.ScanNotify) && !s_options.NoNotify;
             Log.Info("[config] 笔记层数 / note depth: " + s_options.IndexDepth.ToString(CultureInfo.InvariantCulture) +
                      " (来源 / source: " + depthSource + ")");
 
@@ -2378,6 +2381,137 @@ namespace FastDiskInfo
                     Console.WriteLine("  DEFAULTMODE problems=" + dmProblems);
                     problems += dmProblems;
                 }
+            // 扫描完成通知：三态文案 / 单卷正文 / 多卷合并 / 混合状态取最差 / 关闭开关时零投递
+            // scan notifications: three-state wording, single-volume body, batching, worst-state title, zero delivery when off
+            Console.WriteLine("[NOTIFY]");
+            {
+                int ntProblems = 0;
+
+                bool ntComplete = ScanNotify.TitleFor("complete").IndexOf("扫描完成", StringComparison.Ordinal) >= 0;
+                bool ntPartial = ScanNotify.TitleFor("partial").IndexOf("部分", StringComparison.Ordinal) >= 0 &&
+                                 ScanNotify.TitleFor("partial").IndexOf("扫描完成", StringComparison.Ordinal) < 0;
+                bool ntFailed = ScanNotify.TitleFor("failed").IndexOf("失败", StringComparison.Ordinal) >= 0 &&
+                                ScanNotify.TitleFor("failed").IndexOf("扫描完成", StringComparison.Ordinal) < 0;
+                bool ntInterrupt = ScanNotify.TitleFor("interrupted").IndexOf("中断", StringComparison.Ordinal) >= 0 &&
+                                   ScanNotify.TitleFor("interrupted").IndexOf("扫描完成", StringComparison.Ordinal) < 0;
+                bool ntFormat = ScanNotify.FormatDuration(550000) == "9 分 10 秒" &&
+                                ScanNotify.FormatDuration(23000) == "23 秒" &&
+                                ScanNotify.FormatCount(2030148) == "2,030,148";
+
+                var onOne = new ScanOutcome();
+                onOne.Drive = "C:";
+                onOne.Label = "OS";
+                onOne.State = "complete";
+                onOne.ElapsedMs = 550000;
+                onOne.Files = 2030148;
+                onOne.Folders = 380261;
+
+                string oneTitle;
+                bool oneWarn;
+                string oneText = ScanNotify.BuildBatch(new ScanOutcome[] { onOne }, out oneTitle, out oneWarn);
+                bool ntBody = oneText.IndexOf("C:（OS）", StringComparison.Ordinal) >= 0 &&
+                              oneText.IndexOf("9 分 10 秒", StringComparison.Ordinal) >= 0 &&
+                              oneText.IndexOf("2,030,148", StringComparison.Ordinal) >= 0 &&
+                              oneText.IndexOf("380,261", StringComparison.Ordinal) >= 0 &&
+                              oneTitle.IndexOf("扫描完成", StringComparison.Ordinal) >= 0 &&
+                              !oneWarn;
+
+                var onTwo = new ScanOutcome();
+                onTwo.Drive = "D:";
+                onTwo.State = "complete";
+                onTwo.ElapsedMs = 120000;
+                onTwo.Files = 100;
+                onTwo.Folders = 10;
+
+                string batchTitle;
+                bool batchWarn;
+                string batchText = ScanNotify.BuildBatch(new ScanOutcome[] { onOne, onTwo }, out batchTitle, out batchWarn);
+                bool ntBatch = batchText.IndexOf("2 个卷", StringComparison.Ordinal) >= 0 &&
+                               batchText.IndexOf("C:、D:", StringComparison.Ordinal) >= 0 &&
+                               batchTitle.IndexOf("扫描完成", StringComparison.Ordinal) >= 0 &&
+                               !batchWarn;
+
+                // 混合：一个完成一个失败 -> 标题必须是「失败」，绝不能出现「扫描完成」
+                var onFail = new ScanOutcome();
+                onFail.Drive = "E:";
+                onFail.State = "failed";
+                onFail.Note = "磁盘未就绪 / drive not ready";
+
+                string mixedTitle;
+                bool mixedWarn;
+                string mixedText = ScanNotify.BuildBatch(new ScanOutcome[] { onOne, onFail }, out mixedTitle, out mixedWarn);
+                bool ntMixed = mixedTitle.IndexOf("失败", StringComparison.Ordinal) >= 0 &&
+                               mixedTitle.IndexOf("扫描完成", StringComparison.Ordinal) < 0 &&
+                               mixedText.IndexOf("1 失败", StringComparison.Ordinal) >= 0 &&
+                               mixedWarn;
+
+                // 负向对照：开关关掉后连投递层都不能进（DeliverCount 不动）
+                bool ntSavedEnabled = ScanNotify.Enabled;
+                bool ntSavedSuppress = ScanNotify.SuppressDelivery;
+                int ntBefore = ScanNotify.DeliverCount;
+
+                ScanNotify.Enabled = false;
+                ScanNotify.SuppressDelivery = true;
+                bool ntOffResult = ScanNotify.Notify(new ScanOutcome[] { onOne });
+                int ntOffDelta = ScanNotify.DeliverCount - ntBefore;
+                bool ntOffNoDeliver = !ntOffResult && ntOffDelta == 0;
+
+                // 正向（投递层拦截，不真弹）：开关打开时走到投递层，且标题是「完成」
+                ScanNotify.Enabled = true;
+                bool ntOnResult = ScanNotify.Notify(new ScanOutcome[] { onOne });
+                bool ntOnDelivered = ntOnResult && ScanNotify.DeliverCount == ntBefore + 1 &&
+                                     ScanNotify.LastDeliveryTitle.IndexOf("扫描完成", StringComparison.Ordinal) >= 0;
+
+                ScanNotify.Enabled = ntSavedEnabled;
+                ScanNotify.SuppressDelivery = ntSavedSuppress;
+
+                Console.WriteLine("  titles          -> complete/partial/failed/interrupted = " + ntComplete + "/" +
+                                  ntPartial + "/" + ntFailed + "/" + ntInterrupt +
+                                  ((ntComplete && ntPartial && ntFailed && ntInterrupt) ? " OK" : " FAIL"));
+                Console.WriteLine("  format          -> duration/count = " + ntFormat + (ntFormat ? " OK" : " FAIL"));
+                Console.WriteLine("  single-body     -> '" + oneText + "'" + (ntBody ? " OK" : " FAIL"));
+                Console.WriteLine("  batch-two       -> '" + batchText + "'" + (ntBatch ? " OK" : " FAIL"));
+                Console.WriteLine("  mixed-worst     -> '" + mixedText + "'" + (ntMixed ? " OK" : " FAIL"));
+                Console.WriteLine("  disabled        -> notify=" + ntOffResult + " delivered=" + ntOffDelta +
+                                  "（期望 false / 0）" + (ntOffNoDeliver ? " OK" : " FAIL"));
+                Console.WriteLine("  enabled         -> notify=" + ntOnResult + " delivered=1 (" +
+                                  ScanNotify.LastDeliveryTitle + ")" + (ntOnDelivered ? " OK" : " FAIL"));
+
+                // 配置往返：scanNotify 必须写进 config.json，读回时保持 false；没有该键的旧配置默认开
+                // the config round trip: scanNotify must be written out and read back as false, and an old
+                // configuration without the key defaults to on
+                VolumeConfig ntCfg = new VolumeConfig();
+                ntCfg.ScanNotify = false;
+                string ntJson = ConfigStore.Serialize(ntCfg);
+                VolumeConfig ntBack = ConfigStore.Parse(ntJson);
+                bool ntCfgRoundTrip = ntJson.IndexOf("\"scanNotify\": false", StringComparison.Ordinal) >= 0 &&
+                                      ntBack != null && !ntBack.ScanNotify;
+                VolumeConfig ntLegacy = ConfigStore.Parse("{\n  \"version\": 1,\n  \"persistentVolumes\": []\n}\n");
+                bool ntLegacyDefault = ntLegacy != null && ntLegacy.ScanNotify;
+                Console.WriteLine("  config-roundtrip-> written+read=false " + ntCfgRoundTrip +
+                                  " / legacy-default-on " + ntLegacyDefault +
+                                  ((ntCfgRoundTrip && ntLegacyDefault) ? " OK" : " FAIL"));
+
+                if (!ntComplete) ntProblems++;
+                if (!ntPartial) ntProblems++;
+                if (!ntFailed) ntProblems++;
+                if (!ntInterrupt) ntProblems++;
+                if (!ntFormat) ntProblems++;
+                if (!ntBody) ntProblems++;
+                if (!ntBatch) ntProblems++;
+                if (!ntMixed) ntProblems++;
+                if (!ntOffNoDeliver) ntProblems++;
+                if (!ntOnDelivered) ntProblems++;
+                if (!ntCfgRoundTrip) ntProblems++;
+                if (!ntLegacyDefault) ntProblems++;
+
+                if (ntProblems > 0)
+                {
+                    Console.WriteLine("  NOTIFY problems=" + ntProblems);
+                    problems += ntProblems;
+                }
+            }
+
             }
 
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
@@ -2618,6 +2752,23 @@ namespace FastDiskInfo
                     "[once] direct done drive={0} state={1} files={2} folders={3} bytes={4} errors={5} junctions={6} elapsed_ms={7} dirs_this_run={8}",
                     drive, sr.ScanState, sr.Counters.Files, sr.Counters.Folders, sr.Counters.Bytes,
                     sr.Counters.ErrorDirs, sr.Counters.JunctionDirs, sr.ElapsedMs, sr.DirsScannedThisRun));
+
+                // 直枚举收尾弹一次气泡（失败/部分/中断的文案自动不同，见 ScanNotify）
+                // one balloon at the end of a direct scan; the wording differs for failed, partial and interrupted runs
+                var directOutcome = new ScanOutcome();
+                directOutcome.Drive = drive;
+                directOutcome.Label = ScanNotify.SafeLabel(drive);
+                directOutcome.State = sr.ScanState;
+                directOutcome.ElapsedMs = sr.ElapsedMs;
+                directOutcome.Files = sr.Counters.Files;
+                directOutcome.Folders = sr.Counters.Folders;
+                if (sr.Counters.ErrorDirs > 0)
+                {
+                    directOutcome.Note = "枚举错误 / errors=" + sr.Counters.ErrorDirs.ToString(CultureInfo.InvariantCulture);
+                }
+                var directList = new List<ScanOutcome>();
+                directList.Add(directOutcome);
+                ScanNotify.Notify(directList);
 
                 // 扫描完成后渲染 Markdown（批次 3 起默认开启）/ render markdown after the scan (on by default since batch 3)
                 // R2-05：只有完整扫描才允许覆盖既有索引；残清单只记录日志，不动既有笔记
@@ -2964,6 +3115,23 @@ namespace FastDiskInfo
                             stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, inventoryLines));
                     }
                 }
+
+                // Everything 分页收尾同样弹一次气泡（完成/未完成按 complete 判定）
+                // the Everything paging path shows one balloon too, complete or not
+                var pagedOutcome = new ScanOutcome();
+                pagedOutcome.Drive = drive;
+                pagedOutcome.Label = ScanNotify.SafeLabel(drive);
+                pagedOutcome.State = complete ? "complete" : "partial";
+                pagedOutcome.ElapsedMs = (long)sw.Elapsed.TotalMilliseconds;
+                pagedOutcome.Files = files;
+                pagedOutcome.Folders = folders;
+                if (!inventoryOk)
+                {
+                    pagedOutcome.Note = "清单不可用 / no usable inventory";
+                }
+                var pagedList = new List<ScanOutcome>();
+                pagedList.Add(pagedOutcome);
+                ScanNotify.Notify(pagedList);
 
                 return complete ? 0 : 1;
             }

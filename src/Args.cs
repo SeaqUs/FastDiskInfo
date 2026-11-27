@@ -84,7 +84,10 @@ namespace FastDiskInfo
         internal string Subtree = null;        // --subtree <相对路径> 只扫子树 / scan a subtree only
         internal int FlushDirs = 500;          // --flush-dirs 每 N 个目录落盘一次 / persist every N directories
         internal int FlushSecs = 10;           // --flush-secs 每 N 秒落盘一次 / persist every N seconds
-        internal int ScanThreads = 0;          // --scan-threads 并行目录枚举线程数（0 = 用默认 min(4,CPU)）/ listing threads, 0 = default
+        internal int ScanThreads = 0;
+        // 扫描完成不弹气泡（守护给子进程用：由守护主进程合并后统一弹一条）
+        // suppress the balloon (the daemon passes it to children and batches one balloon in the parent)
+        internal bool NoNotify = false;          // --scan-threads 并行目录枚举线程数（0 = 用默认 min(4,CPU)）/ listing threads, 0 = default
         internal int ProgressSecs = 5;         // --progress-secs 进度输出间隔 / progress interval
         internal bool WriteInventory = true;   // --no-inventory 关闭清单 / disable the inventory file
         internal long MaxEntries = 0;          // --max-entries 上限（测试用）/ entry cap for tests
@@ -186,6 +189,7 @@ namespace FastDiskInfo
             sb.AppendLine("  --depth <N>         笔记层数 1..5，默认 5；深度大于 N 的文件并入上层笔记");
             sb.AppendLine("                      note depth 1..5, default 5; anything deeper is folded into its ancestor's note");
             sb.AppendLine("  --resume            续跑上一次未完成的直枚举 / resume the last unfinished direct scan");
+            sb.AppendLine("  --no-notify         扫描完成后不弹气泡 / do not show a balloon when the scan finishes");
             sb.AppendLine("  --subtree <相对路径> 只扫盘内某个子树 / scan one subtree under the drive root");
             sb.AppendLine("  --flush-dirs <N>    每 N 个目录落盘一次，默认 500 / persist every N directories");
             sb.AppendLine("  --flush-secs <N>    每 N 秒落盘一次，默认 10 / persist every N seconds");
@@ -365,6 +369,11 @@ namespace FastDiskInfo
                 if (string.Equals(key, "--resume", StringComparison.OrdinalIgnoreCase))
                 {
                     o.Resume = true;
+                    continue;
+                }
+                if (string.Equals(key, "--no-notify", StringComparison.OrdinalIgnoreCase))
+                {
+                    o.NoNotify = true;
                     continue;
                 }
                 if (string.Equals(key, "--no-inventory", StringComparison.OrdinalIgnoreCase))

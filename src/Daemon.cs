@@ -98,6 +98,11 @@ namespace FastDiskInfo
         private static VolumeConfig s_config;
         private static readonly Dictionary<string, DriveRuntime> s_runtime = new Dictionary<string, DriveRuntime>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<string> s_queue = new List<string>();
+    // 待合并的扫描完成事件：多卷几乎同时结束时合成一条气泡，避免连发刷屏
+    // pending scan completions: several volumes finishing together collapse into one balloon instead of a burst
+    private static readonly List<ScanOutcome> s_notifyPending = new List<ScanOutcome>();
+    private static readonly object s_notifyLock = new object();
+    private static System.Threading.Timer s_notifyTimer;
         // FD-04：WMI 回调与主循环之间的唯一通道（线程安全队列，只有主线程从里面取）
         // FD-04: the only channel between the WMI callback and the main loop; only the main thread drains it
         private static readonly System.Collections.Concurrent.ConcurrentQueue<VolumeEvent> s_eventQueue =
@@ -130,6 +135,9 @@ namespace FastDiskInfo
             string cfgPath = string.IsNullOrEmpty(opt.ConfigPath) ? ConfigStore.DefaultPath(opt.OutRoot) : opt.ConfigPath;
             ConfigStore.HandleFirstRun(cfgPath);
             s_config = ConfigStore.Load(cfgPath);
+    // 扫描完成通知：配置默认开，守护给子进程传 --no-notify，由这里合并后统一弹
+    // scan notifications: on by default; children get --no-notify and this process batches one balloon
+    ScanNotify.Enabled = s_config == null || s_config.ScanNotify;
             if (s_config == null) s_config = new VolumeConfig();
             // 打印一次配置来源与常驻盘清单，让人一眼看出「它认了哪些盘」
             // print the configuration source and the persistent volume list once, so it is obvious which volumes it honours
@@ -733,6 +741,9 @@ namespace FastDiskInfo
                 // configured depth instead of the built-in default
                 args.Add("--depth");
                 args.Add(ConfigStore.ClampIndexDepth(s_opt.IndexDepth).ToString(CultureInfo.InvariantCulture));
+                // 气泡由守护主进程统一发（同一轮多卷才能合并），子进程一律静默
+                // the balloon is shown by the daemon so several volumes can be merged; children stay silent
+                args.Add("--no-notify");
                 // 续跑：everything 引擎也有续跑能力（按清单行数当锚点），因此不再只对直枚举续跑；
                 // 否则 C: 这种整卷 2.5M 条的卷一旦中断就只能从头再来
                 // resume: the Everything engine resumes too (the inventory line count is the anchor), so do not restrict it
@@ -864,6 +875,62 @@ namespace FastDiskInfo
 
                 try { rt.Child.Dispose(); } catch { }
                 rt.Child = null;
+
+                QueueScanNotify(pair.Key, st, rt);
+            }
+        }
+
+        // 把一次子进程的结束加入待发队列；3 秒内没有新的完成事件就合成一条气泡发出去
+        // queue one completion; if nothing else finishes within three seconds the batch is shown as one balloon
+        private static void QueueScanNotify(string drive, ScanStateFile st, DriveRuntime rt)
+        {
+            if (!ScanNotify.Enabled) return;
+            var outcome = new ScanOutcome();
+            outcome.Drive = drive;
+            outcome.Label = ScanNotify.SafeLabel(drive);
+            outcome.State = st != null ? st.ScanState : "failed";
+            if (rt != null && rt.LastScanStartUtc != DateTime.MinValue)
+            {
+                outcome.ElapsedMs = (long)(DateTime.UtcNow - rt.LastScanStartUtc).TotalMilliseconds;
+            }
+            if (st != null)
+            {
+                outcome.Files = st.Counters.Files;
+                outcome.Folders = st.Counters.Folders;
+                if (!string.IsNullOrEmpty(st.LastError)) outcome.Note = st.LastError;
+            }
+            lock (s_notifyLock)
+            {
+                s_notifyPending.Add(outcome);
+                if (s_notifyTimer == null)
+                {
+                    s_notifyTimer = new System.Threading.Timer(FlushScanNotify, null, ScanNotify.BatchWindowMs, System.Threading.Timeout.Infinite);
+                }
+                else
+                {
+                    s_notifyTimer.Change(ScanNotify.BatchWindowMs, System.Threading.Timeout.Infinite);
+                }
+            }
+        }
+
+        // 到点把攒下的事件合成一条气泡；异常只记日志，绝不影响守护主循环
+        // show the accumulated events as one balloon; a failure only logs and never disturbs the daemon loop
+        private static void FlushScanNotify(object ignored)
+        {
+            List<ScanOutcome> batch;
+            lock (s_notifyLock)
+            {
+                if (s_notifyPending.Count == 0) return;
+                batch = new List<ScanOutcome>(s_notifyPending);
+                s_notifyPending.Clear();
+            }
+            try
+            {
+                ScanNotify.Notify(batch);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[notify] 合并通知失败 / batched notification failed: " + ex.GetType().Name + ": " + ex.Message);
             }
         }
 

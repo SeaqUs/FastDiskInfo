@@ -58,6 +58,9 @@ namespace FastDiskInfo
         // the note depth, 1..5 with 5 as the default: only directories at a real depth of 1..IndexDepth get a note
         public int IndexDepth = ConfigStore.DefaultIndexDepth;
 
+        // 扫描完成后是否弹一次托盘气泡，默认开 / whether a tray balloon is shown when a scan finishes, on by default
+        public bool ScanNotify = true;
+
         // 某个序列号是否在常驻清单里（大小写不敏感；空序列号一律 false）
         // whether a serial number is in the persistent list (case-insensitive; an empty serial is always false)
         public bool IsPersistent(string serial)
@@ -380,6 +383,10 @@ namespace FastDiskInfo
             string outRoot = cfg.OutRoot == null ? string.Empty : cfg.OutRoot;
             sb.Append("  \"outRoot\": ").Append(Json.Quote(outRoot)).Append(",\n");
             sb.Append("  \"indexDepth\": ").Append(ClampIndexDepth(cfg.IndexDepth).ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            // 布尔直接写字面量：Json 辅助类只有字符串与数字读取，这里写出 true/false 更符合手改配置的习惯
+            // booleans are written as literals: the Json helpers only read strings and numbers, and true/false is what
+            // people expect when they edit the file by hand
+            sb.Append("  \"scanNotify\": ").Append(cfg.ScanNotify ? "true" : "false").Append(",\n");
             sb.Append("  \"persistentVolumes\": [");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
@@ -466,6 +473,18 @@ namespace FastDiskInfo
                              MaxIndexDepth.ToString(CultureInfo.InvariantCulture) + ")");
                 }
                 cfg.IndexDepth = ClampIndexDepth(depth);
+            }
+            // 旧配置没有 scanNotify 键时保持默认开 / an old configuration without the key keeps the default of on
+            int notifyPos = text.IndexOf("\"scanNotify\"", StringComparison.Ordinal);
+            if (notifyPos >= 0)
+            {
+                int notifyColon = text.IndexOf(':', notifyPos);
+                if (notifyColon > 0)
+                {
+                    int p2 = notifyColon + 1;
+                    while (p2 < text.Length && (text[p2] == ' ' || text[p2] == '\t' || text[p2] == '\r' || text[p2] == '\n')) p2++;
+                    cfg.ScanNotify = !(p2 + 4 <= text.Length && string.Compare(text, p2, "fals", 0, 4, StringComparison.OrdinalIgnoreCase) == 0);
+                }
             }
 
             // 逐个对象提取（花括号配对，容忍字符串里的花括号）

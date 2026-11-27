@@ -68,6 +68,9 @@ namespace FastDiskInfo
         // 勾选框与状态提示 / the tick box and the state hint
         private readonly CheckBox _autoStartBox = new CheckBox();
         private readonly Label _autoStartHint = new Label();
+        // 扫描完成通知开关 / the scan-completion notification switch
+        private readonly CheckBox _notifyBox = new CheckBox();
+        private readonly Label _notifyHint = new Label();
         // 打开窗口时的自启状态快照（只读探测）/ the auto start snapshot taken when the window opens (read only)
         private AutoStartStatus _autoStartState;
         // 注册表是否可读：不可读时勾选框禁用 / whether the registry was readable, the box is disabled when it was not
@@ -167,7 +170,7 @@ namespace FastDiskInfo
         {
             var panel = new Panel();
             panel.Dock = DockStyle.Bottom;
-            panel.Height = 178;
+            panel.Height = 228;
             panel.Padding = new Padding(0);
 
             // 第一行：索引输出目录 / first row: the index output root
@@ -248,11 +251,25 @@ namespace FastDiskInfo
             panel.Controls.Add(depthHint);
             panel.Controls.Add(_autoStartBox);
             panel.Controls.Add(_autoStartHint);
+            panel.Controls.Add(_notifyBox);
+            panel.Controls.Add(_notifyHint);
+
+            // 扫描完成通知：与开机自启同一列排版，默认勾选（配置缺省即为开）
+            // the notification switch, laid out like the autostart row; checked by default because config defaults to on
+            _notifyBox.Text = "扫描完成时弹提示 / Notify when a scan finishes";
+            _notifyBox.Location = new Point(8, 148);
+            _notifyBox.Size = new Size(360, 24);
+            _notifyBox.Checked = _cfg == null || _cfg.ScanNotify;
+
+            _notifyHint.Location = new Point(112, 172);
+            _notifyHint.Size = new Size(564, 20);
+            _notifyHint.ForeColor = Color.DimGray;
+            _notifyHint.Text = "扫完盘在右下角弹约 10 秒的气泡（多卷完成合成一条；关掉则不弹）";
 
             // 第四行：扫描引擎状态（只读，无交互控件、不进配置文件）
             // fourth row: the scan engine status, read only, no interactive control and nothing written to the configuration
             _engineLabel.Text = "扫描引擎 / scan engine: " + EngineStatusText();
-            _engineLabel.Location = new Point(12, 148);
+            _engineLabel.Location = new Point(12, 198);
             _engineLabel.Size = new Size(664, 22);
             _engineLabel.ForeColor = Color.DimGray;
             _engineLabel.TextAlign = ContentAlignment.MiddleLeft;
@@ -400,6 +417,7 @@ namespace FastDiskInfo
                 TrayLogic.Apply(_cfg, selected, _rows);
                 _cfg.OutRoot = outRoot;
                 _cfg.IndexDepth = (int)_depthBox.Value;
+            _cfg.ScanNotify = _notifyBox.Checked;
                 ConfigStore.Save(_configPath, _cfg);
             }
             catch (Exception ex)

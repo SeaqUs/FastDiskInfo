@@ -1,0 +1,325 @@
+// ScanNotify.cs - 扫描完成通知（托盘气泡，约 10 秒）/ scan completion notification (tray balloon, about 10 seconds)
+// 背景 / Background：
+//   扫完盘没有任何提示，用户不知道何时扫完，容易在扫描中拔盘（对移动盘有数据损坏风险）。
+//   这里用 NotifyIcon.ShowBalloonTip 弹一次气泡：实现最简单、Win7 起全版本可用；Win10/11 由系统转成 Toast 呈现。
+//   明确不使用 Windows.UI.Notifications：它需要 WinRT 与打包应用身份，不符合「单个 exe、.NET Framework 4.0+」的约束。
+//   A finished scan used to be silent, so users could not tell when it was safe to unplug a drive. This uses
+//   NotifyIcon.ShowBalloonTip once per round: the simplest form that works from Windows 7 on (10/11 turn it into a
+//   toast). Windows.UI.Notifications is deliberately not used: it needs WinRT and a packaged app identity, which
+//   conflicts with the single-exe, .NET Framework 4.0+ constraint.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.Text;
+using System.Windows.Forms;
+
+namespace FastDiskInfo
+{
+    // 一次扫描的结果摘要，用来拼通知文案 / one scan's summary, used to build the notification text
+    internal sealed class ScanOutcome
+    {
+        internal string Drive = string.Empty;
+        internal string Label = string.Empty;
+        internal string State = "complete";
+        internal long ElapsedMs;
+        internal long Files;
+        internal long Folders;
+        internal string Note = string.Empty;
+    }
+
+    internal static class ScanNotify
+    {
+        // 气泡停留时间（毫秒）：规格要求约 10 秒 / how long the balloon stays, about 10 seconds as specified
+        internal const int BalloonMs = 10000;
+        // 多卷合并窗口：子进程密集结束时的等待时间，用来把同一轮的多个卷合成一条
+        // batch window: how long to wait so several volumes finishing in one round collapse into one balloon
+        internal const int BatchWindowMs = 3000;
+        // 投递等待：给 Shell 一点时间把气泡交给通知区域，再撤图标（气泡本身由系统继续显示）
+        // delivery wait: give the shell a moment to hand the balloon to the notification area before the icon goes away
+        internal const int DeliveryWaitMs = 1200;
+
+        // 总开关，由 config.json 的 scanNotify 决定，默认开 / master switch taken from config, on by default
+        internal static bool Enabled = true;
+
+        // 便于自检核对：最近一次是否真的调用了气泡接口 / lets the self test check whether the balloon call happened
+        internal static string LastShownTitle = string.Empty;
+        internal static string LastShownText = string.Empty;
+        internal static int ShownCount;
+
+        // 自检专用：为 true 时只走到「投递」这一层就停下，绝不真的弹气泡（CI 上没有桌面）
+        // self test only: when true the flow stops at the delivery layer and never pops a real balloon (CI has no desktop)
+        internal static bool SuppressDelivery;
+        internal static int DeliverCount;
+        internal static string LastDeliveryTitle = string.Empty;
+        internal static string LastDeliveryText = string.Empty;
+        internal static bool LastDeliveryWarning;
+
+        // 卷标：取不到就返回空串（盘符就够了，绝不因为取卷标失败而抛）
+        // the volume label, or an empty string when it cannot be read (the drive letter alone is enough, never throw)
+        internal static string SafeLabel(string drive)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(drive)) return string.Empty;
+                var di = new System.IO.DriveInfo(drive);
+                return di.IsReady ? di.VolumeLabel : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        internal static bool IsSuccess(string state)
+        {
+            return string.Equals(state, "complete", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsPartial(string state)
+        {
+            return string.Equals(state, "partial", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsInterrupted(string state)
+        {
+            return string.Equals(state, "interrupted", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(state, "running", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 三态标题：完成 / 部分完成 / 失败（中断也算失败口径，但文案单独区分）
+        // the three title states: complete / partial / failed (an interruption is a failure, with its own wording)
+        internal static string TitleFor(string state)
+        {
+            if (IsSuccess(state)) return "扫描完成 / Scan complete";
+            if (IsPartial(state)) return "扫描未完成（部分）/ Scan incomplete (partial)";
+            if (IsInterrupted(state)) return "扫描被中断 / Scan interrupted";
+            return "扫描失败 / Scan failed";
+        }
+
+        // 是否该按「警告」图标呈现 / whether the balloon should read as a warning
+        internal static bool IsWarning(string state)
+        {
+            return !IsSuccess(state);
+        }
+
+        // 用时：秒 / 分秒 / 时分，与渲染日志里的中文口径一致
+        // duration in seconds, minutes+seconds, or hours+minutes, matching the Chinese wording used elsewhere
+        internal static string FormatDuration(long elapsedMs)
+        {
+            if (elapsedMs < 0) elapsedMs = 0;
+            long seconds = elapsedMs / 1000;
+            if (seconds < 60)
+            {
+                return seconds.ToString(CultureInfo.InvariantCulture) + " 秒";
+            }
+            long minutes = seconds / 60;
+            long restSeconds = seconds % 60;
+            if (minutes < 60)
+            {
+                return restSeconds == 0
+                    ? minutes.ToString(CultureInfo.InvariantCulture) + " 分钟"
+                    : minutes.ToString(CultureInfo.InvariantCulture) + " 分 " + restSeconds.ToString(CultureInfo.InvariantCulture) + " 秒";
+            }
+            long hours = minutes / 60;
+            long restMinutes = minutes % 60;
+            return hours.ToString(CultureInfo.InvariantCulture) + " 小时 " + restMinutes.ToString(CultureInfo.InvariantCulture) + " 分";
+        }
+
+        // 千分位数字，例如 2,030,148 / thousands separator, e.g. 2,030,148
+        internal static string FormatCount(long value)
+        {
+            return value.ToString("N0", CultureInfo.InvariantCulture);
+        }
+
+        // 卷标识：盘符 + 卷标（没有卷标就只写盘符）/ volume identity: drive letter plus label when there is one
+        internal static string VolumeTag(ScanOutcome o)
+        {
+            if (o == null) return string.Empty;
+            if (string.IsNullOrEmpty(o.Label)) return o.Drive;
+            return o.Drive + "（" + o.Label + "）";
+        }
+
+        // 单卷正文：卷标识 + 用时 + 文件/目录数（失败/部分再补原因摘要）
+        // single-volume body: identity, duration, file and folder counts, plus the reason for a failure or a partial run
+        internal static string BodyFor(ScanOutcome o)
+        {
+            if (o == null) return string.Empty;
+            var sb = new StringBuilder();
+            sb.Append(VolumeTag(o));
+            if (IsSuccess(o.State))
+            {
+                sb.Append(" 已扫完 / finished");
+            }
+            else if (IsPartial(o.State))
+            {
+                sb.Append(" 未扫完（部分）/ partial");
+            }
+            else if (IsInterrupted(o.State))
+            {
+                sb.Append(" 被中断 / interrupted");
+            }
+            else
+            {
+                sb.Append(" 失败 / failed");
+            }
+            sb.Append(" · 用时 / in ").Append(FormatDuration(o.ElapsedMs));
+            sb.Append(" · ").Append(FormatCount(o.Files)).Append(" 文件 / files");
+            sb.Append(" / ").Append(FormatCount(o.Folders)).Append(" 目录 / dirs");
+            if (!string.IsNullOrEmpty(o.Note))
+            {
+                sb.Append(" · ").Append(o.Note);
+            }
+            return sb.ToString();
+        }
+
+        // 多卷合并：1 个卷给明细，多个卷合成一条汇总，避免连发气泡刷屏
+        // batch: one volume keeps its detail line, several volumes collapse into one summary so the tray is not spammed
+        internal static string BuildBatch(IList<ScanOutcome> list, out string title, out bool warning)
+        {
+            title = TitleFor("complete");
+            warning = false;
+            if (list == null || list.Count == 0) return string.Empty;
+
+            int ok = 0, partial = 0, failed = 0;
+            long files = 0, folders = 0, longest = 0;
+            var drives = new StringBuilder();
+            for (int i = 0; i < list.Count; i++)
+            {
+                ScanOutcome o = list[i];
+                if (o == null) continue;
+                if (IsSuccess(o.State)) ok++;
+                else if (IsPartial(o.State)) partial++;
+                else failed++;
+                files += o.Files;
+                folders += o.Folders;
+                if (o.ElapsedMs > longest) longest = o.ElapsedMs;
+                if (drives.Length > 0) drives.Append("、");
+                drives.Append(o.Drive);
+            }
+
+            if (list.Count == 1)
+            {
+                title = TitleFor(list[0].State);
+                warning = IsWarning(list[0].State);
+                return BodyFor(list[0]);
+            }
+
+            // 多个卷：按最差状态定标题，绝不把「有失败」说成「完成」
+            // several volumes: the title follows the worst state, a failure is never reported as complete
+            if (failed > 0)
+            {
+                title = "扫描失败 / Scan failed";
+                warning = true;
+            }
+            else if (partial > 0)
+            {
+                title = "扫描未完成（部分）/ Scan incomplete (partial)";
+                warning = true;
+            }
+            else
+            {
+                title = "扫描完成 / Scan complete";
+            }
+
+            var sb = new StringBuilder();
+            sb.Append(list.Count).Append(" 个卷 / volumes: ").Append(drives.ToString());
+            sb.Append(" · ");
+            sb.Append(ok).Append(" 完成 / ok");
+            if (partial > 0) sb.Append("，").Append(partial).Append(" 部分 / partial");
+            if (failed > 0) sb.Append("，").Append(failed).Append(" 失败 / failed");
+            sb.Append(" · 合计 ").Append(FormatCount(files)).Append(" 文件 / files");
+            sb.Append(" / ").Append(FormatCount(folders)).Append(" 目录 / dirs");
+            sb.Append(" · 最长用时 / longest ").Append(FormatDuration(longest));
+            return sb.ToString();
+        }
+
+        // 真正弹气泡：ShowBalloonTip 一次，然后撤掉托盘图标（气泡由系统继续显示约 10 秒）
+        // actually show the balloon once, then remove the tray icon; the balloon itself keeps showing for about 10 seconds
+        internal static bool Show(string title, string text, bool warning)
+        {
+            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(text))
+            {
+                Log.Warn("[notify] 空文案，跳过 / empty text, skipped");
+                return false;
+            }
+            Icon icon = null;
+            NotifyIcon balloon = null;
+            try
+            {
+                icon = TrayIconLogic.BuildIcon(warning ? TrayIconState.NoConfig : TrayIconState.Idle, 32);
+                balloon = new NotifyIcon();
+                balloon.Icon = icon;
+                balloon.Text = "FastDiskInfo";
+                balloon.Visible = true;
+                balloon.ShowBalloonTip(BalloonMs, title, text, warning ? ToolTipIcon.Warning : ToolTipIcon.Info);
+
+                LastShownTitle = title;
+                LastShownText = text;
+                ShownCount++;
+                Log.Info("[notify] balloon shown: title='" + title + "' text='" + text +
+                         "' ms=" + BalloonMs.ToString(CultureInfo.InvariantCulture) +
+                         " warning=" + (warning ? "true" : "false"));
+
+                // 给 Shell 一点时间投递并渲染，避免进程立刻退出把气泡一起带走
+                // give the shell a moment to deliver and paint the balloon before this process exits
+                DateTime until = DateTime.Now.AddMilliseconds(DeliveryWaitMs);
+                while (DateTime.Now < until)
+                {
+                    Application.DoEvents();
+                    System.Threading.Thread.Sleep(50);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[notify] 气泡显示失败（已忽略，不影响扫描结果）/ balloon failed, ignored: " + ex.GetType().Name + ": " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                if (balloon != null)
+                {
+                    try { balloon.Visible = false; } catch { }
+                    try { balloon.Dispose(); } catch { }
+                }
+                if (icon != null)
+                {
+                    try { icon.Dispose(); } catch { }
+                }
+            }
+        }
+
+        // 投递层：自检时可以拦住，正常运行时就是 Show（真实 ShowBalloonTip）
+        // the delivery layer: interceptable in the self test, and a real ShowBalloonTip call in normal runs
+        internal static bool Deliver(string title, string text, bool warning)
+        {
+            DeliverCount++;
+            LastDeliveryTitle = title;
+            LastDeliveryText = text;
+            LastDeliveryWarning = warning;
+            if (SuppressDelivery)
+            {
+                Log.Info("[notify] suppressed (self test): title='" + title + "' text='" + text + "'");
+                return true;
+            }
+            return Show(title, text, warning);
+        }
+
+        // 对外入口：开关关掉时什么都不做（连 ShowBalloonTip 都不调用）
+        // public entry: when the switch is off nothing happens, not even a ShowBalloonTip call
+        internal static bool Notify(IList<ScanOutcome> list)
+        {
+            if (!Enabled)
+            {
+                Log.Info("[notify] 已关闭（scanNotify=false），不显示气泡 / disabled by scanNotify, no balloon");
+                return false;
+            }
+            string title;
+            bool warning;
+            string body = BuildBatch(list, out title, out warning);
+            if (string.IsNullOrEmpty(body)) return false;
+            return Deliver(title, body, warning);
+        }
+    }
+}
