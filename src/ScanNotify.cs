@@ -38,6 +38,9 @@ namespace FastDiskInfo
         // 投递等待：给 Shell 一点时间把气泡交给通知区域，再撤图标（气泡本身由系统继续显示）
         // delivery wait: give the shell a moment to hand the balloon to the notification area before the icon goes away
         internal const int DeliveryWaitMs = 1200;
+        // 低于这个耗时且全部成功 = 「已是最新，无需扫描」，不弹气泡 / under this duration with all-complete results
+        // the run did nothing, so no balloon is shown
+        internal const int IdleThresholdMs = 1000;
 
         // 总开关，由 config.json 的 scanNotify 决定，默认开 / master switch taken from config, on by default
         internal static bool Enabled = true;
@@ -314,6 +317,24 @@ namespace FastDiskInfo
         // public entry: when the switch is off nothing happens, not even a ShowBalloonTip call
         internal static bool Notify(IList<ScanOutcome> list)
         {
+            // 本轮没有任何实际工作（全部成功且耗时不足 1 秒）就不打扰：弹「用时 0 秒」只会让人以为没扫
+            // never interrupt when nothing was actually done (all complete and under a second): a "0 seconds"
+            // balloon only makes people think the scan never ran
+            if (list != null && list.Count > 0)
+            {
+                bool trivial = true;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    ScanOutcome o = list[i];
+                    if (o == null) continue;
+                    if (!IsSuccess(o.State) || o.ElapsedMs >= IdleThresholdMs) { trivial = false; break; }
+                }
+                if (trivial)
+                {
+                    Log.Info("[notify] 本轮无实际工作（已是最新），不弹气泡 / nothing to report, skipping the balloon");
+                    return false;
+                }
+            }
             if (!Enabled)
             {
                 Log.Info("[notify] 已关闭（scanNotify=false），不显示气泡 / disabled by scanNotify, no balloon");

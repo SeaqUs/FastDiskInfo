@@ -208,6 +208,7 @@ namespace FastDiskInfo
                         state.StartedAt = ScanStateFile.NowUtcIso();
                     state.Engine = "direct";
                     state.ScanState = "running";
+
                     state.FlushDirs = opt.FlushDirs;
                     state.FlushSecs = opt.FlushSecs;
 
@@ -233,6 +234,33 @@ namespace FastDiskInfo
                         "[resume] volume={0} journal_bytes={1} records={2} done_dirs={3} pushed={4} pending_dirs={5} counters(files={6} folders={7} bytes={8})",
                         result.VolumeId, state.JournalBytes, records.Count, doneSet.Count, before, stack.Count,
                         state.Counters.Files, state.Counters.Folders, state.Counters.Bytes));
+                        // 清单闸门：journal 说「这些目录扫完了」，但清单可能因为在扫描途中被强杀而没落盘
+                        // （gzip 文件没有 trailer、长度 0）。此时续跑会永久丢掉那部分条目，而状态仍标 complete。
+                        // 只要清单读不出、或读出来 0 条而队列已有 done，就一律改为全新直枚举。
+                        // Inventory gate: the journal claims directories are done, but the inventory may never have
+                        // reached the disk if the process was killed mid-scan (no gzip trailer, zero length). Resuming
+                        // then loses those entries for good while the state still says complete, so an unreadable or
+                        // empty inventory with committed done records forces a fresh direct scan instead.
+                        long existingEntries = -1;
+                        try { existingEntries = Inventory.CountLines(inventoryPath); }
+                        catch (Exception ex)
+                        {
+                            Log.Warn("[resume] 清单不可读 / the inventory cannot be read: " + ex.Message);
+                        }
+                        if (doneSet.Count > 0 && existingEntries <= 0)
+                        {
+                            Log.Warn("[resume] 清单与队列不一致（done_dirs=" + doneSet.Count +
+                                     " inventory_lines=" + existingEntries +
+                                     "），拒绝续跑，改为全新直枚举 / inventory and queue disagree, starting a fresh direct scan");
+                            state = NewState(result.VolumeId, scanRoot, opt);
+                            state.StartedAt = ScanStateFile.NowUtcIso();
+                            // doneSet 也必须清空：否则根目录被当成「已完成」直接跳过，扫描 0 条
+                            // doneSet must be cleared too, otherwise the root counts as finished and nothing is scanned
+                            doneSet.Clear();
+                            stack.Clear();
+                            stack.Add(scanRoot);
+                            resuming = false;
+                        }
 
                     // FD-05：pending==0 不等于「扫完了」。必须能自证：队列确实推进过（有 done 记录）、
                     // 计数非零、且队列文件长度不小于已提交偏移；否则判为「续跑无依据」，标 interrupted 让守护重扫。
@@ -502,7 +530,18 @@ namespace FastDiskInfo
                         state.JournalBytes = offset;
                         state.FlushCount++;
                         state.ScanState = "running";
-                        // 只有 complete 才写收尾时间；partial/interrupted 清空，配合 ScanStateFile.Save 的硬断言
+                        // 清单不可信（重写 0 字节 / 条目骤减 / 替换失败）时绝不标 complete：
+                // 那会让守护凭一个空清单永久跳过该卷（2026-11-27 线上 C: 事故）
+                // an untrustworthy inventory must never be marked complete: the daemon would skip the volume forever
+                // while its notes are empty (live incident, 2026-11-27)
+                if (inventory != null && !inventory.Succeeded && state.ScanState == "complete")
+                {
+                    state.ScanState = "interrupted";
+                    state.LastError = "inventory not trustworthy: " + inventory.FailureReason;
+                    Log.Error("[scan] 清单不可信，拒绝标 complete / refusing to mark complete: " + inventory.FailureReason);
+                }
+
+                // 只有 complete 才写收尾时间；partial/interrupted 清空，配合 ScanStateFile.Save 的硬断言
                 // only a complete scan records a finish time; partial and interrupted clear it, which pairs with the
                 // hard assertion inside ScanStateFile.Save
                 state.FinishedAt = state.ScanState == "complete" ? ScanStateFile.NowUtcIso() : string.Empty;

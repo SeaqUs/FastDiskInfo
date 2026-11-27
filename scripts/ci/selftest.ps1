@@ -44,7 +44,9 @@ $expectedWarnPatterns = @(
     '气泡显示失败'                                            # 无桌面/通知区域不可用时气泡失败只告警 / a balloon failure only warns when no desktop or tray is available,
     'scanEngine 取值非法'                                     # scanEngine 非法值归一为 auto 时的正常提示 / expected notice when scanEngine falls back to auto,
     '状态由其他引擎写下'                                     # 跨引擎拒绝续跑时的正常提示 / expected notice when a resume is refused across engines
-    '计数不自洽'                                             # 续跑收尾一致性闸门拦下脏计数 / expected notice when the resume consistency gate rejects counters
+    '计数不自洽'                                             # 续跑收尾一致性闸门拦下脏计数 / expected notice when the resume consistency gate rejects counters,
+    '清单与队列不一致'                                       # journal 已推进但清单没落盘时的正常提示 / expected notice when the journal ran ahead of the inventory
+    '清单不可读'                                             # 旧清单读不出来时改为全新写入 / expected notice when the old inventory cannot be read
 )
 
 if (-not (Test-Path $exePath)) {

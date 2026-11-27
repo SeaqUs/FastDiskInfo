@@ -14,6 +14,8 @@ namespace FastDiskInfo
         private static string s_currentFile;
         private static DateTime s_currentDay = DateTime.MinValue;
         private static bool s_echoToConsole = true;
+        // 单个日志文件上限：16 MB 后滚动一份 / roll one file over after 16 MB
+        private const long MaxLogBytes = 16L * 1024L * 1024L;
 
         // 初始化日志目录 / initialize the log directory
         internal static void Init(string logDir, bool echoToConsole)
@@ -63,6 +65,26 @@ namespace FastDiskInfo
                         s_currentFile = Path.Combine(s_logDir, "fastdiskinfo-" + today.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".log");
                         PruneOldLogs();
                     }
+                    // 单文件超过上限就滚动一份：守护脚本用 -RedirectStandardOutput 重启时是覆盖模式，
+                    // 程序自身的日志不能依赖它，必须自己保证历史不丢
+                    // roll over when one file gets too big: the supervisor restarts with a truncating
+                    // -RedirectStandardOutput, so the program must keep its own history
+                    try
+                    {
+                        var cur = new FileInfo(s_currentFile);
+                        if (cur.Exists && cur.Length > MaxLogBytes)
+                        {
+                            string rolled = Path.Combine(s_logDir, "fastdiskinfo-" +
+                                s_currentDay.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "-" +
+                                DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture) + ".log");
+                            File.Move(s_currentFile, rolled);
+                        }
+                    }
+                    catch
+                    {
+                        // 滚动失败不影响写日志 / a failed rollover must not stop logging
+                    }
+
                     // 直接追加 UTF-8（无 BOM），避免每次打开关闭的开销 / append UTF-8 without BOM to avoid open/close overhead
                     using (var fs = new FileStream(s_currentFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
                     using (var sw = new StreamWriter(fs, new UTF8Encoding(false)))

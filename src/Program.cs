@@ -2348,6 +2348,94 @@ namespace FastDiskInfo
 
             // 续跑收尾的一致性闸门：线上 C: 那组脏计数必须被拦下，正常计数必须放行
             // the resume consistency gate must reject the live C: numbers and accept the normal ones
+
+            // 清单写入的两道保证：正常续写能换上新文件；重写产出 0 字节时必须拒绝替换并保留旧清单
+            // two guarantees for the inventory writer: a normal resume swaps in the new file, and a zero-byte
+            // rewrite must be refused while the old inventory is kept
+            Console.WriteLine("[INVENTORY]");
+            {
+                int invProblems = 0;
+                // 用工作目录而不是系统临时目录：本机沙箱对 DSHTemp 下的 File.Replace 会拒（ACL）
+                // use the working directory, not the system temp: the local sandbox denies File.Replace under DSHTemp
+                string invDir = Path.Combine(Directory.GetCurrentDirectory(), "_selftest-inv-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(invDir);
+                try
+                {
+                    // 场景一：旧清单 3 行，续写 2 行，Dispose 后应换成新文件且条目=5
+                    string invPath = Path.Combine(invDir, "probe.inventory.jsonl");
+                    using (var seed = new InventoryWriter(invPath, false))
+                    {
+                        seed.WriteLine("{\"t\":\"seed1\"}");
+                        seed.WriteLine("{\"t\":\"seed2\"}");
+                        seed.WriteLine("{\"t\":\"seed3\"}");
+                    }
+                    long seedBytes = new FileInfo(invPath).Length;
+                    long seedLines = Inventory.CountLines(invPath);
+
+                    InventoryWriter appender = new InventoryWriter(invPath, true);
+                    appender.WriteLine("{\"t\":\"fresh1\"}");
+                    appender.WriteLine("{\"t\":\"fresh2\"}");
+                    appender.Dispose();
+                    long mergedBytes = new FileInfo(invPath).Length;
+                    long mergedLines = Inventory.CountLines(invPath);
+                    bool invMergeOk = appender.Succeeded && mergedBytes > 0 &&
+                                      seedLines == 3 && mergedLines == 5 &&
+                                      !File.Exists(invPath + ".new");
+                    Console.WriteLine("  resume-merge-> seed=" + seedLines + " lines, merged=" + mergedLines +
+                                      " lines, bytes=" + mergedBytes + (invMergeOk ? " OK" : " FAIL"));
+
+                    // 场景二：人为让重写产出 0 字节，必须拒绝替换、旧清单原样保留
+                    string guardPath = Path.Combine(invDir, "guard.inventory.jsonl");
+                    using (var seed2 = new InventoryWriter(guardPath, false))
+                    {
+                        seed2.WriteLine("{\"t\":\"keep1\"}");
+                        seed2.WriteLine("{\"t\":\"keep2\"}");
+                    }
+                    long guardBefore = new FileInfo(guardPath).Length;
+                    long guardLinesBefore = Inventory.CountLines(guardPath);
+
+                    InventoryWriter broken = new InventoryWriter(guardPath, true);
+                    broken.WriteLine("{\"t\":\"never-swapped\"}");
+                    broken.ForceEmptyRewriteForTest = true;
+                    broken.Dispose();
+                    bool guardExists = File.Exists(guardPath);
+                    long guardAfter = guardExists ? new FileInfo(guardPath).Length : 0;
+                    long guardLinesAfter = guardExists ? Inventory.CountLines(guardPath) : -1;
+                    bool invGuardOk = !broken.Succeeded && guardExists &&
+                                      guardAfter == guardBefore && guardLinesAfter == guardLinesBefore;
+                    Console.WriteLine("  zero-rewrite-> refused=" + (!broken.Succeeded) + " old=" + guardAfter +
+                                      "B/" + guardLinesAfter + " lines, .new left=" +
+                                      File.Exists(guardPath + ".new") + (invGuardOk ? " OK" : " FAIL"));
+
+                    if (!invMergeOk) invProblems++;
+                    if (!invGuardOk) invProblems++;
+                }
+                finally
+                {
+                    try { Directory.Delete(invDir, true); } catch { }
+                }
+
+                // 场景三：本轮没有任何实际工作时不弹气泡
+                ScanNotify.SuppressDelivery = true;
+                int shownBefore = ScanNotify.ShownCount;
+                var idleOutcome = new ScanOutcome();
+                idleOutcome.Drive = "C:";
+                idleOutcome.State = "complete";
+                idleOutcome.ElapsedMs = 0;
+                idleOutcome.Files = 1545501;
+                idleOutcome.Folders = 406499;
+                bool idleShown = ScanNotify.Notify(new ScanOutcome[] { idleOutcome });
+                bool invIdleOk = !idleShown && ScanNotify.ShownCount == shownBefore;
+                Console.WriteLine("  idle-no-balloon-> shown=" + idleShown +
+                                  " count=" + ScanNotify.ShownCount + (invIdleOk ? " OK" : " FAIL"));
+                if (!invIdleOk) invProblems++;
+
+                if (invProblems > 0)
+                {
+                    Console.WriteLine("  INVENTORY problems=" + invProblems);
+                    problems += invProblems;
+                }
+            }
             Console.WriteLine("[RESUME]");
             {
                 int rsProblems = 0;
