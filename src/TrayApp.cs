@@ -132,6 +132,9 @@ namespace FastDiskInfo
     {
         // 状态复检间隔（毫秒）/ the state re-check interval in milliseconds
         private const int PollIntervalMs = 2000;
+        // 配置重载的最小间隔（毫秒）：距上次 reload 不足该值时，本次 Tick 直接跳过读取
+        // the minimum interval between two configuration reloads in milliseconds; a tick inside this window skips the load
+        private const int MinReloadIntervalMs = 2000;
         // 无参数启动时弹出设置窗口的延迟（毫秒）/ the delay before the settings window pops up on a no argument launch
         private const int SettingsOpenDelayMs = 300;
 
@@ -150,6 +153,8 @@ namespace FastDiskInfo
         // 当前图标按哪个像素尺寸绘制（跟随系统小图标尺寸，避免被外壳缩放而发糊）
         // the pixel size the current icon was drawn at; it follows the system small icon size so the shell never scales it
         private int _iconPixelSize;
+        // 上次真正读取配置的时刻（UTC）；用于 reload 去抖 / when the configuration was really loaded last (UTC), used for debouncing
+        private DateTime _lastReloadUtc = DateTime.MinValue;
 
         internal TrayContext(string configPath, string outRoot)
             : this(configPath, outRoot, false)
@@ -162,7 +167,7 @@ namespace FastDiskInfo
         {
             _configPath = configPath ?? string.Empty;
             _outRoot = outRoot ?? string.Empty;
-            _cfg = ConfigStore.Load(_configPath);   // null = 配置不存在（首次运行）/ null means the file does not exist yet
+            _cfg = ConfigStore.LoadIfChanged(_configPath);   // null = 配置不存在（首次运行）/ null means the file does not exist yet
 
             _menu = new ContextMenuStrip();
             _menu.Items.Add("设置常驻盘…", null, delegate { OpenSettings(); });
@@ -275,7 +280,20 @@ namespace FastDiskInfo
             TrayIconState state;
             try
             {
-                _cfg = ConfigStore.Load(_configPath);
+                // reload 去抖：距上次真实读取不足 MinReloadIntervalMs 时，本次 Tick 直接沿用现有 _cfg，不再读盘。
+                // 配合 ConfigStore.LoadIfChanged 的指纹缓存，只有「文件真的变了」才会重新加载并打一行日志，
+                // 避免每 2 秒刷一行「已读取配置」把托盘日志写爆（线上曾按 399 B / 6 秒无限增长）。
+                // debounce the reload: a tick less than MinReloadIntervalMs after the last real read reuses the current
+                // _cfg and touches no file. Together with the fingerprint cache in ConfigStore only a real change
+                // reloads and logs, so the log is never rewritten with one "configuration loaded" line every two seconds
+                // (it used to grow by about 399 bytes every six seconds on the live machine).
+                DateTime nowUtc = DateTime.UtcNow;
+                bool reloadDue = force || (nowUtc - _lastReloadUtc).TotalMilliseconds >= MinReloadIntervalMs;
+                if (reloadDue)
+                {
+                    _cfg = ConfigStore.LoadIfChanged(_configPath);
+                    _lastReloadUtc = nowUtc;
+                }
                 persistentCount = _cfg == null ? 0 : _cfg.Serials().Count;
                 bool running = TrayIconLogic.AnyScanRunning(_outRoot);
                 state = TrayIconLogic.ResolveState(_cfg, running);

@@ -225,11 +225,16 @@ namespace FastDiskInfo
         // 读取配置：文件不存在返回 null（等于「首次运行」）；损坏时记 ERROR 并返回空配置，绝不抛异常
         // load the configuration: a missing file returns null (which means "first run"); a corrupt file logs an ERROR and
         // returns an empty configuration, and never throws
+        // 实际读盘次数（自检用）：只有真正读了文件才 +1，缓存命中不累加
+        // how many times the file was really read (self test only): only a real read adds one, a cache hit does not
+        internal static int DiskReadCount;
+
         public static VolumeConfig Load(string path)
         {
             try
             {
                 if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                DiskReadCount++;
                 string text = File.ReadAllText(path, new UTF8Encoding(false));
                 if (string.IsNullOrEmpty(text) || text.Trim().Length == 0)
                 {
@@ -254,6 +259,86 @@ namespace FastDiskInfo
                           path + " error=" + ex.GetType().Name + ": " + ex.Message);
                 return new VolumeConfig();
             }
+        }
+
+        // ---- 配置读取缓存（按文件指纹）/ the configuration cache keyed by a file fingerprint ----
+        // 为什么需要它 / why this exists:
+        //   托盘每 2 秒轮询一次状态，修复前每次轮询都真读 config.json 并打一行「已读取配置」，线上托盘日志因此
+        //   按约 399 B / 6 秒无限增长。这里用「最后写入时间（UTC）+ 文件长度」做指纹：指纹没变就直接返回上次的
+        //   实例，既不读盘也不打日志；指纹变了（或探测失败）才真正重读一次并更新指纹。
+        //   The tray re-checks its state every two seconds and used to really read config.json and log one line per
+        //   poll, so the live tray log grew by about 399 bytes every six seconds without bound. The fingerprint is the
+        //   last write time in UTC plus the file length: an unchanged fingerprint returns the previous instance without
+        //   touching the disk or the log, and a changed or unprobeable one reloads for real.
+        //   注意：返回的实例是共享的，调用方不得就地修改它（要改就先自己 copy 一份，或改用 Load 取独立副本）。
+        //   Note: the returned instance is shared, so callers must not mutate it in place (copy it first, or use Load
+        //   when an independent copy is needed).
+        private static readonly object s_cacheLock = new object();
+        private static bool s_cacheValid;
+        private static string s_cachePath;
+        private static string s_cacheStamp;
+        private static VolumeConfig s_cacheCfg;
+
+        // 计算文件指纹：最后写入时间（UTC ticks）+ 字节长度；文件不存在返回 "missing"；探测失败返回 null
+        // compute the fingerprint: last write time in UTC ticks plus the byte length; a missing file is "missing" and a
+        // failed probe returns null, which forces a real load
+        private static string Fingerprint(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return "missing";
+                return fi.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture) + ":" +
+                       fi.Length.ToString(CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // 写入缓存（真正读过盘之后、以及 Save 成功后都调用）
+        // store the cache entry, used after a real read and after a successful Save
+        private static void RememberInCache(string path, VolumeConfig cfg, string stamp)
+        {
+            lock (s_cacheLock)
+            {
+                s_cachePath = path;
+                s_cacheStamp = stamp;
+                s_cacheCfg = cfg;
+                s_cacheValid = stamp != null;
+            }
+        }
+
+        // 按指纹读取配置：指纹没变时返回缓存实例（不读盘、不打日志）；变了才真正 reload 并更新指纹。
+        // 首次加载（缓存空）与探测失败时都会真正读取，绝不返回凭空构造的空配置。
+        // fingerprint based load: an unchanged fingerprint returns the cached instance without a disk read or a log
+        // line; a changed one reloads and refreshes the fingerprint. The first load and any failed probe really read,
+        // so an empty configuration is never invented.
+        public static VolumeConfig LoadIfChanged(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return Load(path);
+
+            string stamp = Fingerprint(path);
+            if (stamp != null)
+            {
+                lock (s_cacheLock)
+                {
+                    if (s_cacheValid &&
+                        string.Equals(s_cachePath, path, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(s_cacheStamp, stamp, StringComparison.Ordinal))
+                    {
+                        // 指纹没变：直接返回缓存实例 / an unchanged fingerprint returns the cached instance
+                        return s_cacheCfg;
+                    }
+                }
+            }
+
+            // 指纹变了或探测失败：真正读一次，再按读后的指纹记账
+            // the fingerprint changed or could not be probed: read once and record the post read fingerprint
+            VolumeConfig cfg = Load(path);
+            RememberInCache(path, cfg, Fingerprint(path) ?? stamp);
+            return cfg;
         }
 
         // 原子写：先写 .tmp，成功后再替换目标文件，避免中途崩溃留下半个文件
@@ -297,6 +382,12 @@ namespace FastDiskInfo
                 File.Move(tmp, path);
             }
             Log.Info("[config] 已保存配置 / configuration saved: " + path + " persistent=" + cfg.PersistentVolumes.Count);
+
+            // 自写自听防护：写完后刷fingerprint，让紧接着的 LoadIfChanged 命中缓存而不是再读一遍
+            // self-write guard: refresh the cached fingerprint after the write so the next LoadIfChanged hits the cache
+            // instead of reading the file again
+            string savedStamp = Fingerprint(path);
+            if (savedStamp != null) RememberInCache(path, cfg, savedStamp);
         }
 
         // 是否交互式环境（有控制台且未被重定向）；服务 / 守护后台 / 重定向都算非交互

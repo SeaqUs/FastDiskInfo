@@ -373,6 +373,37 @@ namespace FastDiskInfo
             Console.WriteLine("[OUT] 未指定 --out，也没有可写的临时目录，仍用默认输出根 / no writable temp directory, keeping the default root: " + s_options.OutRoot);
         }
 
+        // 统计当天日志里包含某个片段的行数（自检用：验证「该打的日志打了、不该打的一条都没有」）
+        // count the log lines containing a fragment (self test only: proves a hint is emitted exactly when it has to be)
+        private static int CountLogOccurrences(string fragment)
+        {
+            int count = 0;
+            try
+            {
+                string logDir = Log.LogDirectory;
+                if (string.IsNullOrEmpty(logDir) || !Directory.Exists(logDir)) return 0;
+                foreach (string f in Directory.GetFiles(logDir, "*.log"))
+                {
+                    try
+                    {
+                        foreach (string line in File.ReadAllLines(f, new UTF8Encoding(false)))
+                        {
+                            if (line.IndexOf(fragment, StringComparison.Ordinal) >= 0) count++;
+                        }
+                    }
+                    catch
+                    {
+                        // 单个文件读不了就跳过 / skip a file that cannot be read
+                    }
+                }
+            }
+            catch
+            {
+                // 读日志失败按 0 计 / a failed log scan counts as zero
+            }
+            return count;
+        }
+
         private static int RunSelfTest()
         {
             ResolveSelfTestOutRoot();
@@ -1281,6 +1312,83 @@ namespace FastDiskInfo
                                       " outRoot='" + (formBack == null ? "?" : formBack.OutRoot) + "' indexDepth=" +
                                       (formBack == null ? -1 : formBack.IndexDepth) + (case12 ? " OK" : " FAIL"));
                     if (!case12) cfgProblems++;
+
+                    // 13) 指纹缓存：同一路径反复 LoadIfChanged 只允许真正读盘 1 次，且不得重复刷「已读取配置」日志
+                    //     （托盘每 2 秒轮询一次，修复前每次轮询都真读盘 + 打一行日志，线上托盘日志因此无限增长）
+                    // 13) the fingerprint cache: repeated LoadIfChanged calls on the same path must really read the file
+                    //     only once and must not repeat the "configuration loaded" hint. The tray polls every two seconds
+                    //     and used to read the file and log one line per poll, which grew the live tray log without bound.
+                    string cachePath = Path.Combine(cfgRoot, "cache-probe.json");
+                    File.WriteAllText(cachePath,
+                        "{\n  \"version\": 1,\n  \"persistentVolumes\": [\n    { \"serial\": \"C0C0C0C0\", \"label\": \"CACHE\", " +
+                        "\"letter\": \"C:\", \"driveType\": \"Fixed\", \"addedAt\": \"\" }\n  ]\n}\n", new UTF8Encoding(false));
+                    int cacheReadBase = ConfigStore.DiskReadCount;
+                    int cacheLogBase = CountLogOccurrences(cachePath);
+                    VolumeConfig cacheFirst = null;
+                    for (int i = 0; i < 5; i++) cacheFirst = ConfigStore.LoadIfChanged(cachePath);
+                    int cacheReads = ConfigStore.DiskReadCount - cacheReadBase;
+                    int cacheLogs = CountLogOccurrences(cachePath) - cacheLogBase;
+                    bool case13 = cacheReads == 1 && cacheLogs == 1 &&
+                                  cacheFirst != null && cacheFirst.IsPersistent("C0C0C0C0");
+                    Console.WriteLine("  cached-load     -> reads=" + cacheReads + " logs=" + cacheLogs +
+                                      " loaded=" + (cacheFirst != null) + " persistent=" +
+                                      (cacheFirst == null ? -1 : cacheFirst.PersistentVolumes.Count) +
+                                      (case13 ? " OK" : " FAIL"));
+                    if (!case13) cfgProblems++;
+
+                    // 14) 缓存不能过粘：文件内容与长度变化后必须重新读取并拿到新内容
+                    //     （防「为了省日志把变更也一并吞掉」，是缓存实现最常见的回归）
+                    // 14) the cache must not become sticky: a changed file size and content has to be re-read and the new
+                    //     value returned. This guards against a cache that swallows real edits, the usual regression.
+                    File.WriteAllText(cachePath,
+                        "{\n  \"version\": 1,\n  \"persistentVolumes\": [\n    { \"serial\": \"C0C0C0C0\", \"label\": \"CACHE\", " +
+                        "\"letter\": \"C:\", \"driveType\": \"Fixed\", \"addedAt\": \"\" },\n" +
+                        "    { \"serial\": \"D0D0D0D0\", \"label\": \"ADDED\", \"letter\": \"D:\", \"driveType\": \"Fixed\", \"addedAt\": \"\" }\n" +
+                        "  ]\n}\n", new UTF8Encoding(false));
+                    int changedReadBase = ConfigStore.DiskReadCount;
+                    VolumeConfig cacheChanged = ConfigStore.LoadIfChanged(cachePath);
+                    int changedReads = ConfigStore.DiskReadCount - changedReadBase;
+                    bool case14 = changedReads == 1 && cacheChanged != null &&
+                                  cacheChanged.IsPersistent("D0D0D0D0") && cacheChanged.PersistentVolumes.Count == 2;
+                    Console.WriteLine("  cache-invalidates-> reads=" + changedReads + " count=" +
+                                      (cacheChanged == null ? -1 : cacheChanged.PersistentVolumes.Count) +
+                                      (case14 ? " OK" : " FAIL"));
+                    if (!case14) cfgProblems++;
+
+                    // 15) 自写自听：Save 之后必须刷新缓存指纹，紧接着的 LoadIfChanged 不得再读盘
+                    //     （否则设置窗口保存一次就会触发下一轮轮询的重复读取与日志）
+                    // 15) Save must refresh the cached fingerprint so the very next LoadIfChanged performs no disk read,
+                    //     otherwise one save in the settings window triggers another read and log on the next poll.
+                    string selfWritePath = Path.Combine(cfgRoot, "self-write.json");
+                    var selfWriteCfg = new VolumeConfig();
+                    var selfWritePv = new PersistentVolume();
+                    selfWritePv.Serial = "E0E0E0E0";
+                    selfWriteCfg.Add(selfWritePv);
+                    ConfigStore.Save(selfWritePath, selfWriteCfg);
+                    int selfWriteReadBase = ConfigStore.DiskReadCount;
+                    VolumeConfig selfWriteBack = ConfigStore.LoadIfChanged(selfWritePath);
+                    int selfWriteReads = ConfigStore.DiskReadCount - selfWriteReadBase;
+                    bool case15 = selfWriteReads == 0 && selfWriteBack != null && selfWriteBack.IsPersistent("E0E0E0E0");
+                    Console.WriteLine("  save-refreshes  -> reads=" + selfWriteReads + " loaded=" + (selfWriteBack != null) +
+                                      (case15 ? " OK" : " FAIL"));
+                    if (!case15) cfgProblems++;
+
+                    // 16) 首次加载必须真的读盘：全新路径（缓存里没有）第一次 LoadIfChanged 必须读 1 次并拿到内容，
+                    //     不允许为省日志返回空配置
+                    // 16) the first load must really read: a path the cache has never seen has to be read once and return
+                    //     its contents, an empty configuration is not acceptable just to save a log line
+                    string firstPath = Path.Combine(cfgRoot, "first-load.json");
+                    File.WriteAllText(firstPath,
+                        "{\n  \"version\": 1,\n  \"persistentVolumes\": [\n    { \"serial\": \"F0F0F0F0\", \"label\": \"FIRST\", " +
+                        "\"letter\": \"F:\", \"driveType\": \"Fixed\", \"addedAt\": \"\" }\n  ]\n}\n", new UTF8Encoding(false));
+                    int firstReadBase = ConfigStore.DiskReadCount;
+                    VolumeConfig firstLoad = ConfigStore.LoadIfChanged(firstPath);
+                    int firstReads = ConfigStore.DiskReadCount - firstReadBase;
+                    bool case16 = firstReads == 1 && firstLoad != null && firstLoad.IsPersistent("F0F0F0F0");
+                    Console.WriteLine("  first-load      -> reads=" + firstReads + " loaded=" + (firstLoad != null) +
+                                      " persistent=" + (firstLoad == null ? -1 : firstLoad.PersistentVolumes.Count) +
+                                      (case16 ? " OK" : " FAIL"));
+                    if (!case16) cfgProblems++;
                 }
                 catch (Exception ex)
                 {
