@@ -45,6 +45,20 @@ namespace FastDiskInfo
         // 总开关，由 config.json 的 scanNotify 决定，默认开 / master switch taken from config, on by default
         internal static bool Enabled = true;
 
+        // 开关合并规则（守护与单卷扫描共用）：配置默认开，--no-notify 一律优先。
+        // 抽成纯函数是为了让自检能直接验证两条路径（守护 / 单次扫描）的合并结果一致，
+        // 而不是各自写一份布尔表达式、漏掉其中一条分支。
+        // The merge rule shared by the daemon and the one shot scan: on by default from the configuration, and
+        // --no-notify always wins. It is a pure function so the self test can verify both paths agree instead of each
+        // site keeping its own boolean expression and one of them forgetting a branch.
+        internal static bool ResolveEnabled(VolumeConfig cfg, bool noNotify)
+        {
+            // 配置缺失时按「默认开」，但只要命令行给了 --no-notify 就必须关：两条路径（守护 / 单次扫描）一致
+            // a missing configuration means "on by default", but an explicit --no-notify always wins, identically on both
+            // paths (daemon and one shot scan)
+            return (cfg == null || cfg.ScanNotify) && !noNotify;
+        }
+
         // 便于自检核对：最近一次是否真的调用了气泡接口 / lets the self test check whether the balloon call happened
         internal static string LastShownTitle = string.Empty;
         internal static string LastShownText = string.Empty;

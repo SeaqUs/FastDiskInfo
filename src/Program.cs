@@ -208,7 +208,7 @@ namespace FastDiskInfo
             Renderer.SetDepthExplicit(s_options.DepthExplicit);
             // 扫描完成通知总开关：config.json 的 scanNotify（默认开）再被 --no-notify 压掉
             // the notification switch: scanNotify from config.json (on by default), overridden by --no-notify
-            ScanNotify.Enabled = (cfg == null || cfg.ScanNotify) && !s_options.NoNotify;
+            ScanNotify.Enabled = ScanNotify.ResolveEnabled(cfg, s_options.NoNotify);
             Log.Info("[config] 笔记层数 / note depth: " + s_options.IndexDepth.ToString(CultureInfo.InvariantCulture) +
                      " (来源 / source: " + depthSource + ")");
 
@@ -1389,6 +1389,29 @@ namespace FastDiskInfo
                                       " persistent=" + (firstLoad == null ? -1 : firstLoad.PersistentVolumes.Count) +
                                       (case16 ? " OK" : " FAIL"));
                     if (!case16) cfgProblems++;
+
+                    // 17) 配置写坏时的数据保全：结构非法必须留一条日志（已有）并把坏文件复制成 .bak-<日期>-corrupt，
+                    //     否则下一次 Save（设置窗口点保存）会直接覆盖掉唯一一份可能还能人工修复的原文。
+                    // 17) preserving a corrupt configuration: a structurally invalid file must be logged (already done) and
+                    //     copied to .bak-<date>-corrupt, otherwise the next Save (one click in the settings window)
+                    //     overwrites the only copy a human could still repair by hand.
+                    string corruptPath = Path.Combine(cfgRoot, "corrupt-preserve.json");
+                    string corruptText = "{ \"version\": 1, \"persistentVolumes\": [ { \"serial\": \"AB";
+                    File.WriteAllText(corruptPath, corruptText, new UTF8Encoding(false));
+                    VolumeConfig corruptCfg = ConfigStore.Load(corruptPath);
+                    string corruptBackup = null;
+                    foreach (string candidate in Directory.GetFiles(cfgRoot, "corrupt-preserve.json.bak-*-corrupt"))
+                    {
+                        corruptBackup = candidate;
+                        break;
+                    }
+                    bool case17 = corruptCfg != null && corruptBackup != null &&
+                                  File.ReadAllText(corruptBackup, new UTF8Encoding(false)) == corruptText &&
+                                  File.Exists(corruptPath);
+                    Console.WriteLine("  corrupt-preserve-> empty-cfg=" + (corruptCfg != null) +
+                                      " backup=" + (corruptBackup == null ? "none" : Path.GetFileName(corruptBackup)) +
+                                      (case17 ? " OK" : " FAIL"));
+                    if (!case17) cfgProblems++;
                 }
                 catch (Exception ex)
                 {
@@ -2815,6 +2838,23 @@ namespace FastDiskInfo
                                   " / legacy-default-on " + ntLegacyDefault +
                                   ((ntCfgRoundTrip && ntLegacyDefault) ? " OK" : " FAIL"));
 
+                // 开关合并规则：--no-notify 必须在两条路径上都压过配置（守护此前只读配置，命令行开关被静默忽略）
+                // the merge rule: --no-notify must win over the configuration on both paths (the daemon used to read
+                // only the configuration, silently ignoring the command line switch)
+                var ntOnCfg = new VolumeConfig();
+                ntOnCfg.ScanNotify = true;
+                var ntOffCfg = new VolumeConfig();
+                ntOffCfg.ScanNotify = false;
+                bool ntResolveOn = ScanNotify.ResolveEnabled(ntOnCfg, false);
+                bool ntResolveNoNotify = !ScanNotify.ResolveEnabled(ntOnCfg, true);
+                bool ntResolveCfgOff = !ScanNotify.ResolveEnabled(ntOffCfg, false);
+                bool ntResolveNullCfg = ScanNotify.ResolveEnabled(null, false) && !ScanNotify.ResolveEnabled(null, true);
+                bool ntResolve = ntResolveOn && ntResolveNoNotify && ntResolveCfgOff && ntResolveNullCfg;
+                Console.WriteLine("  resolve-enabled-> on=" + ntResolveOn + " no-notify-wins=" + ntResolveNoNotify +
+                                  " cfgoff=" + ntResolveCfgOff + " nullcfg=" + ntResolveNullCfg +
+                                  (ntResolve ? " OK" : " FAIL"));
+                if (!ntResolve) ntProblems++;
+
                 if (!ntComplete) ntProblems++;
                 if (!ntPartial) ntProblems++;
                 if (!ntFailed) ntProblems++;
@@ -3632,6 +3672,10 @@ namespace FastDiskInfo
             // periodic refresh threshold: 0 (the default) disables it, keeping the behaviour identical to before
             opt.MaxAgeHours = s_options.MaxAgeHours;
             opt.ConfigPath = s_options.ConfigPath;
+            // --no-notify 必须传给守护：守护自己弹气泡，漏传会让命令行开关在守护模式下失效
+            // --no-notify has to reach the daemon: it raises the balloon itself, so dropping it would make the command
+            // line switch silently ineffective in daemon mode
+            opt.NoNotify = s_options.NoNotify;
             opt.DisablePhantomFilter = s_options.DisablePhantomFilter;
             // 层数透传给子进程：扫描后的渲染发生在子进程里，不透传就等于「守护里改了、实际渲染还是默认 5」
             // pass the depth down to the child: rendering happens inside the child process, so without this the daemon

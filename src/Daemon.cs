@@ -60,6 +60,10 @@ namespace FastDiskInfo
         internal double MaxAgeHours = 0.0;
         // 常驻盘配置文件路径；null 用默认 <out>\\config.json / configuration path, null means the default <out>\\config.json
         internal string ConfigPath = null;
+        // 命令行显式 --no-notify：守护也必须认它（此前守护只读配置，命令行开关被静默忽略）
+        // an explicit --no-notify on the command line, which the daemon must honour too (it used to read only the
+        // configuration, silently ignoring the command line switch)
+        internal bool NoNotify = false;
         // 定期刷新的检查间隔：每小时查一次就够，不必跟着 15 秒的轮询跑
         // how often the age refresh is evaluated: once an hour is enough, no need to follow the 15 second poll
         internal int MaxAgeCheckSecs = 3600;
@@ -137,7 +141,7 @@ namespace FastDiskInfo
             s_config = ConfigStore.Load(cfgPath);
     // 扫描完成通知：配置默认开，守护给子进程传 --no-notify，由这里合并后统一弹
     // scan notifications: on by default; children get --no-notify and this process batches one balloon
-    ScanNotify.Enabled = s_config == null || s_config.ScanNotify;
+            ScanNotify.Enabled = ScanNotify.ResolveEnabled(s_config, opt.NoNotify);
             if (s_config == null) s_config = new VolumeConfig();
             // 打印一次配置来源与常驻盘清单，让人一眼看出「它认了哪些盘」
             // print the configuration source and the persistent volume list once, so it is obvious which volumes it honours

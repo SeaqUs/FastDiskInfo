@@ -245,6 +245,12 @@ namespace FastDiskInfo
                 VolumeConfig cfg = Parse(text);
                 if (cfg == null)
                 {
+                    // 结构非法：先把原文另存一份再按空配置继续跑。下一次 Save（例如设置窗口点一下保存）会原子
+                    // 覆盖配置文件，不留副本的话，那份还能人工修复的原文就彻底没了。
+                    // Structurally invalid: keep a copy of the original text before continuing with an empty
+                    // configuration. The next Save (one click in the settings window) atomically replaces the file, so
+                    // without a copy the text a human could still repair by hand would be lost for good.
+                    PreserveCorruptFile(path);
                     Log.Error("[config] 配置文件结构非法，按空配置处理（不会因为配置坏了就起不来）/ the configuration file is " +
                               "structurally invalid, treating it as empty so a broken file can never stop the program: " + path);
                     return new VolumeConfig();
@@ -261,8 +267,27 @@ namespace FastDiskInfo
             }
         }
 
-        // ---- 配置读取缓存（按文件指纹）/ the configuration cache keyed by a file fingerprint ----
-        // 为什么需要它 / why this exists:
+        // 把写坏的配置另存一份（同一天只存一份）：下一次 Save 会覆盖原文件，不留副本就救不回原文
+        // keep a copy of a corrupt configuration (once per day): the next Save overwrites the file, so without this the
+        // original text could never be recovered
+        internal static void PreserveCorruptFile(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+                string backup = path + ".bak-" + DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "-corrupt";
+                if (File.Exists(backup)) return;
+                File.Copy(path, backup, false);
+                Log.Warn("[config] 配置文件写坏，已另存为 / the configuration file is corrupt, kept a copy at: " + backup);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[config] 另存写坏的配置失败 / cannot keep a copy of the corrupt configuration: " +
+                         ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        // ---- 配置读取缓存（按文件指纹）/ the configuration cache keyed by a file fingerprint ----        // 为什么需要它 / why this exists:
         //   托盘每 2 秒轮询一次状态，修复前每次轮询都真读 config.json 并打一行「已读取配置」，线上托盘日志因此
         //   按约 399 B / 6 秒无限增长。这里用「最后写入时间（UTC）+ 文件长度」做指纹：指纹没变就直接返回上次的
         //   实例，既不读盘也不打日志；指纹变了（或探测失败）才真正重读一次并更新指纹。
