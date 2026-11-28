@@ -23,6 +23,17 @@ namespace FastDiskInfo
         internal string Label = string.Empty;
         internal string State = "complete";
         internal long ElapsedMs;
+        // 分段耗时：扫描本身（scanStartedAt -> dataFinishedAt）与随后的索引渲染（dataFinishedAt -> renderedAt）。
+        // -1 表示未知（旧状态文件没有这些字段），此时文案退回「用时」单项显示，绝不显示 0 或负数。
+        // Staged durations: the scan itself and the index render that follows it. -1 means unknown (a legacy state has
+        // no such fields); the text then falls back to the single "in <duration>" wording and never shows 0 or a
+        // negative number.
+        internal long ScanMs = -1;
+        internal long RenderMs = -1;
+        internal long TotalMs = -1;
+        // 本次是不是续跑（决定「已扫完（续跑）」与「续扫」的措辞）
+        // whether this run was a resume, which drives the "finished (resumed)" and "resumed scan" wording
+        internal bool Resumed;
         internal long Files;
         internal long Folders;
         internal string Note = string.Empty;
@@ -41,6 +52,10 @@ namespace FastDiskInfo
         // 低于这个耗时且全部成功 = 「已是最新，无需扫描」，不弹气泡 / under this duration with all-complete results
         // the run did nothing, so no balloon is shown
         internal const int IdleThresholdMs = 1000;
+        // 索引渲染低于这个时长就不单独显示：否则「索引渲染 1 秒」只是噪音，扫描时长已经说明了一切
+        // below this duration the render is not shown on its own: "index render 1 second" is pure noise while the scan
+        // duration already tells the story
+        internal const int RenderNoiseThresholdMs = 5000;
 
         // 总开关，由 config.json 的 scanNotify 决定，默认开 / master switch taken from config, on by default
         internal static bool Enabled = true;
@@ -157,6 +172,17 @@ namespace FastDiskInfo
             return o.Drive + "（" + o.Label + "）";
         }
 
+        // 是否具备分段耗时（三段都已知且自洽）。旧状态文件缺字段时一律为 false，文案退回「用时」单项。
+        // whether the staged durations are usable: all three are known and consistent. A legacy state returns false here
+        // and the text falls back to the single duration.
+        internal static bool HasStagedDurations(ScanOutcome o)
+        {
+            if (o == null) return false;
+            if (o.ScanMs < 0 || o.RenderMs < 0 || o.TotalMs < 0) return false;
+            if (o.TotalMs < o.ScanMs || o.ScanMs < 0) return false;
+            return o.ScanMs > 0 || o.RenderMs > 0;
+        }
+
         // 单卷正文：卷标识 + 用时 + 文件/目录数（失败/部分再补原因摘要）
         // single-volume body: identity, duration, file and folder counts, plus the reason for a failure or a partial run
         internal static string BodyFor(ScanOutcome o)
@@ -166,7 +192,10 @@ namespace FastDiskInfo
             sb.Append(VolumeTag(o));
             if (IsSuccess(o.State))
             {
-                sb.Append(" 已扫完 / finished");
+                // 续跑收尾明确写「续跑」，让「续扫 3 分」不会被误读成整卷只花了 3 分钟
+                // a resumed run says so explicitly, so "resumed scan 3 minutes" is never read as the whole volume
+                // having taken three minutes
+                sb.Append(o.Resumed ? " 已扫完（续跑）/ finished (resumed)" : " 已扫完 / finished");
             }
             else if (IsPartial(o.State))
             {
@@ -180,7 +209,34 @@ namespace FastDiskInfo
             {
                 sb.Append(" 失败 / failed");
             }
-            sb.Append(" · 用时 / in ").Append(FormatDuration(o.ElapsedMs));
+            if (HasStagedDurations(o))
+            {
+                // 分开显示：扫描 / 索引渲染 / 合计（三段数字必须自洽，合计 = 扫描 + 渲染）
+                // staged display: the scan, the index render and the total, and the three numbers must agree
+                sb.Append(" · ").Append(o.Resumed ? "续扫 / resumed scan " : "扫描 / scan ")
+                  .Append(FormatDuration(o.ScanMs));
+                if (o.RenderMs >= RenderNoiseThresholdMs)
+                {
+                    sb.Append(" · 索引渲染 / index render ").Append(FormatDuration(o.RenderMs));
+                    sb.Append("（合计 / total ").Append(FormatDuration(o.TotalMs)).Append("）");
+                }
+                else
+                {
+                    // 渲染耗时很短就不单独写，免得出现「索引渲染 0 秒」这种噪音；有实质合计才补上合计
+                    // a very short render is not shown on its own (no "index render 0 seconds" noise); the total is
+                    // added only when it actually differs from the scan duration
+                    if (o.TotalMs - o.ScanMs >= IdleThresholdMs)
+                    {
+                        sb.Append("（合计 / total ").Append(FormatDuration(o.TotalMs)).Append("）");
+                    }
+                }
+            }
+            else
+            {
+                // 旧状态没有分段时刻：退回单项「用时」，绝不显示 0 或负数
+                // a legacy state has no staged timestamps: fall back to the single duration, never to 0 or a negative
+                sb.Append(" · 用时 / in ").Append(FormatDuration(o.ElapsedMs));
+            }
             sb.Append(" · ").Append(FormatCount(o.Files)).Append(" 文件 / files");
             sb.Append(" / ").Append(FormatCount(o.Folders)).Append(" 目录 / dirs");
             // 成功完成态绝不显示 Note：调用方可能把上一次的 state.lastError 传进来，

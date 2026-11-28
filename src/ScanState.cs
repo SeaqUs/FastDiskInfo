@@ -58,11 +58,33 @@ namespace FastDiskInfo
         // 正常跑完的收尾时间。空 = 从来没有正常跑完过（中断、异常、被强杀都落不到这里）
         // completion timestamp. Empty means the scan never finished normally (interrupt, exception and SIGKILL all skip it)
         internal string FinishedAt = string.Empty;
+        // 本次运行（全新扫描或本次续跑）的开始时刻。finishedAt 是「数据写完」时刻，两者之差就是本次扫描耗时。
+        // 与 startedAt 的区别：startedAt 在续跑时保留最初那次（用于「这一卷从什么时候开始动」），
+        // scanStartedAt 每次运行都覆写，所以「finishedAt - scanStartedAt」才是本次的真实扫描时长。
+        // When this particular run (a fresh scan or this resume) started. finishedAt is when the data was written, so
+        // finishedAt minus scanStartedAt is this run's scan duration. Unlike startedAt, which a resume keeps from the
+        // very first attempt, scanStartedAt is overwritten by every run.
+        internal string ScanStartedAt = string.Empty;
+        // 索引渲染完成时刻（清单写完 -> 笔记写完）。没渲染过或旧状态为空。
+        // RenderedAtSemantics: when index rendering finished (data written, then notes written). Empty when nothing was
+        // rendered or on legacy states.
+        internal string RenderedAt = string.Empty;
         internal string UpdatedAt = string.Empty;
         internal string LastError = string.Empty;
 
         // 卷指纹：用于判断「卷是否还是原来那块盘」/ volume fingerprint: tells whether the volume is still the same one
         internal string Fingerprint = string.Empty;
+
+        // 本次收尾是否属于续跑：scanStartedAt 与 startedAt 不同，说明 startedAt 来自更早的那一次
+        // whether this run resumed: a scanStartedAt that differs from startedAt means startedAt came from an earlier run
+        internal bool ResumedRun
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(ScanStartedAt) || string.IsNullOrEmpty(StartedAt)) return false;
+                return !string.Equals(StartedAt, ScanStartedAt, StringComparison.Ordinal);
+            }
+        }
 
         internal readonly ScanCounters Counters = new ScanCounters();
 
@@ -141,6 +163,8 @@ namespace FastDiskInfo
             s.SchemaVersion = (int)Json.GetLong(text, "schemaVersion", 0);
             s.StartedAt = Json.GetString(text, "startedAt", s.StartedAt);
             s.FinishedAt = Json.GetString(text, "finishedAt", s.FinishedAt);
+            s.ScanStartedAt = Json.GetString(text, "scanStartedAt", s.ScanStartedAt);
+            s.RenderedAt = Json.GetString(text, "renderedAt", s.RenderedAt);
             s.UpdatedAt = Json.GetString(text, "updatedAt", s.UpdatedAt);
             s.LastError = Json.GetString(text, "lastError", s.LastError);
             s.Fingerprint = Json.GetString(text, "fingerprint", s.Fingerprint);
@@ -222,6 +246,8 @@ namespace FastDiskInfo
             sb.Append("  \"scanState\": ").Append(Json.Quote(ScanState)).Append(",\n");
             sb.Append("  \"startedAt\": ").Append(Json.Quote(StartedAt)).Append(",\n");
             sb.Append("  \"finishedAt\": ").Append(Json.Quote(FinishedAt)).Append(",\n");
+            sb.Append("  \"scanStartedAt\": ").Append(Json.Quote(ScanStartedAt)).Append(",\n");
+            sb.Append("  \"renderedAt\": ").Append(Json.Quote(RenderedAt)).Append(",\n");
             sb.Append("  \"updatedAt\": ").Append(Json.Quote(UpdatedAt)).Append(",\n");
             sb.Append("  \"timeZone\": \"UTC\",\n");
             sb.Append("  \"lastError\": ").Append(Json.Quote(LastError)).Append(",\n");

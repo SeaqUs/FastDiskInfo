@@ -171,8 +171,13 @@ namespace FastDiskInfo
         }
 
         // ---- 清单读取 -> 目录树 / inventory to directory tree ----
-        internal static DirNode BuildTree(string inventoryPath, string volumeRoot)
+        // 清单读取 -> 目录树。entryCount 输出本次实际读到的有效条目数（版本头行与空行不算），
+        // 让调用方不必再为了拿行数而把整个清单重读一遍。
+        // inventory to directory tree. entryCount returns how many real entries were read (the version header and empty
+        // lines do not count), so the caller never has to re-read the whole inventory just to learn the line count.
+        internal static DirNode BuildTree(string inventoryPath, string volumeRoot, out long entryCount)
         {
+            entryCount = 0;
             var root = new DirNode();
             root.Name = volumeRoot;
             root.FullPath = volumeRoot;
@@ -189,6 +194,7 @@ namespace FastDiskInfo
                     if (line.Length == 0) continue;
                     string rel = Json.GetString(line, "p", string.Empty);
                     if (rel.Length == 0) continue;
+                    entryCount++;
                     bool isDir = Json.GetLong(line, "d", 0) == 1L;
                     string[] parts = rel.Split('\\');
 
@@ -451,14 +457,9 @@ namespace FastDiskInfo
                     {
                         inventoryProblem = "清单文件为 0 字节 / inventory file is empty (0 bytes)";
                     }
-                    else
-                    {
-                        // 行数统计走 Inventory（自动解压并跳过版本头行）
-                        // the line count goes through Inventory, which decompresses and skips the header line
-                        long valid = Inventory.CountLines(inventoryPath);
-                        stats.InventoryLines = valid;
-                        if (valid == 0) inventoryProblem = "清单没有任何有效行 / inventory has no valid lines";
-                    }
+                    // 行数不再单独跑一趟：有效条目数由下面的 BuildTree 顺带统计（单次解析）
+                    // the line count is no longer scanned on its own: BuildTree below counts the entries during its
+                    // single pass
                 }
                 catch (Exception ex)
                 {
@@ -490,7 +491,34 @@ namespace FastDiskInfo
                 Log.Warn("[render] 清单是旧格式（纯文本），已按旧格式读取 / legacy plain-text inventory read as-is: " + inventoryPath);
             }
 
-            DirNode root = BuildTree(inventoryPath, volumeRoot);
+            // 单次解析：建树的同时统计有效条目数。原先是「CountLines 全量数一遍 + BuildTree 全量建一遍」，
+            // 37 MB / 200 万行的清单因此被解压两次（C: 实测约 18 分钟浪费在这里）。
+            // A single pass: the tree build counts the entries as it goes. The old code ran CountLines over the whole
+            // inventory and then BuildTree over the whole inventory again, decompressing a 37 MB / 2M line inventory
+            // twice (about eighteen minutes wasted on the live C: volume).
+            DirNode root;
+            long entryCount = 0;
+            try
+            {
+                root = BuildTree(inventoryPath, volumeRoot, out entryCount);
+                stats.InventoryLines = entryCount;
+                if (entryCount == 0 && inventoryProblem == null)
+                {
+                    inventoryProblem = "清单没有任何有效行 / inventory has no valid lines";
+                }
+            }
+            catch (Exception ex)
+            {
+                // 读到一半失败：按「清单不可读」拒绝渲染，绝不带着半截树去覆盖既有索引
+                // a read failure mid-way refuses the render; a half built tree must never replace the existing index
+                root = new DirNode();
+                root.Name = volumeRoot;
+                root.FullPath = volumeRoot;
+                root.RelPath = string.Empty;
+                root.Depth = 0;
+                stats.InventoryLines = 0;
+                inventoryProblem = "清单不可读 / inventory cannot be read: " + ex.GetType().Name + ": " + ex.Message;
+            }
             ApplyRulesAndAggregate(root, rules, RenderMode.Full, stats, degradationLog);
 
             // 0 = 首次撞名次数，1 = 加序号总次数 / [0] first-level collisions, [1] total bumped attempts

@@ -919,6 +919,22 @@ namespace FastDiskInfo
             }
             if (st != null)
             {
+                // 分段耗时：从状态文件取三个时刻（本次扫描开始 / 数据写完 / 索引渲染完成）。
+                // 三段齐全且时序自洽才启用分开显示，否则保持 -1，气泡退回单项「用时」。
+                // staged durations come from the three stamps in the state file: this run's start, when the data was
+                // written and when the render finished. Only a complete and consistent triple unlocks the staged
+                // display; otherwise they stay -1 and the balloon falls back to the single duration.
+                DateTime scanStart = ScanStateFile.ParseStamp(st.ScanStartedAt);
+                DateTime dataDone = ScanStateFile.ParseStamp(st.FinishedAt);
+                DateTime renderedAt = ScanStateFile.ParseStamp(st.RenderedAt);
+                if (scanStart != DateTime.MinValue && dataDone != DateTime.MinValue && renderedAt != DateTime.MinValue &&
+                    dataDone >= scanStart && renderedAt >= dataDone)
+                {
+                    outcome.ScanMs = (long)(dataDone - scanStart).TotalMilliseconds;
+                    outcome.RenderMs = (long)(renderedAt - dataDone).TotalMilliseconds;
+                    outcome.TotalMs = (long)(renderedAt - scanStart).TotalMilliseconds;
+                    outcome.Resumed = st.ResumedRun;
+                }
                 outcome.Files = st.Counters.Files;
                 outcome.Folders = st.Counters.Folders;
                 // 只有未完成的轮次才把 lastError 当原因带出去；成功完成时那是上一轮留下的旧文本

@@ -373,6 +373,30 @@ namespace FastDiskInfo
             Console.WriteLine("[OUT] 未指定 --out，也没有可写的临时目录，仍用默认输出根 / no writable temp directory, keeping the default root: " + s_options.OutRoot);
         }
 
+        // 渲染结束后把「索引渲染完成时刻」写回状态文件（气泡据此把扫描与索引渲染分开显示）
+        // record the render finish time into the state file so the balloon can show the scan and the render separately
+        private static void StampRenderedAt(string outRoot, string drive)
+        {
+            try
+            {
+                string stateDir = Path.Combine(outRoot, "_state");
+                string volumeKey = VolumeIdentity.Key(drive);
+                string statePath = ScanStateFile.PathFor(stateDir, volumeKey);
+                ScanStateFile st = ScanStateFile.Load(statePath);
+                if (st == null) return;
+                st.RenderedAt = ScanStateFile.NowUtcIso();
+                st.Save(statePath);
+                Log.Info("[render] 已记录索引渲染完成时刻 / render finish time recorded: " + drive + " renderedAt=" + st.RenderedAt);
+            }
+            catch (Exception ex)
+            {
+                // 记录失败不影响渲染结果：气泡退回到「只有扫描时长」的显示
+                // a failed stamp never affects the render itself: the balloon simply falls back to the scan duration
+                Log.Warn("[render] 记录索引渲染完成时刻失败 / cannot record the render finish time: " + drive + " " +
+                         ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
         // 统计当天日志里包含某个片段的行数（自检用：验证「该打的日志打了、不该打的一条都没有」）
         // count the log lines containing a fragment (self test only: proves a hint is emitted exactly when it has to be)
         private static int CountLogOccurrences(string fragment)
@@ -2855,6 +2879,63 @@ namespace FastDiskInfo
                                   (ntResolve ? " OK" : " FAIL"));
                 if (!ntResolve) ntProblems++;
 
+                // 分段用时（单次扫描）：三段数字都要出现，且合计 = 扫描 + 渲染（±1 秒容差）
+                // staged durations, a fresh scan: all three numbers must appear and the total must equal scan + render
+                // within a one second tolerance
+                var ntStagedSingle = new ScanOutcome();
+                ntStagedSingle.Drive = "C:";
+                ntStagedSingle.Label = "OS";
+                ntStagedSingle.State = "complete";
+                ntStagedSingle.ScanMs = 512000;      // 8 分 32 秒 / 8m32s
+                ntStagedSingle.RenderMs = 1179000;   // 19 分 39 秒 / 19m39s
+                ntStagedSingle.TotalMs = 1691000;    // 28 分 11 秒 / 28m11s
+                ntStagedSingle.Files = 1963782;
+                ntStagedSingle.Folders = 379808;
+                string ntStagedSingleText = ScanNotify.BodyFor(ntStagedSingle);
+                bool ntStagedSingleOk =
+                    ntStagedSingleText.IndexOf("扫描 / scan 8 分 32 秒", StringComparison.Ordinal) >= 0 &&
+                    ntStagedSingleText.IndexOf("索引渲染 / index render 19 分 39 秒", StringComparison.Ordinal) >= 0 &&
+                    ntStagedSingleText.IndexOf("合计 / total 28 分 11 秒", StringComparison.Ordinal) >= 0 &&
+                    Math.Abs(ntStagedSingle.TotalMs - (ntStagedSingle.ScanMs + ntStagedSingle.RenderMs)) <= 1000 &&
+                    ntStagedSingleText.IndexOf("续扫", StringComparison.Ordinal) < 0;
+                Console.WriteLine("  staged-single   -> '" + ntStagedSingleText + "'" + (ntStagedSingleOk ? " OK" : " FAIL"));
+                if (!ntStagedSingleOk) ntProblems++;
+
+                // 分段用时（续跑）：续扫时长必须小于合计，且文案带「续跑」标记
+                // staged durations, a resume: the resumed scan must be shorter than the total and the text must say so
+                var ntStagedResume = new ScanOutcome();
+                ntStagedResume.Drive = "C:";
+                ntStagedResume.Label = "OS";
+                ntStagedResume.State = "complete";
+                ntStagedResume.Resumed = true;
+                ntStagedResume.ScanMs = 185000;      // 续扫 3 分 05 秒 / resumed in 3m05s
+                ntStagedResume.RenderMs = 1179000;   // 19 分 39 秒 / 19m39s
+                ntStagedResume.TotalMs = 1364000;    // 22 分 44 秒 / 22m44s
+                string ntStagedResumeText = ScanNotify.BodyFor(ntStagedResume);
+                bool ntStagedResumeOk =
+                    ntStagedResumeText.IndexOf("已扫完（续跑）", StringComparison.Ordinal) >= 0 &&
+                    ntStagedResumeText.IndexOf("续扫 / resumed scan 3 分 5 秒", StringComparison.Ordinal) >= 0 &&
+                    ntStagedResume.ScanMs < ntStagedResume.TotalMs;
+                Console.WriteLine("  staged-resume   -> '" + ntStagedResumeText + "'" + (ntStagedResumeOk ? " OK" : " FAIL"));
+                if (!ntStagedResumeOk) ntProblems++;
+
+                // 旧状态缺字段：只显示合计（单项「用时」），不出现「索引渲染」也不出现 0 秒或负数
+                // a legacy state without the staged stamps: only the single duration is shown, with neither an index
+                // render figure nor a zero or negative number
+                var ntLegacyStaged = new ScanOutcome();
+                ntLegacyStaged.Drive = "E:";
+                ntLegacyStaged.State = "complete";
+                ntLegacyStaged.ElapsedMs = 55000;
+                string ntLegacyStagedText = ScanNotify.BodyFor(ntLegacyStaged);
+                bool ntLegacyStagedOk =
+                    ntLegacyStagedText.IndexOf("用时 / in 55 秒", StringComparison.Ordinal) >= 0 &&
+                    ntLegacyStagedText.IndexOf("索引渲染", StringComparison.Ordinal) < 0 &&
+                    ntLegacyStagedText.IndexOf("合计", StringComparison.Ordinal) < 0 &&
+                    ntLegacyStagedText.IndexOf("0 秒", StringComparison.Ordinal) < 0 &&
+                    ntLegacyStagedText.IndexOf("-", StringComparison.Ordinal) < 0;
+                Console.WriteLine("  staged-legacy   -> '" + ntLegacyStagedText + "'" + (ntLegacyStagedOk ? " OK" : " FAIL"));
+                if (!ntLegacyStagedOk) ntProblems++;
+
                 if (!ntComplete) ntProblems++;
                 if (!ntPartial) ntProblems++;
                 if (!ntFailed) ntProblems++;
@@ -3159,6 +3240,9 @@ namespace FastDiskInfo
                         Log.Info(string.Format(CultureInfo.InvariantCulture,
                             "[render] volume={0} notes={1} links={2} degraded={3} skipped={4}",
                             stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs));
+                        // 渲染完成时刻写回状态文件（与 Everything 分支同一处理）
+                        // record the render finish time, the same way the Everything branch does
+                        StampRenderedAt(s_options.OutRoot, drive);
                         renderExit = Renderer.VerdictExitCode(stats);
                     }
                 }
@@ -3478,6 +3562,9 @@ namespace FastDiskInfo
                         Log.Info(string.Format(CultureInfo.InvariantCulture,
                             "[render] volume={0} notes={1} links={2} degraded={3} skipped={4} inventory_lines={5}",
                             stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, inventoryLines));
+                        // 渲染完成时刻写回状态文件：气泡据此把「扫描」与「索引渲染」分开显示
+                        // record the render finish time so the balloon can show scan and render separately
+                        StampRenderedAt(s_options.OutRoot, drive);
                     }
                 }
 
@@ -3519,6 +3606,10 @@ namespace FastDiskInfo
             st.ScanState = "partial";
             if (string.IsNullOrEmpty(st.StartedAt))
                 st.StartedAt = ScanStateFile.NowUtcIso();
+            // 断点里也要有本次开始时刻：续跑时 startedAt 保留最初那次，scanStartedAt 记这一次
+            // the checkpoint also carries this run's start: a resume keeps startedAt from the first attempt and records
+            // this attempt in scanStartedAt
+            st.ScanStartedAt = ScanStateFile.NowUtcIso();
             st.Counters.Folders = folders;
             st.Counters.Files = files;
             st.Counters.Bytes = bytes;
@@ -3598,6 +3689,7 @@ namespace FastDiskInfo
             st.Subtree = string.Empty;
             st.ScanState = complete ? "complete" : "partial";
             if (string.IsNullOrEmpty(st.StartedAt)) st.StartedAt = ScanStateFile.NowUtcIso();
+            st.ScanStartedAt = ScanStateFile.NowUtcIso();
             // 收尾时间必须在 Save 之前确定：只由本次判定决定，不从旧文件里继承（否则中断后又变回 complete）
             // the finish time must be decided BEFORE Save and only from this verdict, never inherited from the old file
             st.FinishedAt = complete ? ScanStateFile.NowUtcIso() : string.Empty;

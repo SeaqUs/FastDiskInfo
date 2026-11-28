@@ -206,6 +206,10 @@ namespace FastDiskInfo
                     state = loaded;
                     if (string.IsNullOrEmpty(state.StartedAt))
                         state.StartedAt = ScanStateFile.NowUtcIso();
+                    // 续跑：startedAt 保留最初那次，scanStartedAt 覆写成这一次的开始，气泡据此分开显示「续扫」与「合计」
+                    // on a resume the original startedAt is kept while scanStartedAt is overwritten with this run's
+                    // start, so the balloon can tell "this resume" apart from the running total
+                    state.ScanStartedAt = ScanStateFile.NowUtcIso();
                     state.Engine = "direct";
                     state.ScanState = "running";
 
@@ -711,7 +715,12 @@ namespace FastDiskInfo
             s.Engine = "direct";
             s.Subtree = opt.Subtree ?? string.Empty;
             s.ScanState = "running";
-            s.StartedAt = ScanStateFile.NowUtcIso();
+            // 全新扫描：本次开始时刻与「这一卷最初开始」同一时刻，两者相等即表示没有续跑
+            // a fresh scan: this run started now, and the volume started now as well, so the two timestamps are equal,
+            // which is exactly how "not a resume" is detected downstream
+            string startedNow = ScanStateFile.NowUtcIso();
+            s.StartedAt = startedNow;
+            s.ScanStartedAt = startedNow;
             s.Counters.Reset();
             s.JournalBytes = 0;
             s.FlushDirs = opt.FlushDirs;
