@@ -385,6 +385,10 @@ namespace FastDiskInfo
                 ScanStateFile st = ScanStateFile.Load(statePath);
                 if (st == null) return;
                 st.RenderedAt = ScanStateFile.NowUtcIso();
+                // 渲染成功就把上一轮残留的失败原因清掉，否则气泡会一直挂着「索引未生成」
+                // a successful render clears the reason left by an earlier failure, otherwise the balloon would keep
+                // saying "index not generated" forever
+                st.IndexError = string.Empty;
                 st.Save(statePath);
                 Log.Info("[render] 已记录索引渲染完成时刻 / render finish time recorded: " + drive + " renderedAt=" + st.RenderedAt);
             }
@@ -393,6 +397,31 @@ namespace FastDiskInfo
                 // 记录失败不影响渲染结果：气泡退回到「只有扫描时长」的显示
                 // a failed stamp never affects the render itself: the balloon simply falls back to the scan duration
                 Log.Warn("[render] 记录索引渲染完成时刻失败 / cannot record the render finish time: " + drive + " " +
+                         ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        // 记录「索引未生成」的原因：扫描完成但渲染被拒绝 / 清单缺失 / 抛异常 / 唯一性自检失败时调用。
+        // 状态里写了原因，守护的气泡才会说「索引未生成」，而不是照着 scanState=complete 报「已扫完」。
+        // Record why the index was not generated, called when the scan finished but the render was refused, found no
+        // inventory, threw or failed its uniqueness check. With the reason in the state file the daemon balloon says
+        // "index not generated" instead of reading scanState=complete and reporting the run as finished.
+        private static void RecordIndexFailure(string outRoot, string drive, string reason)
+        {
+            try
+            {
+                string stateDir = Path.Combine(outRoot, "_state");
+                string statePath = ScanStateFile.PathFor(stateDir, VolumeIdentity.Key(drive));
+                ScanStateFile st = ScanStateFile.Load(statePath);
+                if (st == null) return;
+                st.IndexError = string.IsNullOrEmpty(reason) ? "unknown" : reason;
+                st.Save(statePath);
+                Log.Error("[render] 索引未生成，已记录到状态 / index not generated, recorded in the state: " +
+                          drive + " reason=" + st.IndexError);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[render] 记录索引失败原因时出错 / cannot record the index failure: " + drive + " " +
                          ex.GetType().Name + ": " + ex.Message);
             }
         }
@@ -2936,6 +2965,49 @@ namespace FastDiskInfo
                 Console.WriteLine("  staged-legacy   -> '" + ntLegacyStagedText + "'" + (ntLegacyStagedOk ? " OK" : " FAIL"));
                 if (!ntLegacyStagedOk) ntProblems++;
 
+                // 单次扫描（--once）：气泡在扫描结束时弹、渲染还没开始，文案必须写「扫描用时」，
+                // 且绝不能退回「用时 / in」那种会被读成「含渲染」的写法。
+                // a one shot scan: the balloon is shown when the scan ends and the render has not started, so the wording
+                // must be "scan time" and must never fall back to the bare "in <duration>" that reads as include-render.
+                var ntOnceScanOnly = new ScanOutcome();
+                ntOnceScanOnly.Drive = "C:";
+                ntOnceScanOnly.Label = "OS";
+                ntOnceScanOnly.State = "complete";
+                ntOnceScanOnly.DirectOnce = true;
+                ntOnceScanOnly.ElapsedMs = 7000;     // 7 秒 / 7 seconds
+                ntOnceScanOnly.Files = 58004;
+                ntOnceScanOnly.Folders = 5017;
+                string ntOnceScanOnlyText = ScanNotify.BodyFor(ntOnceScanOnly);
+                bool ntOnceScanOnlyOk =
+                    ntOnceScanOnlyText.IndexOf("扫描用时 / scan time 7 秒", StringComparison.Ordinal) >= 0 &&
+                    ntOnceScanOnlyText.IndexOf("用时 / in", StringComparison.Ordinal) < 0 &&
+                    ntOnceScanOnlyText.IndexOf("索引渲染", StringComparison.Ordinal) < 0;
+                Console.WriteLine("  once-scan-only  -> '" + ntOnceScanOnlyText + "'" + (ntOnceScanOnlyOk ? " OK" : " FAIL"));
+                if (!ntOnceScanOnlyOk) ntProblems++;
+
+                // 索引未生成：扫描完成但渲染失败时，正文必须出现「索引未生成」，标题也不能只说「扫描完成」
+                // index not generated: when the scan finished but the render failed, the body must say so and the title
+                // must not stop at "Scan complete"
+                var ntIndexFailed = new ScanOutcome();
+                ntIndexFailed.Drive = "D:";
+                ntIndexFailed.State = "complete";
+                ntIndexFailed.DirectOnce = true;
+                ntIndexFailed.ElapsedMs = 12000;     // 12 秒 / 12 seconds
+                ntIndexFailed.Files = 1000;
+                ntIndexFailed.Folders = 100;
+                ntIndexFailed.IndexFailed = true;
+                string ntIndexFailedTitle;
+                bool ntIndexFailedWarn;
+                string ntIndexFailedText = ScanNotify.BuildBatch(new ScanOutcome[] { ntIndexFailed },
+                    out ntIndexFailedTitle, out ntIndexFailedWarn);
+                bool ntIndexFailedOk =
+                    ntIndexFailedText.IndexOf("索引未生成 / index not generated", StringComparison.Ordinal) >= 0 &&
+                    string.Equals(ntIndexFailedTitle, "扫描完成，索引未生成 / Scan complete, index not generated", StringComparison.Ordinal) &&
+                    ntIndexFailedWarn;
+                Console.WriteLine("  index-failed    -> '" + ntIndexFailedText + "' title='" + ntIndexFailedTitle +
+                                  "' warning=" + ntIndexFailedWarn + (ntIndexFailedOk ? " OK" : " FAIL"));
+                if (!ntIndexFailedOk) ntProblems++;
+
                 if (!ntComplete) ntProblems++;
                 if (!ntPartial) ntProblems++;
                 if (!ntFailed) ntProblems++;
@@ -3206,6 +3278,10 @@ namespace FastDiskInfo
                 directOutcome.Label = ScanNotify.SafeLabel(drive);
                 directOutcome.State = sr.ScanState;
                 directOutcome.ElapsedMs = sr.ElapsedMs;
+                // 这条路径的气泡在扫描结束时就弹，索引渲染还没开始：文案必须写「扫描用时」而不是「用时」
+                // this path shows the balloon when the scan ends and the render has not started yet, so the wording has
+                // to be "scan time" and never the bare "in <duration>"
+                directOutcome.DirectOnce = true;
                 directOutcome.Files = sr.Counters.Files;
                 directOutcome.Folders = sr.Counters.Folders;
                 if (sr.Counters.ErrorDirs > 0)
@@ -3231,19 +3307,48 @@ namespace FastDiskInfo
                         RuleSet rules = LoadRules();
                         Log.Info("[rules] loaded from " + rules.LoadedFrom + " matchers=" + rules.Matchers.Count);
                         var degradationLog = new List<string>();
-                        RenderStats stats = Renderer.Render(s_options.OutRoot, drive, rules, degradationLog);
-                        foreach (string line in degradationLog) Log.Info(line);
-                        Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                            "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5} refused={6}",
-                            stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs,
-                            stats.IndexPath, stats.Refused));
-                        Log.Info(string.Format(CultureInfo.InvariantCulture,
-                            "[render] volume={0} notes={1} links={2} degraded={3} skipped={4}",
-                            stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs));
-                        // 渲染完成时刻写回状态文件（与 Everything 分支同一处理）
-                        // record the render finish time, the same way the Everything branch does
-                        StampRenderedAt(s_options.OutRoot, drive);
-                        renderExit = Renderer.VerdictExitCode(stats);
+                        RenderStats stats = null;
+                        try
+                        {
+                            stats = Renderer.Render(s_options.OutRoot, drive, rules, degradationLog);
+                        }
+                        catch (Exception ex)
+                        {
+                            // 渲染抛异常此前会让整个进程 FATAL（退出码 2），磁盘/权限类错误也不例外。
+                            // 现在收敛为退出码 8，并把「索引未生成」写进状态，气泡据此如实呈现。
+                            // A render exception used to make the whole process FATAL (exit 2), IO and permission errors
+                            // included. It is now a plain exit code 8, and the state records that the index was not
+                            // generated so the balloon tells the truth.
+                            Console.Error.WriteLine("[RENDER] 失败 / failed: " + ex.GetType().Name + ": " + ex.Message);
+                            Log.Error("[render] failed: " + ex.GetType().Name + ": " + ex.Message);
+                            RecordIndexFailure(s_options.OutRoot, drive, ex.GetType().Name + ": " + ex.Message);
+                            renderExit = 8;
+                        }
+                        if (stats != null)
+                        {
+                            foreach (string line in degradationLog) Log.Info(line);
+                            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                                "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5} refused={6}",
+                                stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs,
+                                stats.IndexPath, stats.Refused));
+                            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                                "[render] volume={0} notes={1} links={2} degraded={3} skipped={4}",
+                                stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs));
+                            renderExit = Renderer.VerdictExitCode(stats);
+                            if (renderExit != 0)
+                            {
+                                // 拒绝渲染（17）/ 清单缺失（9）/ 唯一性自检失败（10）都算「索引未生成」
+                                // refused (17), inventory missing (9) and a failed uniqueness check (10) all mean the
+                                // index was not generated
+                                RecordIndexFailure(s_options.OutRoot, drive, "render verdict exit=" + renderExit.ToString(CultureInfo.InvariantCulture));
+                            }
+                            else
+                            {
+                                // 渲染完成时刻写回状态文件（与 Everything 分支同一处理）
+                                // record the render finish time, the same way the Everything branch does
+                                StampRenderedAt(s_options.OutRoot, drive);
+                            }
+                        }
                     }
                 }
                 else if (!s_options.WriteInventory)

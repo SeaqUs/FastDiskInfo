@@ -34,6 +34,17 @@ namespace FastDiskInfo
         // 本次是不是续跑（决定「已扫完（续跑）」与「续扫」的措辞）
         // whether this run was a resume, which drives the "finished (resumed)" and "resumed scan" wording
         internal bool Resumed;
+        // 单次扫描（--once）专用标记：这条路径的气泡在扫描结束时就弹出，索引渲染此时还没开始，
+        // 因此耗时只能叫「扫描用时」，绝不能让用户以为秒数里含渲染。
+        // direct --once flag: this path shows its balloon when the scan ends, before the index render even starts, so the
+        // duration may only be labelled "scan time" and never read as if the render were included.
+        internal bool DirectOnce;
+        // 索引未生成标记：扫描本身完成了，但随后的渲染被拒绝 / 清单缺失 / 抛异常 / 唯一性自检失败。
+        // 由状态文件的 indexError 字段带出来，气泡据此显式写「索引未生成」，绝不把索引没更新说成完成。
+        // index-not-generated flag: the scan itself finished but the render that follows was refused, found no inventory,
+        // threw or failed its uniqueness check. It comes from the indexError field of the state file so the balloon can
+        // say "index not generated" instead of reporting the run as fully complete.
+        internal bool IndexFailed;
         internal long Files;
         internal long Folders;
         internal string Note = string.Empty;
@@ -231,6 +242,13 @@ namespace FastDiskInfo
                     }
                 }
             }
+            else if (o.DirectOnce)
+            {
+                // 单次扫描：气泡在扫描结束时就弹，渲染还没开始，所以只能写「扫描用时」
+                // a one shot scan: the balloon is shown when the scan ends and the render has not started yet, so the
+                // label must say "scan time" and nothing else
+                sb.Append(" · 扫描用时 / scan time ").Append(FormatDuration(o.ElapsedMs));
+            }
             else
             {
                 // 旧状态没有分段时刻：退回单项「用时」，绝不显示 0 或负数
@@ -239,6 +257,13 @@ namespace FastDiskInfo
             }
             sb.Append(" · ").Append(FormatCount(o.Files)).Append(" 文件 / files");
             sb.Append(" / ").Append(FormatCount(o.Folders)).Append(" 目录 / dirs");
+            // 索引没有生成时必须明说：文件与目录数只说明扫描完整，不说明索引可用
+            // when the index was not generated the text has to say so: the file and folder counts only prove the scan
+            // was complete, never that the index is usable
+            if (o.IndexFailed)
+            {
+                sb.Append(" · 索引未生成 / index not generated");
+            }
             // 成功完成态绝不显示 Note：调用方可能把上一次的 state.lastError 传进来，
             // 已扫完却带上「in progress (estimate)」这类旧文本会让人以为没扫完。
             // A successful run never shows the note: callers may pass a stale state.lastError, and showing
@@ -279,7 +304,23 @@ namespace FastDiskInfo
             {
                 title = TitleFor(list[0].State);
                 warning = IsWarning(list[0].State);
+                // 扫描完成但索引没生成：标题必须点明，否则「扫描完成」会让人以为索引已经更新
+                // the scan finished but the index was not generated: the title has to say so, otherwise "Scan complete"
+                // reads as if the index had been updated
+                if (list[0].IndexFailed && IsSuccess(list[0].State))
+                {
+                    title = "扫描完成，索引未生成 / Scan complete, index not generated";
+                    warning = true;
+                }
                 return BodyFor(list[0]);
+            }
+
+            // 多卷汇总里只要有一卷索引没生成，就按警告呈现（正文由各卷自己的行说明）
+            // in the multi-volume summary a single missing index already flips the icon to a warning; the detail lines
+            // of each volume carry the wording
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i] != null && list[i].IndexFailed) { warning = true; break; }
             }
 
             // 多个卷：按最差状态定标题，绝不把「有失败」说成「完成」

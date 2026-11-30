@@ -937,6 +937,12 @@ namespace FastDiskInfo
                 }
                 outcome.Files = st.Counters.Files;
                 outcome.Folders = st.Counters.Folders;
+                // 索引未生成：扫描完成后渲染被拒绝 / 清单缺失 / 抛异常时状态里会写 indexError。
+                // 不带这个标记，scanState=complete 会让气泡把「索引没更新」说成「已扫完」。
+                // index not generated: the state carries indexError when the post-scan render was refused, found no
+                // inventory or threw. Without this flag scanState=complete would make the balloon report the run as
+                // finished even though the index was never written.
+                outcome.IndexFailed = !string.IsNullOrEmpty(st.IndexError);
                 // 只有未完成的轮次才把 lastError 当原因带出去；成功完成时那是上一轮留下的旧文本
                 // only an unfinished run treats lastError as the reason; on a completed run it is stale text from a
                 // previous round

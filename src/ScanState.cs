@@ -69,6 +69,12 @@ namespace FastDiskInfo
         // RenderedAtSemantics: when index rendering finished (data written, then notes written). Empty when nothing was
         // rendered or on legacy states.
         internal string RenderedAt = string.Empty;
+        // 索引渲染失败原因：扫描本身完成、但随后的渲染被拒绝 / 清单缺失 / 抛异常 / 唯一性自检失败时写下原因，
+        // 为空表示索引是好的（或者本轮根本没渲染）。气泡据此显式写「索引未生成」。
+        // why the index render failed: set when the scan itself finished but the render was refused, found no inventory,
+        // threw or failed its uniqueness check. Empty means the index is fine, or that nothing was rendered this run.
+        // The balloon uses it to say "index not generated" instead of presenting the run as fully complete.
+        internal string IndexError = string.Empty;
         internal string UpdatedAt = string.Empty;
         internal string LastError = string.Empty;
 
@@ -165,6 +171,7 @@ namespace FastDiskInfo
             s.FinishedAt = Json.GetString(text, "finishedAt", s.FinishedAt);
             s.ScanStartedAt = Json.GetString(text, "scanStartedAt", s.ScanStartedAt);
             s.RenderedAt = Json.GetString(text, "renderedAt", s.RenderedAt);
+            s.IndexError = Json.GetString(text, "indexError", s.IndexError);
             s.UpdatedAt = Json.GetString(text, "updatedAt", s.UpdatedAt);
             s.LastError = Json.GetString(text, "lastError", s.LastError);
             s.Fingerprint = Json.GetString(text, "fingerprint", s.Fingerprint);
@@ -248,6 +255,7 @@ namespace FastDiskInfo
             sb.Append("  \"finishedAt\": ").Append(Json.Quote(FinishedAt)).Append(",\n");
             sb.Append("  \"scanStartedAt\": ").Append(Json.Quote(ScanStartedAt)).Append(",\n");
             sb.Append("  \"renderedAt\": ").Append(Json.Quote(RenderedAt)).Append(",\n");
+            sb.Append("  \"indexError\": ").Append(Json.Quote(IndexError)).Append(",\n");
             sb.Append("  \"updatedAt\": ").Append(Json.Quote(UpdatedAt)).Append(",\n");
             sb.Append("  \"timeZone\": \"UTC\",\n");
             sb.Append("  \"lastError\": ").Append(Json.Quote(LastError)).Append(",\n");
