@@ -3646,6 +3646,14 @@ namespace FastDiskInfo
                     Log.Warn("[once] 状态写入失败 / cannot write state: " + ex.GetType().Name + ": " + ex.Message);
                 }
 
+                // 分页（扫描）耗时必须在渲染之前取下：渲染不属于「扫描用时」，
+                // 这样 Everything 分支与直枚举分支的文案口径才一致。
+                // The paging (scan) duration is captured before the render starts: render time is not scan time, which
+                // keeps this branch's wording consistent with the direct engine branch.
+                long pagedScanMs = (long)sw.Elapsed.TotalMilliseconds;
+                bool pagedIndexFailed = false;
+                int pagedRenderExit = 0;
+
                 // 拉完再渲染（批次 3 的渲染链路在这里才对 Everything 卷生效）
                 // render only after the inventory is complete; this is what makes the rendering path work for Everything volumes
                 if (s_options.RenderAfterScan && complete)
@@ -3659,17 +3667,50 @@ namespace FastDiskInfo
                         RuleSet rules = LoadRules();
                         Log.Info("[rules] loaded from " + rules.LoadedFrom + " matchers=" + rules.Matchers.Count);
                         var degradationLog = new List<string>();
-                        RenderStats stats = Renderer.Render(s_options.OutRoot, drive, rules, degradationLog);
-                        foreach (string line in degradationLog) Log.Info(line);
-                        Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                            "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
-                            stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
-                        Log.Info(string.Format(CultureInfo.InvariantCulture,
-                            "[render] volume={0} notes={1} links={2} degraded={3} skipped={4} inventory_lines={5}",
-                            stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, inventoryLines));
-                        // 渲染完成时刻写回状态文件：气泡据此把「扫描」与「索引渲染」分开显示
-                        // record the render finish time so the balloon can show scan and render separately
-                        StampRenderedAt(s_options.OutRoot, drive);
+                        RenderStats stats = null;
+                        try
+                        {
+                            stats = Renderer.Render(s_options.OutRoot, drive, rules, degradationLog);
+                        }
+                        catch (Exception ex)
+                        {
+                            // 与直枚举分支同一口径：渲染异常不再让进程 FATAL，改成退出码 8 + 记录「索引未生成」
+                            // same handling as the direct branch: a render exception is no longer FATAL, it becomes exit
+                            // code 8 and records that the index was not generated
+                            Console.Error.WriteLine("[RENDER] 失败 / failed: " + ex.GetType().Name + ": " + ex.Message);
+                            Log.Error("[render] failed: " + ex.GetType().Name + ": " + ex.Message);
+                            RecordIndexFailure(s_options.OutRoot, drive, ex.GetType().Name + ": " + ex.Message);
+                            pagedIndexFailed = true;
+                            pagedRenderExit = 8;
+                        }
+                        if (stats != null)
+                        {
+                            foreach (string line in degradationLog) Log.Info(line);
+                            Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                                "[RENDER] volume={0} notes={1} links={2} degraded={3} skipped={4} index={5}",
+                                stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, stats.IndexPath));
+                            Log.Info(string.Format(CultureInfo.InvariantCulture,
+                                "[render] volume={0} notes={1} links={2} degraded={3} skipped={4} inventory_lines={5}",
+                                stats.VolumeDir, stats.NotesWritten, stats.LinksWritten, stats.DegradedDirs, stats.SkippedDirs, inventoryLines));
+                            pagedRenderExit = Renderer.VerdictExitCode(stats);
+                            if (pagedRenderExit != 0)
+                            {
+                                // 拒绝渲染（17）/ 清单缺失（9）/ 唯一性自检失败（10）都算「索引未生成」。
+                                // 旧代码在这里忽略裁决结果，还会照样盖上「渲染完成」时刻。
+                                // refused (17), inventory missing (9) and a failed uniqueness check (10) all mean the
+                                // index was not generated. The old code ignored the verdict here and stamped the render
+                                // finish time regardless.
+                                pagedIndexFailed = true;
+                                RecordIndexFailure(s_options.OutRoot, drive,
+                                    "render verdict exit=" + pagedRenderExit.ToString(CultureInfo.InvariantCulture));
+                            }
+                            else
+                            {
+                                // 渲染完成时刻写回状态文件：气泡据此把「扫描」与「索引渲染」分开显示
+                                // record the render finish time so the balloon can show scan and render separately
+                                StampRenderedAt(s_options.OutRoot, drive);
+                            }
+                        }
                     }
                 }
 
@@ -3679,7 +3720,11 @@ namespace FastDiskInfo
                 pagedOutcome.Drive = drive;
                 pagedOutcome.Label = ScanNotify.SafeLabel(drive);
                 pagedOutcome.State = complete ? "complete" : "partial";
-                pagedOutcome.ElapsedMs = (long)sw.Elapsed.TotalMilliseconds;
+                pagedOutcome.ElapsedMs = pagedScanMs;
+                // 这条路径的气泡同样只算分页（扫描），不算渲染
+                // this path's balloon is also on the scan-only basis: the duration covers paging and never the render
+                pagedOutcome.DirectOnce = true;
+                pagedOutcome.IndexFailed = pagedIndexFailed;
                 pagedOutcome.Files = files;
                 pagedOutcome.Folders = folders;
                 if (!inventoryOk)
@@ -3690,6 +3735,9 @@ namespace FastDiskInfo
                 pagedList.Add(pagedOutcome);
                 ScanNotify.Notify(pagedList);
 
+                // 渲染裁决非 0 时按直枚举分支同一规则返回该退出码
+                // a non-zero render verdict is returned the same way the direct branch returns it
+                if (pagedRenderExit != 0) return pagedRenderExit;
                 return complete ? 0 : 1;
             }
         }
