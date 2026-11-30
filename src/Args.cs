@@ -164,7 +164,7 @@ namespace FastDiskInfo
         internal static string Usage()
         {
             var sb = new StringBuilder();
-            sb.AppendLine("FastDiskInfo 0.1.0 - 存储设备快照索引 / storage snapshot indexer");
+            sb.AppendLine("FastDiskInfo beta 26.1130 - 存储设备快照索引 / storage snapshot indexer");
             sb.AppendLine();
             sb.AppendLine("用法 / usage:");
             sb.AppendLine("  FastDiskInfo.exe                        不带参数：启动托盘并弹出设置窗口");

@@ -14,7 +14,7 @@ namespace FastDiskInfo
     internal static class Program
     {
         internal const string AppName = "FastDiskInfo";
-        internal const string AppVersion = "0.1.0";
+        internal const string AppVersion = "26.1130-beta";
         internal const string BatchMarker = "batch1";
 
         private static Options s_options;
