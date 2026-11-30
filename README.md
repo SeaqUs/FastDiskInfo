@@ -9,7 +9,16 @@
 - 平台：Windows x64（只依赖系统自带的 .NET Framework 4.0 或更高版本）
 - 形态：**单个 exe，零外部依赖**，拷过去就能用（命令行程序，参数见第 4 节）
 - 许可：**PolyForm Noncommercial 1.0.0**（source-available，非开源；见 [LICENSE](LICENSE)）
-- 版本：0.1.0
+- 版本：**beta 26.1130**（内部测试版 / internal beta；机读版本号 `26.1130-beta`）
+
+## 下载使用
+
+1. 打开本仓库的 **Releases** 页面，下载 `FastDiskInfo.exe` 与同页的 `FastDiskInfo.exe.sha256` 校验文件。
+2. 校验（可选但推荐）：`certutil -hashfile FastDiskInfo.exe SHA256`，与 `.sha256` 文件里的值逐字比对。
+3. 把 `FastDiskInfo.exe` 放到一个固定目录（例如 `C:\FastDiskInfo\`），双击即可：出现托盘图标并弹出设置窗口。
+4. 无需安装、无需安装包、**不需要管理员权限**、不写系统目录；依赖只有系统自带的 .NET Framework 4.0 或更高版本（Windows 10/11 已内置）。
+
+> 当前是 **beta 26.1130 内部测试版**：索引格式与命令行参数仍可能在小版本内调整，升级前建议先备份 `<out>` 目录。
 
 ---
 
@@ -29,6 +38,10 @@
 | Obsidian 友好 | 笔记之间用 `[[双链]]` 互连，`--verify-links` 可以机械校验每条链接是否解析得到 |
 | 三态降级规则 | 系统目录、回收站之类可以只出汇总（`summary`）或整段跳过（`skip`），规则文件可自行编辑 |
 | 开机自启 | exe 自己写 `HKCU` 的 Run 键，即装即用、随时可撤，不需要安装脚本、快捷方式或提权 |
+| 分段耗时气泡 | 守护气泡把「扫描 / 索引渲染 / 合计」分三段显示，续跑时明确写「续扫」；渲染不足 5 秒不单列，历史状态缺这些字段时退回单项「用时」，绝不显示 0 或负数 |
+| 索引未生成显式上报 | 扫描完成但渲染被拒 / 清单缺失 / 抛异常 / 唯一性自检失败时，状态文件写 `indexError`，气泡正文写「索引未生成」并把标题升级为警告，不会假装成功 |
+| 清单损坏保护 | 清单重写前校验（0 字节或条目变少就拒绝替换并保留旧清单），损坏的清单不会被用来覆盖既有索引，渲染阶段直接拒绝而不是崩进程 |
+| 续跑一致性闸门 | 两道闸门：字节数超过卷容量 5% 余量、或 `文件+目录` 少于已完成目录数时判 `interrupted`；跨引擎（Everything ↔ direct）一律拒绝续跑，改为全新直枚举 |
 
 ## 2. 五分钟快速开始
 
@@ -143,10 +156,13 @@ FastDiskInfo.exe --uninstall-autostart
 
 ### 4.3 内部与测试开关（正常使用不需要）
 
-`--child`（守护拉起的子进程）、`--fingerprint <值>`（守护传入的卷指纹）、
+`--fingerprint <值>`（守护传入的卷指纹）、
 `--full-count [--drive C:]`、`--max-pages <N>`、`--max-entries <N>`、`--slow-ms <N>`、`--child-stuck-seconds <N>`、
 `--simulate-arrival <盘符>`、`--simulate-wmi-arrival <盘符>`、`--simulate-removal <盘符>`、`--simulate-delay <N>`、
 `--no-phantom-filter`、`--fake-serial <值>`、`--fake-label <值>`、`--legacy-tag`、`--export-tray-icons <目录>`。
+
+> 注：守护拉起子进程用的是 `--once <盘符> --out … --no-notify …`，**没有** `--child` 这个开关
+> （早期文档里写过，代码中从未实现，已从本表删除）。
 
 这些是给自己验红绿、构造故障用的钩子，生产环境不要使用。
 

@@ -3,6 +3,10 @@
 本文件说明本目录（`C:\deepseekHarness_projects\FastDiskInfo`）的用途、构建与自检方式、
 以及当前必须知道的运维事实。面向后续接手者，不重复源码注释里的实现细节。
 
+当前产品版本：**beta 26.1130**（机读 `26.1130-beta`；数据格式版本另计，见 `Inventory.FormatVersion` 与 `Config.Version`）。
+
+- 本机历史备份（`*.bak-*`、`selftest.log` 等，均不被 git 跟踪）已集中到 `_internal\local-backups\`（2026-11-30）。
+
 ## 一、这个目录是干什么的
 
 FastDiskInfo 是一个 Windows 单可执行文件（单 exe）工具：把整卷的文件清单扫成结构化数据，
@@ -136,4 +140,4 @@ exe 字节数和 SHA-256 都可能不同（编译器嵌入的时间戳/路径等
 
 ---
 
-最后编辑时间：2026-11-28 17:05（北京时间）
+最后编辑时间：2026-11-30 20:45（北京时间）

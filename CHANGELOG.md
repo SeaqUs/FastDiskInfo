@@ -6,6 +6,15 @@
 
 ---
 
+## 2026-11-30（beta 26.1130）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 20:30 | **全仓体检 + 修复 Everything 分支的渲染失败处理**：体检逐项结论见本轮报告（扫描/清单/渲染/守护通知/托盘配置六个面向；两条上轮遗留局限的判读：托盘不显示 `indexError` 判为「功能增强、非 bug」故未改；Everything 分支计时口径判为「真缺陷」故修）。真缺陷：`--once` 走 Everything 分页时，渲染段**没有 try/catch**（异常→进程 FATAL 2）、**忽略渲染裁决**（拒绝 17 / 清单缺失 9 / 唯一性自检失败 10 仍照常 `StampRenderedAt` 并报 complete），与上一轮修好的直枚举分支不等价。修法：① 分页耗时在渲染前取值（`pagedScanMs`），气泡只说「扫描用时」，与直枚举口径统一（置 `DirectOnce`）；② 渲染段加 try/catch，异常收敛为退出码 8 并 `RecordIndexFailure`；③ 裁决非 0 一律记录 `indexError` 且不再盖「渲染完成」时刻；④ 气泡带 `IndexFailed`，正文写「索引未生成」、标题升级为警告。红绿：直枚举分支的同类修法已在 11-30 当天用「同名文件占住卷目录」实测证明（`state=complete` + `renderedAt=""` → 修复后 `EXIT=8` + `indexError` 写入）；Everything 分支无法在不整盘分页的前提下构造红相，**如实标注未验证**，其复用同一 `RecordIndexFailure`/`StampRenderedAt`/`ScanOutcome` 路径，文案侧由自检 `index-failed` 断言覆盖 | `src\Program.cs` | — |
+| 20:20 | 版本号改为 **beta 26.1130**（内部测试版）：机读 `26.1130-beta`（`Program.AppVersion`，供 `--version`、启动横幅、守护心跳 `version` 字段使用），人读 `beta 26.1130`（`--help` 首行与 README 版本行）。数据格式版本 `Inventory.FormatVersion = 2` 与 `Config.Version = 1` **未动**（它们不是产品版本）。实测：`--version` → `FastDiskInfo 26.1130-beta (batch1)`；`--help` 首行 → `FastDiskInfo beta 26.1130 - 存储设备快照索引 / storage snapshot indexer`；临时 `--out` 起的 daemon 横幅与 `_state\fastdiskinfo-heartbeat.json` 的 `"version": "26.1130-beta"` 与之一致 | `src\Program.cs`、`src\Args.cs` | — |
+| 20:15 | README 现代化：① 新增「下载使用」一节（Releases 下载单文件 exe + `SHA256SUMS.txt`/`.sha256` 校验、免安装免管理员、仅需系统自带 .NET Framework 4.0+、标明 beta 26.1130 内部测试版）；② 特性表补 4 条（分段耗时气泡、索引未生成显式上报、清单损坏保护、续跑两道一致性闸门）；③ 参数表与 `--help` 机械核对（`--help` 里的 24 个开关全部在 README 中有对应行；README 额外记录的开发/模拟开关逐个回查 `Args.cs` 确认存在）；④ 修掉一处**文档虚指**：4.3 节原写「`--child`（守护拉起的子进程）」，代码里从未实现该开关（守护实际传 `--once … --no-notify`），已删除并加注说明；⑤ 术语与当前行为对齐（「扫描用时」「索引未生成」） | `README.md` | 34,998 → 36,902 B |
+| 20:10 | 仓库根清理：把 9 个本机历史备份（`CHANGELOG.md.bak-*`×2、`DESIGN.md.bak-*`×2、`DSH_README.md.bak-*`×2、`README.md.bak-20261123-pre-opensource`、`.gitignore.bak-20261110-pre-out-test`、运行产物 `selftest.log`）先复制到 `_internal\local-backups\` 并逐个核对字节数一致，再从仓库根移除。**实测澄清**：这 9 个文件**从未被 git 跟踪**（`.gitignore` 的 `*.bak-*` 与 `*.log` 早已覆盖），因此从未进入公开仓库，本次只是本机工作树整理；`.gitignore` 无需改动 | `.gitignore`、`_internal\local-backups\`（均在忽略范围内） | 9 文件 246,290 B 迁出根目录 |
+
 ## Unreleased（2026-11-26）
 
 | 时间 | 动作 | 文件 | 大小 |
