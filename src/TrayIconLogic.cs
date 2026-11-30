@@ -55,6 +55,17 @@ namespace FastDiskInfo
         // 导出预览图用的尺寸（三态 x 三尺寸 = 9 张）/ the sizes used for the exported previews, three states times three sizes
         internal static readonly int[] PreviewSizes = new int[] { 16, 32, 48 };
 
+        // 程序图标（exe 里的 RT_GROUP_ICON 资源）用的尺寸：托盘那五个独立绘制的尺寸再加 256。
+        // 256 是任务管理器大图标与资源管理器超大图标视图要用的那一档，必须单独绘制一遍，不能靠把 48 放大。
+        // the sizes used by the program icon, that is the five tray sizes drawn independently plus 256. The 256 entry is
+        // what the Task Manager large-icon and Explorer extra-large-icon views pick, and it has to be drawn on its own
+        // rather than upscaled from the 48 pixel drawing.
+        internal static readonly int[] ProgramIconSizes = new int[] { 16, 20, 24, 32, 48, 256 };
+
+        // 程序图标文件名（构建脚本把 assets\ 下的这个文件交给 csc 的 /win32icon）
+        // the program icon file name; the build script hands assets\<this name> to csc through /win32icon
+        internal const string ProgramIconFileName = "fastdiskinfo.ico";
+
         // 三态主色 / the primary colour of each state
         private static readonly Color ColorNoConfig = Color.FromArgb(255, 140, 140, 145);   // 灰 / grey
         private static readonly Color ColorIdle = Color.FromArgb(255, 0, 200, 220);         // 青 / cyan
@@ -402,6 +413,59 @@ namespace FastDiskInfo
                     written.Add(path);
                 }
             }
+            return written;
+        }
+
+        // ---- 程序图标导出（三态 PNG + 多尺寸 ICO；开发用，不进运行时）/ program icon export, development only ----
+
+        // 导出三态在六个尺寸上的 PNG，再把 Idle 态打成多尺寸 ICO，返回写出的文件清单
+        // export the three states at six sizes as PNG files and pack the Idle state into a multi size ICO; the list of
+        // written paths comes back so the caller can report byte sizes instead of assuming success
+        // 失败一律抛异常：绝不静默生成空文件（调用方据此以非零码退出）
+        // any failure throws, so a zero byte file can never be produced silently and the caller exits non zero
+        internal static List<string> ExportIconSet(string directory)
+        {
+            if (string.IsNullOrEmpty(directory)) throw new ArgumentException("a target directory is required / 需要目标目录");
+            Directory.CreateDirectory(directory);
+
+            var written = new List<string>();
+            var states = new TrayIconState[] { TrayIconState.NoConfig, TrayIconState.Idle, TrayIconState.Scanning };
+
+            // 1) 三态 x 六尺寸的 PNG（命名与既有预览导出一致：idle-16.png 这种）
+            // 1) three states times six sizes as PNG, named like the existing preview export, for example idle-16.png
+            foreach (TrayIconState st in states)
+            {
+                foreach (int size in ProgramIconSizes)
+                {
+                    string path = Path.Combine(directory, StateSlug(st) + "-" + size.ToString(CultureInfo.InvariantCulture) + ".png");
+                    using (Bitmap bmp = DrawBitmap(st, size))
+                    {
+                        bmp.Save(path, ImageFormat.Png);
+                    }
+                    written.Add(path);
+                }
+            }
+
+            // 2) ICO：只收 Idle 态（待命是程序最常处于的样子），十六到二五六六个尺寸各一块 PNG
+            // 2) the ICO carries the Idle state only, which is what the program looks like most of the time, with one PNG
+            //    block per size from 16 up to 256
+            var sizes = new List<int>();
+            var payloads = new List<byte[]>();
+            foreach (int size in ProgramIconSizes)
+            {
+                using (Bitmap bmp = DrawBitmap(TrayIconState.Idle, size))
+                {
+                    sizes.Add(size);
+                    payloads.Add(IconPack.EncodePng(bmp));
+                }
+            }
+            byte[] ico = IconPack.BuildIco(sizes, payloads);
+            // 写完立刻回读校验，避免把一个结构错的 ICO 交给 csc
+            // validate the bytes right away so a structurally wrong ICO is never handed to csc
+            IconPack.ValidateIco(ico, sizes.Count);
+            string icoPath = Path.Combine(directory, ProgramIconFileName);
+            File.WriteAllBytes(icoPath, ico);
+            written.Add(icoPath);
             return written;
         }
     }

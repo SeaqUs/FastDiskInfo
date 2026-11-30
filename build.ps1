@@ -43,8 +43,22 @@ if ($files.Count -eq 0) {
 
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
+# 程序图标：仓库里的 assets\fastdiskinfo.ico 会作为 RT_GROUP_ICON 资源编进 exe，任务管理器与资源管理器显示的就是它。
+# csc 解析 /win32icon 时按它自己的工作目录相对路径展开，所以这里必须给绝对路径；
+# 图标文件缺失时必须当场失败，否则某天会悄悄又变回「任务管理器里是通用空白图标」还不自知。
+# The program icon: assets\fastdiskinfo.ico in the repository is compiled into the exe as its RT_GROUP_ICON resource,
+# which is what Task Manager and Explorer display. csc resolves /win32icon against its own working directory, so an
+# absolute path is mandatory here. A missing icon file must fail the build on the spot; otherwise the exe can quietly go
+# back to showing the generic Windows icon in Task Manager without anyone noticing.
+$iconPath = Join-Path $root 'assets\fastdiskinfo.ico'
+if (-not (Test-Path -LiteralPath $iconPath)) {
+    Write-Host "缺少图标文件，构建中止 / icon file not found, aborting the build: $iconPath"
+    exit 1
+}
+
 & $csc /nologo /platform:x64 /optimize+ /warn:4 /target:exe `
     /r:System.Management.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll `
+    ('/win32icon:' + $iconPath) `
     /out:$outExe $files
 $code = $LASTEXITCODE
 

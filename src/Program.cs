@@ -93,6 +93,8 @@ namespace FastDiskInfo
                         return TrayApp.Run(s_options, true);
                     case RunMode.ExportTrayIcons:
                         return RunExportTrayIcons();
+                    case RunMode.ExportIcons:
+                        return RunExportIcons();
                     // 开机自启三件套 / the three auto start commands
                     case RunMode.InstallAutoStart:
                         return RunInstallAutoStart();
@@ -3959,6 +3961,72 @@ namespace FastDiskInfo
             {
                 Console.Error.WriteLine("导出图标预览失败 / cannot export the icon previews: " + ex.GetType().Name + ": " + ex.Message);
                 Log.Error("[icon] export failed: " + ex.GetType().Name + ": " + ex.Message);
+                return 8;
+            }
+        }
+
+        // ---- --export-icons（导出程序图标素材，开发用）/ export the program icon assets, development only ----
+        // 用途：仓库里的 assets\fastdiskinfo.ico 不是手工产物，而是由这一条命令按三态绘制代码现场生成。
+        // 因此图标永远与 TrayIconLogic 的绘制逻辑保持一致：改了画法，重跑这条命令即可重新入库。
+        // 与 --export-tray-icons 的区别：那个只出三张预览 PNG 供目视，这条出全部六个尺寸并额外打包 ICO。
+        // 它不初始化日志、不读配置、不碰索引：文件只写进指定目录，绝不产生别的副作用（也因此两次运行输出可逐字节比较）。
+        // Purpose: the checked in assets\fastdiskinfo.ico is not a hand made artefact; this command renders it from the same
+        // drawing code the tray uses, so the program icon can never drift away from the tray visuals. Unlike
+        // --export-tray-icons, which only writes three preview PNGs for the eye, this one writes all six sizes and packs the
+        // ICO as well. It opens no log, reads no configuration and touches no index; it writes into the directory it is
+        // given and nothing else, which is also why two runs produce byte identical output.
+        // 失败一律非零退出：0 字节文件绝不允许被当成成功。
+        // Every failure exits non zero: a zero byte file must never look like success.
+        private static int RunExportIcons()
+        {
+            string dir = s_options.ExportIconsDir;
+            if (string.IsNullOrEmpty(dir))
+            {
+                Console.Error.WriteLine("--export-icons 需要一个目录 / requires a directory");
+                return 64;
+            }
+            string full;
+            try
+            {
+                full = Path.GetFullPath(dir);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("目标目录无法解析 / cannot resolve the target directory: " + ex.Message);
+                return 64;
+            }
+
+            try
+            {
+                List<string> written = TrayIconLogic.ExportIconSet(full);
+                long empty = 0;
+                foreach (string path in written)
+                {
+                    long bytes = 0;
+                    try { bytes = new FileInfo(path).Length; } catch { bytes = 0; }
+                    if (bytes <= 0) empty++;
+                    Console.WriteLine("[ICON] " + path + " bytes=" + bytes.ToString(CultureInfo.InvariantCulture));
+                }
+                if (empty > 0)
+                {
+                    Console.Error.WriteLine("导出产生了空文件 / empty output file(s): " + empty.ToString(CultureInfo.InvariantCulture));
+                    return 8;
+                }
+                Console.WriteLine("[ICON] exported=" + written.Count.ToString(CultureInfo.InvariantCulture) + " dir=" + full);
+                // 期望条数 = 三态 x 六尺寸 + 一个 ICO = 19
+                // expected count: three states times six sizes plus one ICO, that is nineteen
+                int expected = TrayIconLogic.ProgramIconSizes.Length * 3 + 1;
+                if (written.Count != expected)
+                {
+                    Console.Error.WriteLine("导出条数不符 / unexpected file count: " + written.Count.ToString(CultureInfo.InvariantCulture) +
+                                            " != " + expected.ToString(CultureInfo.InvariantCulture));
+                    return 1;
+                }
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("导出程序图标失败 / cannot export the program icon: " + ex.GetType().Name + ": " + ex.Message);
                 return 8;
             }
         }

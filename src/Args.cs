@@ -33,7 +33,13 @@ namespace FastDiskInfo
         // 不带任何参数：起托盘并立即弹出设置窗口（普通用户双击就走这条路）
         // no arguments at all: start the tray and open the settings window right away, which is what a plain double
         // click does
-        TrayWithSettings = 14
+        TrayWithSettings = 14,
+        // --export-icons：开发用开关，把三态图标按六个尺寸导出 PNG，并额外产出 exe 用的多尺寸 ICO。
+        // 刻意不写进 --help：普通用户不需要它，它只是让仓库里的 assets\fastdiskinfo.ico 有可复现的来源。
+        // --export-icons: a development only switch that exports the three states at six sizes as PNG files and
+        // additionally produces the multi size ICO the exe uses. It is deliberately absent from --help, because end users
+        // never need it; its purpose is to give the checked in assets\fastdiskinfo.ico a reproducible origin.
+        ExportIcons = 15
     }
 
     internal sealed class Options
@@ -156,6 +162,11 @@ namespace FastDiskInfo
 
         // --export-tray-icons 的目标目录（内部诊断用，不进正式帮助）/ the target directory of --export-tray-icons
         internal string ExportIconDir = null;
+
+        // --export-icons 的目标目录（开发用，不进正式帮助）：导出的 PNG 与 fastdiskinfo.ico 都落在这里
+        // the target directory of --export-icons, a development only switch that is absent from the help text; both the
+        // exported PNG files and fastdiskinfo.ico end up in it
+        internal string ExportIconsDir = null;
     }
 
     internal static class ArgParser
@@ -316,6 +327,17 @@ namespace FastDiskInfo
                     if (v == null) { o.ParseError = "--export-tray-icons 需要一个目录参数 / requires a directory argument"; return o; }
                     o.ExportIconDir = v;
                     o.Mode = RunMode.ExportTrayIcons;
+                    continue;
+                }
+                if (string.Equals(key, "--export-icons", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 开发用：导出三态 x 六尺寸的 PNG，并额外打包 assets 里入库的多尺寸 ICO（不进 --help）
+                    // development only: export the three states at six sizes as PNG files and additionally pack the multi
+                    // size ICO that is checked in under assets. It is absent from --help on purpose.
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--export-icons 需要一个目录参数 / requires a directory argument"; return o; }
+                    o.ExportIconsDir = v;
+                    o.Mode = RunMode.ExportIcons;
                     continue;
                 }
                 if (string.Equals(key, "--once", StringComparison.OrdinalIgnoreCase))
