@@ -45,7 +45,11 @@ namespace FastDiskInfo
         // --all: single process merge (stage 2 skeleton). Inside one process the scan/heartbeat loop runs on a
         // background thread while the WinForms message loop owns the main thread, and a failed tray initialisation only
         // degrades to the headless daemon instead of taking the scanner down with it.
-        All = 16
+        All = 16,
+        // --portable-probe：只读探测某个卷根上的盘内索引（阶段 3a 的读侧诊断命令，刻意不写进 --help）
+        // --portable-probe: a read only probe of the on-volume index at one volume root, the stage 3a diagnostic command;
+        // it is deliberately absent from --help
+        PortableProbe = 17
     }
 
     internal sealed class Options
@@ -184,6 +188,9 @@ namespace FastDiskInfo
         // test hook: block the UI thread for a number of milliseconds (0 means never). It exists so the self test can
         // prove the background scan and heartbeat keep running while the UI thread is stuck.
         internal int UiBlockMs = 0;
+
+        // --portable-probe 的目标卷根（只读诊断用，不进 --help）/ the target volume root of --portable-probe
+        internal string PortableProbeRoot = null;
     }
 
     internal static class ArgParser
@@ -333,8 +340,18 @@ namespace FastDiskInfo
                     o.Mode = RunMode.All;
                     continue;
                 }
-                if (string.Equals(key, "--tray-init-fail", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(key, "--portable-probe", StringComparison.OrdinalIgnoreCase))
                 {
+                    // 只读诊断：打印某个卷根上的盘内索引检测结果与两种开关取值下的计划，绝不写盘
+                    // read only diagnostic: print the on-volume index verdict for one volume root plus the plan under both
+                    // switch values; it never writes anything
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--portable-probe 需要一个卷根参数 / requires a volume root"; return o; }
+                    o.PortableProbeRoot = v;
+                    o.Mode = RunMode.PortableProbe;
+                    continue;
+                }
+                if (string.Equals(key, "--tray-init-fail", StringComparison.OrdinalIgnoreCase))                {
                     // 测试钩子：强制托盘初始化失败，用于验证「降级而不是连坐」/ test hook: force the tray init to fail
                     o.TrayInitFail = true;
                     continue;

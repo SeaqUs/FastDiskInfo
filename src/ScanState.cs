@@ -81,6 +81,12 @@ namespace FastDiskInfo
         // 卷指纹：用于判断「卷是否还是原来那块盘」/ volume fingerprint: tells whether the volume is still the same one
         internal string Fingerprint = string.Empty;
 
+        // 盘内索引的检测结果（阶段 3a：只记录，不参与任何扫描决策）。null 表示这一卷没有做过检测，
+        // 此时状态文件与改动前逐字节一致——默认路径零变化，这也让本字段可以被安全地逐步接线。
+        // The detection result of the on-volume index (stage 3a: recorded only, never part of a scan decision). A null
+        // means this volume was never probed, in which case the state file is byte identical to before the change; that
+        // keeps the default path untouched and lets the field be wired up gradually.
+        internal PortableIndexReport PortableIndex;
         // 本次收尾是否属于续跑：scanStartedAt 与 startedAt 不同，说明 startedAt 来自更早的那一次
         // whether this run resumed: a scanStartedAt that differs from startedAt means startedAt came from an earlier run
         internal bool ResumedRun
@@ -175,6 +181,9 @@ namespace FastDiskInfo
             s.UpdatedAt = Json.GetString(text, "updatedAt", s.UpdatedAt);
             s.LastError = Json.GetString(text, "lastError", s.LastError);
             s.Fingerprint = Json.GetString(text, "fingerprint", s.Fingerprint);
+            // 盘内索引块：旧状态文件没有它是正常情况，解析不到就保持 null
+            // the portable index block: an older state file simply does not have it, so a miss leaves it null
+            s.PortableIndex = PortableIndexReport.ParseFrom(text);
             s.Counters.Files = Json.GetLong(text, "files", 0);
             s.Counters.Folders = Json.GetLong(text, "folders", 0);
             s.Counters.Bytes = Json.GetLong(text, "bytes", 0);
@@ -269,7 +278,16 @@ namespace FastDiskInfo
             sb.Append("  \"journalBytes\": ").Append(JournalBytes.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"flushDirs\": ").Append(FlushDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"flushSecs\": ").Append(FlushSecs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
-            sb.Append("  \"flushCount\": ").Append(FlushCount.ToString(CultureInfo.InvariantCulture)).Append("\n");
+            sb.Append("  \"flushCount\": ").Append(FlushCount.ToString(CultureInfo.InvariantCulture));
+            // 盘内索引块只在真的检测过时写出：没检测过的状态文件保持与改动前完全一致的字节
+            // the portable index block is only written when the volume was really probed, so a state file without a probe
+            // stays byte identical to what it was before this change
+            if (PortableIndex != null)
+            {
+                sb.Append(",\n");
+                sb.Append(PortableIndex.ToJson("  "));
+            }
+            sb.Append("\n");
             sb.Append("}\n");
 
             string text = sb.ToString();

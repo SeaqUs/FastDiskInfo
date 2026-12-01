@@ -617,6 +617,12 @@ namespace FastDiskInfo
                 // 完成时清空 lastError：它是上一轮留下的旧文本，留着会被通知层当成「未扫完」的原因显示
                 // clear lastError on completion: it is stale text from an earlier round and the notifier would show it
                 if (state.ScanState == "complete") state.LastError = string.Empty;
+                // 盘内索引（阶段 3a 读侧）：只检测并记录，不参与本轮的任何一个决策。
+                // 放在最终 Save 之前，这样报告与扫描结果落进同一次写盘，不会多出一次额外写入。
+                // The portable index (stage 3a, read side): detected and recorded only, it takes part in none of this run's
+                // decisions. It happens before the final Save so the report lands in the same write as the scan result,
+                // which avoids an extra state write.
+                AttachPortableIndexReport(state, opt);
                 state.Save(statePath);
 
                 // ① 完成且无未决目录 = 队列已无续跑价值，回收它（本机 C 盘实测遗留 102.5 MB）。
@@ -707,8 +713,29 @@ namespace FastDiskInfo
             return result;
         }
 
-        private static ScanStateFile NewState(string volumeId, string scanRoot, ScanOptions opt)
+        // 检测卷根上的盘内索引并把结果挂到状态上（只读，绝不写盘内索引）
+        // probes the on-volume index at the volume root and attaches the result to the state (read only, it never writes
+        // the on-volume index)
+        // 任何异常都只记日志：检测失败绝不能影响这一轮扫描的成败与退出码
+        // any failure is logged only: a failed probe must never change the outcome or the exit code of the scan
+        private static void AttachPortableIndexReport(ScanStateFile state, ScanOptions opt)
         {
+            if (state == null || opt == null) return;
+            try
+            {
+                string root = ArgParser.DriveRoot(VolumeIdentity.Letter(opt.Drive) + ":");
+                PortableIndexExpectation expected = PortableIndexExpectation.FromDrive(opt.Drive);
+                state.PortableIndex = PortableIndex.Detect(root, expected);
+                Log.Info("[portable] " + state.PortableIndex.DescribeOneLine());
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[portable] 盘内索引检测失败，已忽略 / the on-volume index probe failed and was ignored: " +
+                         ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        private static ScanStateFile NewState(string volumeId, string scanRoot, ScanOptions opt)        {
             var s = new ScanStateFile();
             s.VolumeId = volumeId;
             s.Root = scanRoot;

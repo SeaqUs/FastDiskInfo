@@ -83,6 +83,11 @@ namespace FastDiskInfo
                         // single process merge (stage 2 skeleton): the scan and the tray share one process and a failed
                         // tray degrades instead of taking the scanner down
                         return RunAll();
+                    case RunMode.PortableProbe:
+                        // 只读探测盘内索引（阶段 3a）：不初始化日志、不读配置、不碰索引，只在标准输出给出判定
+                        // read only probe of the on-volume index (stage 3a): no log, no configuration, no index, only the
+                        // verdict on stdout
+                        return RunPortableProbe();
                     case RunMode.Render:
                         return RunRender();
                     case RunMode.PrintConfig:
@@ -3050,6 +3055,9 @@ namespace FastDiskInfo
             // placed outside the big try so this group always runs; otherwise a failure earlier would silently skip the
             // whole merged-mode group instead of turning it red
             RunAllModeSelfTest(ref problems);
+            // 盘内索引读侧（阶段 3a）：信任闸的四道否决 + 只读负对照
+            // the read side of the on-volume index (stage 3a): the four trust gate rejections plus the read only control
+            RunPortableIndexSelfTest(ref problems);
 
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
@@ -3377,6 +3385,410 @@ namespace FastDiskInfo
             if (string.IsNullOrEmpty(text)) return false;
             return DateTime.TryParse(text, CultureInfo.InvariantCulture,
                 DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out value);
+        }
+
+        // ---- --portable-probe（只读探测盘内索引）/ read only probe of the on-volume index ----
+        // 纪律：这条命令不初始化日志、不读配置、不写任何文件。它必须能安全地对着任何一块盘跑。
+        // Discipline: this command opens no log, reads no configuration and writes no file, so it is always safe to run
+        // against any volume.
+        private static int RunPortableProbe()
+        {
+            string root = s_options.PortableProbeRoot;
+            if (string.IsNullOrEmpty(root))
+            {
+                Console.Error.WriteLine("--portable-probe 需要一个卷根 / requires a volume root");
+                return 64;
+            }
+            // 只接受盘符形式的卷根：盘内索引的信任闸要比对卷序列号/容量/文件系统/卷标，
+            // 任意目录没有这些身份，拿它探测只能给出一个「指纹必然不符」的假结论，因此直接拒绝。
+            // Only a drive rooted path is accepted: the trust gate compares serial, size, filesystem and label, which an
+            // arbitrary directory does not have; probing one would only produce a meaningless "fingerprint mismatch".
+            string letter = VolumeIdentity.Letter(root);
+            if (root.Length < 2 || root[1] != ':')
+            {
+                Console.Error.WriteLine("--portable-probe 只接受盘符卷根（如 E: 或 E:\\）/ only a drive root such as E: is accepted");
+                return 64;
+            }
+            PortableIndexExpectation expected = PortableIndexExpectation.FromDrive(letter + ":");
+            PortableIndexReport report = PortableIndex.Detect(letter + ":", expected);
+
+            Console.WriteLine("[PORTABLE] dir=" + report.Dir);
+            Console.WriteLine("[PORTABLE] " + report.DescribeOneLine());
+            Console.WriteLine("[PORTABLE] reason=" + report.Reason);
+            Console.WriteLine("[PORTABLE] fingerprint expected='" + expected.ResolveFingerprint() + "'");
+            // 把「将来要写进状态文件的那一块」原样打印出来：3b 接线时直接对照，不用猜格式
+            // print the block that will go into the state file verbatim, so 3b can wire it up without guessing the shape
+            Console.WriteLine("{" + Environment.NewLine + report.ToJson("  ") + Environment.NewLine + "}");
+
+            // 两种开关取值下的计划（对应设计文档第四节的矩阵）
+            // the plan under both switch values, matching the matrix in section four of the design document
+            PortableIndexPlan on = PortableIndexPlan.Decide(report.Trusted, true);
+            PortableIndexPlan off = PortableIndexPlan.Decide(report.Trusted, false);
+            Console.WriteLine("[PLAN] switch=on  -> useAsBaseline=" + on.UseAsBaseline + " writeBack=" + on.WriteBack + " (" + on.Why + ")");
+            Console.WriteLine("[PLAN] switch=off -> useAsBaseline=" + off.UseAsBaseline + " writeBack=" + off.WriteBack + " (" + off.Why + ")");
+            return 0;
+        }
+
+        // ---- 盘内索引读侧自检（阶段 3a）/ self test for the read side of the on-volume index ----
+        // 设计取向：全部断言都用**真实的目录与文件**跑（临时目录当作「假卷」），不 mock。
+        // 因为信任闸要判断的正是「文件内容与 manifest 的说法是否一致」，mock 掉文件读取等于把要测的东西测没了。
+        // Design: every assertion runs against real directories and files (a temporary directory plays the fake volume)
+        // with no mocking, because the trust gate exists precisely to compare file contents against what the manifest
+        // claims; mocking the file reads would delete the thing under test.
+        private static void RunPortableIndexSelfTest(ref int problems)
+        {
+            Console.WriteLine();
+            Console.WriteLine("== 盘内索引读侧 / on-volume index, read side ==");
+            int portProblems = 0;
+            string baseDir = Path.Combine(s_options.OutRoot, "_selftest_portable");
+            try
+            {
+                if (Directory.Exists(baseDir)) Directory.Delete(baseDir, true);
+                Directory.CreateDirectory(baseDir);
+
+                const string serial = "A1B2C3D4";
+                const string label = "TESTVOL";
+                const string fs = "NTFS";
+                const long totalSize = 1000000000L;
+                var expected = new PortableIndexExpectation();
+                expected.Serial = serial;
+                expected.Label = label;
+                expected.FileSystem = fs;
+                expected.TotalSize = totalSize;
+
+                // ---- 造夹具（这一步是测试自己在写，不是被测代码在写）----
+                // ---- build the fixtures; this is the test writing, not the code under test ----
+                string noIndexRoot = Path.Combine(baseDir, "noindex");
+                Directory.CreateDirectory(noIndexRoot);
+
+                string goodRoot = Path.Combine(baseDir, "good");
+                CreatePortableFixture(goodRoot, 2, PortableIndexExpectation.BuildFingerprint(serial, label, fs, totalSize), 3, 2, true, null);
+
+                string badVersionRoot = Path.Combine(baseDir, "badversion");
+                CreatePortableFixture(badVersionRoot, 1, PortableIndexExpectation.BuildFingerprint(serial, label, fs, totalSize), 3, 2, true, null);
+
+                string badFingerprintRoot = Path.Combine(baseDir, "badfingerprint");
+                CreatePortableFixture(badFingerprintRoot, 2, PortableIndexExpectation.BuildFingerprint("FFFFFFFF", label, fs, totalSize), 3, 2, true, null);
+
+                // SHA 不符：清单内容换掉但**行数不变**，这样 SHA 闸必须先于条目数闸把它拦下
+                // SHA mismatch: the inventory content is replaced while the line count stays the same, so the SHA gate must
+                // reject it before the entry count gate is ever reached
+                string badShaRoot = Path.Combine(baseDir, "badsha");
+                CreatePortableFixture(badShaRoot, 2, PortableIndexExpectation.BuildFingerprint(serial, label, fs, totalSize), 3, 2, true, null);
+                RewriteFixtureInventory(badShaRoot, "tampered");
+
+                string badCountRoot = Path.Combine(baseDir, "badcount");
+                CreatePortableFixture(badCountRoot, 2, PortableIndexExpectation.BuildFingerprint(serial, label, fs, totalSize), 3, 2, true, 99L);
+
+                string noStateRoot = Path.Combine(baseDir, "nostate");
+                CreatePortableFixture(noStateRoot, 2, PortableIndexExpectation.BuildFingerprint(serial, label, fs, totalSize), 3, 2, true, null);
+                CleanupFile(Path.Combine(PortableIndex.DirFor(noStateRoot), PortableIndex.StateName));
+
+                string noNotesRoot = Path.Combine(baseDir, "nonotes");
+                CreatePortableFixture(noNotesRoot, 2, PortableIndexExpectation.BuildFingerprint(serial, label, fs, totalSize), 3, 2, true, null);
+                CleanupDir(Path.Combine(PortableIndex.DirFor(noNotesRoot), PortableIndex.NotesName));
+
+                // ---- 只读负对照的基线：先把整棵树逐文件（路径 + 字节数 + SHA-256 + mtime）拍下来 ----
+                // ---- baseline for the read only control: snapshot every file with path, size, SHA-256 and mtime ----
+                SortedDictionary<string, string> before = SnapshotTree(baseDir);
+
+                // ---- 断言①：无索引 → found=false ----
+                PortableIndexReport r1 = PortableIndex.Detect(noIndexRoot, expected);
+                bool ok1 = !r1.Found && !r1.Trusted && r1.ReasonCode == "no-index";
+                Console.WriteLine("  port-noindex    -> found=" + r1.Found + " trusted=" + r1.Trusted + " reason=" + r1.ReasonCode +
+                                  (ok1 ? " OK" : " FAIL"));
+                if (!ok1) portProblems++;
+
+                // ---- 断言②：有且可信 → trusted=true ----
+                PortableIndexReport r2 = PortableIndex.Detect(goodRoot, expected);
+                bool ok2 = r2.Found && r2.Trusted && r2.ReasonCode == "trusted" && r2.Entries == 3 &&
+                           !string.IsNullOrEmpty(r2.BuiltAt) && !string.IsNullOrEmpty(r2.ToolVersion);
+                Console.WriteLine("  port-trusted    -> found=" + r2.Found + " trusted=" + r2.Trusted + " reason=" + r2.ReasonCode +
+                                  " entries=" + r2.Entries + " notes=" + r2.Notes +
+                                  " builtAt='" + r2.BuiltAt + "' tool='" + r2.ToolVersion + "'" + (ok2 ? " OK" : " FAIL"));
+                if (!ok2) portProblems++;
+
+                // ---- 断言③：四类否决各一例（格式版本 / 卷指纹 / SHA / 条目数）+ 两个结构性缺失 ----
+                PortableIndexReport r3 = PortableIndex.Detect(badVersionRoot, expected);
+                bool ok3 = r3.Found && !r3.Trusted && r3.ReasonCode == "format-version";
+                Console.WriteLine("  port-badversion -> found=" + r3.Found + " trusted=" + r3.Trusted + " reason=" + r3.ReasonCode +
+                                  (ok3 ? " OK" : " FAIL"));
+                if (!ok3) portProblems++;
+
+                PortableIndexReport r4 = PortableIndex.Detect(badFingerprintRoot, expected);
+                bool ok4 = r4.Found && !r4.Trusted && r4.ReasonCode == "fingerprint";
+                Console.WriteLine("  port-badfinger  -> found=" + r4.Found + " trusted=" + r4.Trusted + " reason=" + r4.ReasonCode +
+                                  (ok4 ? " OK" : " FAIL"));
+                if (!ok4) portProblems++;
+
+                PortableIndexReport r5 = PortableIndex.Detect(badShaRoot, expected);
+                bool ok5 = r5.Found && !r5.Trusted && r5.ReasonCode == "sha256";
+                Console.WriteLine("  port-badsha     -> found=" + r5.Found + " trusted=" + r5.Trusted + " reason=" + r5.ReasonCode +
+                                  (ok5 ? " OK" : " FAIL"));
+                if (!ok5) portProblems++;
+
+                PortableIndexReport r6 = PortableIndex.Detect(badCountRoot, expected);
+                bool ok6 = r6.Found && !r6.Trusted && r6.ReasonCode == "entry-count";
+                Console.WriteLine("  port-badcount   -> found=" + r6.Found + " trusted=" + r6.Trusted + " reason=" + r6.ReasonCode +
+                                  (ok6 ? " OK" : " FAIL"));
+                if (!ok6) portProblems++;
+
+                PortableIndexReport r7 = PortableIndex.Detect(noStateRoot, expected);
+                bool ok7 = r7.Found && !r7.Trusted && r7.ReasonCode == "state-missing";
+                Console.WriteLine("  port-nostate    -> found=" + r7.Found + " trusted=" + r7.Trusted + " reason=" + r7.ReasonCode +
+                                  (ok7 ? " OK" : " FAIL"));
+                if (!ok7) portProblems++;
+
+                PortableIndexReport r8 = PortableIndex.Detect(noNotesRoot, expected);
+                bool ok8 = r8.Found && !r8.Trusted && r8.ReasonCode == "notes-missing";
+                Console.WriteLine("  port-nonotes    -> found=" + r8.Found + " trusted=" + r8.Trusted + " reason=" + r8.ReasonCode +
+                                  (ok8 ? " OK" : " FAIL"));
+                if (!ok8) portProblems++;
+
+                // ---- 断言③-红绿：把 SHA 闸临时关掉，同一份坏清单必须变成「可信」----
+                // ---- red/green: with the SHA gate temporarily off the very same bad inventory must read as trusted ----
+                // 这一条的作用是证明「拦下它的是 SHA 闸」而不是别的闸：闸一关结论就翻转，说明用例真的踩在该闸上。
+                // What this proves: the SHA gate is what rejected the file. Flip the gate and the verdict flips with it, so
+                // the case really lands on that gate instead of failing somewhere else by accident.
+                bool okRed;
+                try
+                {
+                    PortableIndex.SkipShaCheckForTest = true;
+                    PortableIndexReport r5b = PortableIndex.Detect(badShaRoot, expected);
+                    okRed = r5b.Found && r5b.Trusted && r5b.ReasonCode == "trusted";
+                    Console.WriteLine("  port-sha-gate-off -> trusted=" + r5b.Trusted + " reason=" + r5b.ReasonCode +
+                                      (okRed ? " OK" : " FAIL"));
+                }
+                finally
+                {
+                    PortableIndex.SkipShaCheckForTest = false;
+                }
+                if (!okRed) portProblems++;
+
+                // ---- 断言：基线可用性与「指纹未变」判据（3b 接线要用的数据结构）----
+                // ---- baseline usability and the "fingerprint unchanged" test that 3b will wire up ----
+                PortableIndexBaseline baseline = PortableIndex.LoadBaseline(goodRoot, expected);
+                bool okBase = baseline.Usable && baseline.State != null && baseline.SameFingerprintAs(expected) &&
+                              !string.IsNullOrEmpty(baseline.InventoryPath) && !string.IsNullOrEmpty(baseline.NotesDir);
+                PortableIndexBaseline noBase = PortableIndex.LoadBaseline(noIndexRoot, expected);
+                bool okBaseNo = !noBase.Usable && noBase.State == null;
+                Console.WriteLine("  port-baseline   -> usable=" + baseline.Usable + " state=" + (baseline.State != null) +
+                                  " sameFingerprint=" + baseline.SameFingerprintAs(expected) +
+                                  " | noindex usable=" + noBase.Usable + " state=" + (noBase.State != null) +
+                                  ((okBase && okBaseNo) ? " OK" : " FAIL"));
+                if (!(okBase && okBaseNo)) portProblems++;
+
+                // ---- 断言：读写语义矩阵（四种组合）----
+                // ---- the read/write matrix, all four combinations ----
+                PortableIndexPlan pTT = PortableIndexPlan.Decide(true, true);
+                PortableIndexPlan pTF = PortableIndexPlan.Decide(true, false);
+                PortableIndexPlan pFT = PortableIndexPlan.Decide(false, true);
+                PortableIndexPlan pFF = PortableIndexPlan.Decide(false, false);
+                bool okPlan = pTT.UseAsBaseline && pTT.WriteBack &&
+                              pTF.UseAsBaseline && !pTF.WriteBack &&
+                              !pFT.UseAsBaseline && pFT.WriteBack &&
+                              !pFF.UseAsBaseline && !pFF.WriteBack;
+                Console.WriteLine("  port-plan       -> trusted+on=(" + pTT.UseAsBaseline + "," + pTT.WriteBack + ")" +
+                                  " trusted+off=(" + pTF.UseAsBaseline + "," + pTF.WriteBack + ")" +
+                                  " untrusted+on=(" + pFT.UseAsBaseline + "," + pFT.WriteBack + ")" +
+                                  " untrusted+off=(" + pFF.UseAsBaseline + "," + pFF.WriteBack + ")" +
+                                  (okPlan ? " OK" : " FAIL"));
+                if (!okPlan) portProblems++;
+
+                // ---- 断言：portableIndex 块「写进状态文件 → 读回来」不丢字段 ----
+                // ---- the portableIndex block survives a write into a state file and a read back ----
+                // 注意：这个「状态文件往返」用例自己会写一个文件，所以它必须写在**快照根之外**，
+                // 否则只读负对照会把测试自己的写入算成被测代码的写入（第一次跑就撞上了这一条）。
+                // Note: this round trip case writes a file itself, so it must live outside the snapshot root; otherwise the
+                // read only control counts the test's own write as a write by the code under test (which is exactly what
+                // happened on the first run).
+                string stateProbe = Path.Combine(s_options.OutRoot, "_selftest_portable_state", "portable.state.json");
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(stateProbe));
+                    var st = new ScanStateFile();
+                    st.VolumeId = "T_A1B2C3D4";
+                    st.Root = goodRoot;
+                    st.ScanState = "complete";
+                    st.StartedAt = ScanStateFile.NowUtcIso();
+                    st.FinishedAt = st.StartedAt;
+                    st.Fingerprint = "top-level-fingerprint";
+                    st.PortableIndex = r2;
+                    st.Save(stateProbe);
+                    ScanStateFile reloaded = ScanStateFile.Load(stateProbe);
+                    PortableIndexReport back = reloaded == null ? null : reloaded.PortableIndex;
+                    bool okRound = back != null && back.Found == r2.Found && back.Trusted == r2.Trusted &&
+                                   back.ReasonCode == r2.ReasonCode && back.Entries == r2.Entries &&
+                                   back.Notes == r2.Notes && back.BuiltAt == r2.BuiltAt &&
+                                   back.ToolVersion == r2.ToolVersion && back.Fingerprint == r2.Fingerprint &&
+                                   // 顶层 fingerprint 不能被盘内索引那块顶掉
+                                   // the top level fingerprint must not be shadowed by the block
+                                   reloaded.Fingerprint == "top-level-fingerprint";
+                    Console.WriteLine("  port-stateround -> block back=" + (back != null) +
+                                      " trusted=" + (back == null ? "-" : back.Trusted.ToString()) +
+                                      " fp='" + (back == null ? "-" : back.Fingerprint) + "'" +
+                                      " topFp='" + (reloaded == null ? "-" : reloaded.Fingerprint) + "'" +
+                                      (okRound ? " OK" : " FAIL"));
+                    if (!okRound) portProblems++;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("  port-stateround -> FAIL " + ex.GetType().Name + ": " + ex.Message);
+                    portProblems++;
+                }
+
+                // ---- 断言④：只读负对照——跑完全部检测后，临时「卷」目录树必须零新增零改动零删除 ----
+                // ---- the read only control: after every probe above the fake volume tree must be unchanged ----
+                SortedDictionary<string, string> after = SnapshotTree(baseDir);
+                var added = new List<string>();
+                var removed = new List<string>();
+                var changed = new List<string>();
+                foreach (KeyValuePair<string, string> kv in after)
+                {
+                    if (!before.ContainsKey(kv.Key)) added.Add(kv.Key);
+                    else if (!string.Equals(before[kv.Key], kv.Value, StringComparison.Ordinal)) changed.Add(kv.Key);
+                }
+                foreach (KeyValuePair<string, string> kv in before)
+                {
+                    if (!after.ContainsKey(kv.Key)) removed.Add(kv.Key);
+                }
+                bool okReadOnly = added.Count == 0 && removed.Count == 0 && changed.Count == 0;
+                Console.WriteLine("  port-readonly   -> files=" + before.Count + " added=" + added.Count +
+                                  " changed=" + changed.Count + " removed=" + removed.Count +
+                                  (okReadOnly ? " OK" : " FAIL " + string.Join(",", added) + " " + string.Join(",", changed) +
+                                                         " " + string.Join(",", removed)));
+                if (!okReadOnly) portProblems++;
+
+                // 清场：夹具目录与状态往返目录都属于自检自己，删掉免得堆在自检输出根里
+                // clean up: both the fixture directory and the round trip directory belong to the self test
+                try { Directory.Delete(baseDir, true); } catch { }
+                try { Directory.Delete(Path.Combine(s_options.OutRoot, "_selftest_portable_state"), true); } catch { }
+
+                if (portProblems > 0)
+                {
+                    Console.WriteLine("  PORTABLE problems=" + portProblems);
+                    problems += portProblems;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  PORTABLE 段异常 / section failed: " + ex.GetType().Name + ": " + ex.Message);
+                problems++;
+            }
+            finally
+            {
+                PortableIndex.SkipShaCheckForTest = false;
+            }
+        }
+
+        // 造一份盘内索引夹具：manifest + 清单（真 gzip）+ state.json + notes
+        // builds one on-volume index fixture: manifest, a real gzip inventory, state.json and the notes tree
+        private static void CreatePortableFixture(string root, int formatVersion, string fingerprint, int entryCount,
+            long notesCount, bool createNotes, long? forcedEntryCount)
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+            string dir = PortableIndex.DirFor(root);
+            Directory.CreateDirectory(dir);
+
+            string inventoryPath = Path.Combine(dir, PortableIndex.InventoryName);
+            using (var writer = new InventoryWriter(inventoryPath, false))
+            {
+                for (int i = 0; i < entryCount; i++)
+                {
+                    writer.WriteLine("{\"p\":\"dir" + i.ToString(CultureInfo.InvariantCulture) + "\\\\file" +
+                                     i.ToString(CultureInfo.InvariantCulture) + ".txt\",\"d\":0,\"s\":10," +
+                                     "\"c\":\"2026-01-01 00:00:00\",\"e\":\"txt\"}");
+                    writer.CountEntry();
+                }
+            }
+
+            var st = new ScanStateFile();
+            st.VolumeId = "T_A1B2C3D4";
+            st.Root = root;
+            st.ScanState = "complete";
+            st.StartedAt = ScanStateFile.NowUtcIso();
+            st.FinishedAt = st.StartedAt;
+            st.Fingerprint = "fixture";
+            st.Save(Path.Combine(dir, PortableIndex.StateName));
+
+            if (createNotes)
+            {
+                string notesDir = Path.Combine(dir, PortableIndex.NotesName, "T_TESTVOL_A1B2C3D4");
+                Directory.CreateDirectory(notesDir);
+                File.WriteAllText(Path.Combine(notesDir, "note.md"), "# fixture note\n", new UTF8Encoding(false));
+            }
+
+            string manifest = BuildPortableManifest(formatVersion, fingerprint,
+                forcedEntryCount.HasValue ? forcedEntryCount.Value : entryCount, notesCount,
+                PortableIndex.Sha256OfFile(inventoryPath));
+            File.WriteAllText(Path.Combine(dir, PortableIndex.ManifestName), manifest, new UTF8Encoding(false));
+        }
+
+        // 把夹具的清单换成「行数相同、内容不同」，用来验证 SHA 闸（而不是条目数闸）拦下它
+        // rewrites the fixture inventory with the same line count but different content, so the SHA gate (rather than the
+        // entry count gate) is the one that rejects it
+        private static void RewriteFixtureInventory(string root, string marker)
+        {
+            string inventoryPath = Path.Combine(PortableIndex.DirFor(root), PortableIndex.InventoryName);
+            using (var writer = new InventoryWriter(inventoryPath, false))
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    writer.WriteLine("{\"p\":\"" + marker + i.ToString(CultureInfo.InvariantCulture) +
+                                     "\\\\other.txt\",\"d\":0,\"s\":11,\"c\":\"2026-01-01 00:00:00\",\"e\":\"txt\"}");
+                    writer.CountEntry();
+                }
+            }
+        }
+
+        // manifest 夹具文本：字段与 PortableIndex.Detect 的读法一一对应
+        // the manifest fixture text; its fields map one to one onto what PortableIndex.Detect reads
+        private static string BuildPortableManifest(int formatVersion, string fingerprint, long entries, long notes,
+            string inventorySha256)
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append("  \"formatVersion\": ").Append(formatVersion.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"toolVersion\": ").Append(Json.Quote(Program.AppVersion)).Append(",\n");
+            sb.Append("  \"machine\": ").Append(Json.Quote(Environment.MachineName)).Append(",\n");
+            sb.Append("  \"builtAt\": ").Append(Json.Quote(ScanStateFile.NowUtcIso())).Append(",\n");
+            sb.Append("  \"volumeFingerprint\": ").Append(Json.Quote(fingerprint)).Append(",\n");
+            sb.Append("  \"entries\": ").Append(entries.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"notes\": ").Append(notes.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"inventorySha256\": ").Append(Json.Quote(inventorySha256)).Append("\n");
+            sb.Append("}\n");
+            return sb.ToString();
+        }
+
+        // 逐文件快照：相对路径 -> 字节数|SHA-256|mtime。三个字段都进比对，任何改写都跑不掉。
+        // per file snapshot: relative path to size, SHA-256 and mtime; all three take part so no rewrite can slip through
+        private static SortedDictionary<string, string> SnapshotTree(string root)
+        {
+            var snap = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (!Directory.Exists(root)) return snap;
+            foreach (string file in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    string rel = file.Substring(root.Length).TrimStart('\\', '/');
+                    snap[rel] = new FileInfo(file).Length.ToString(CultureInfo.InvariantCulture) + "|" +
+                                PortableIndex.Sha256OfFile(file) + "|" +
+                                File.GetLastWriteTimeUtc(file).Ticks.ToString(CultureInfo.InvariantCulture);
+                }
+                catch { }
+            }
+            return snap;
+        }
+
+        private static void CleanupFile(string path)
+        {
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+
+        private static void CleanupDir(string path)
+        {
+            try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { }
         }
 
         // 自检用：在 exe 目录、其上一级与当前目录里找 rules.default.json        // self test helper: look for rules.default.json beside the exe, one level up and in the current directory
