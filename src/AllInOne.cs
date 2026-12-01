@@ -43,6 +43,11 @@ namespace FastDiskInfo
         internal bool TrayInitFail = false;
         // 测试钩子：让 UI 线程阻塞的毫秒数（0 = 不阻塞）/ test hook: how long the UI thread is blocked, 0 means never
         internal int UiBlockMs = 0;
+
+        // 测试钩子：N 毫秒后自动触发「退出托盘」，等价于点菜单里的「退出托盘」（绕过人手点击）
+        // test hook: trigger the tray exit after N milliseconds, the same code path as the menu item, so no human has to
+        // click anything
+        internal int AutoExitMs = 0;
     }
 
     internal static class AllInOne
@@ -134,7 +139,7 @@ namespace FastDiskInfo
                     throw new InvalidOperationException(TrayApp.NoDesktopMessage);
                 }
 
-                trayCode = TrayApp.RunInline(aio.ConfigPath, aio.OutRoot, aio.UiBlockMs, stateDir);
+                trayCode = TrayApp.RunInline(aio.ConfigPath, aio.OutRoot, aio.UiBlockMs, stateDir, aio.AutoExitMs);
             }
             catch (Exception ex)
             {
@@ -153,16 +158,28 @@ namespace FastDiskInfo
                 return JoinDaemon(daemonThread, daemonResult, daemonFailure);
             }
 
-            // ---- 正常路径：消息循环结束意味着用户选了「退出托盘」----
-            // 一体化模式下「退出托盘」只关托盘，扫描继续（避免「关个图标把整台机器的索引停了」）；
-            // 真要停服务应该停守护进程，这也是阶段 4 守护脚本要承担的职责。
-            // The normal path: the message loop ending means the user picked "exit the tray". In the merged mode that only
-            // closes the tray and the scan keeps going, so closing an icon can never stop the index of the whole machine;
-            // stopping the service is the job of stopping the daemon process, which is what the stage 4 guardian will own.
+            // ---- 正常路径：消息循环结束 = 用户选了「退出托盘」----
+            // 语义（管理员 2026-12-01 19:24 拍板，取代阶段 2 的「只关托盘」）：一体化模式下**退出托盘就是退出整个程序**，
+            // 扫描与托盘一起结束。理由是「有托盘就有扫描程序，退出托盘就是退出程序」——不能出现「图标关掉了、后台还在扫」
+            // 这种用户不可感知的状态。因此这里直接返回，主线程结束 → 后台线程是 IsBackground，进程随之退出。
+            // 降级路径（trayFailure 分支）不受影响：那时根本没有托盘可退，继续 headless 扫描是对的。
+            // Semantics (decided 2026-12-01 19:24, replacing stage 2's "close the tray only"): in the merged mode exiting the
+            // tray exits the whole program, so the scan and the tray end together. The rule is "if there is a tray there is a
+            // scanner, so exiting the tray exits the program": a state where the icon is gone while the scan keeps running in
+            // the background is invisible to the user and therefore unacceptable. Returning here ends the main thread, and
+            // since the scan thread is an IsBackground thread the process goes with it. The degradation path above is
+            // untouched: there is no tray to exit in that case, so continuing headless is the correct behaviour.
             Heartbeat.TrayAlive = false;
-            Log.Info("[all] 托盘已退出，扫描继续 headless / the tray exited, the scan keeps running headless");
-            return JoinDaemon(daemonThread, daemonResult, daemonFailure);
+            Log.Info("[all] 用户退出托盘，整个进程结束（扫描一并停止）/ the tray exited, so the whole process ends and the " +
+                     "scan stops with it");
+            return ExitTrayClosed;
         }
+
+        // 「退出托盘」导致的正常退出码 / the exit code used when the user closed the tray
+        // 用 0：这是用户主动的正常退出，不是错误（守护脚本据此也不会把它当成崩溃）。
+        // Zero, because this is a deliberate, normal shutdown rather than an error; the guardian script uses that to avoid
+        // treating it as a crash.
+        internal const int ExitTrayClosed = 0;
 
         // 等守护线程结束（守护循环是无限的，所以这里通常一直等下去）
         // wait for the scan thread; the daemon loop is infinite, so this normally waits forever

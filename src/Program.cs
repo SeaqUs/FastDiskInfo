@@ -3153,8 +3153,30 @@ namespace FastDiskInfo
                               (allOkRunOk ? " OK" : " FAIL"));
             if (!allOkRunOk) allProblems++;
 
-            // ---- 断言 2：UI 线程被阻塞时，后台扫描/心跳必须继续推进 ----
-            // ---- assertion 2: while the UI thread is blocked the background scan and heartbeat must keep running ----
+            // ---- 断言 1b：一体化下「退出托盘」= 退出整个程序（管理员 2026-12-01 19:24 拍板）----
+            // ---- assertion 1b: in the merged mode exiting the tray exits the whole program ----
+            // 判据：用注入的 --tray-exit-ms 触发与菜单项完全相同的 ExitTray()，断言进程在 10 秒内退出且退出码为
+            // AllInOne.ExitTrayClosed（0）。无交互桌面时托盘根本起不来，钩子不会触发，此时按降级口径断言「仍在跑」。
+            // Criteria: the injected --tray-exit-ms fires exactly the same ExitTray() the menu item uses, and the assertion is
+            // that the process exits within ten seconds with the code AllInOne.ExitTrayClosed (0). Without an interactive
+            // desktop the tray never starts and the hook never fires, so the degradation contract (still running) applies.
+            bool allDesktopExit = TrayApp.HasDesktop();
+            AllExitRun allExit = RunAllExitChild(Path.Combine(allRoot, "trayexit"), 3000, 12000);
+            bool allExitOk = allDesktopExit
+                ? (allExit.Launched && allExit.Failure == null && allExit.Exited &&
+                   allExit.ElapsedMs >= 0 && allExit.ElapsedMs <= 10000 &&
+                   allExit.ExitCode == AllInOne.ExitTrayClosed)
+                : (allExit.Launched && allExit.Failure == null && !allExit.Exited);
+            Console.WriteLine("  all-tray-exit   -> desktop=" + allDesktopExit +
+                              " exited=" + allExit.Exited +
+                              " exitCode=" + allExit.ExitCode.ToString(CultureInfo.InvariantCulture) +
+                              " elapsedMs=" + allExit.ElapsedMs.ToString(CultureInfo.InvariantCulture) +
+                              (allDesktopExit ? string.Empty : " (no desktop: must stay alive)") +
+                              (allExit.Failure == null ? string.Empty : " err=" + allExit.Failure) +
+                              (allExitOk ? " OK" : " FAIL"));
+            if (!allExitOk) allProblems++;
+
+            // ---- 断言 2：UI 线程被阻塞时，后台扫描/心跳必须继续推进 ----            // ---- assertion 2: while the UI thread is blocked the background scan and heartbeat must keep running ----
             // 判据（两条都要）：① 阻塞窗口内观察到的不同心跳时间戳 >= 2；② 阻塞标记里 finishedAt-startedAt ≈ 注入时长，
             // 证明 UI 线程真的被卡住了（否则「心跳在推进」可能只是因为压根没卡）。
             // Two criteria, both required: the blocked window contains at least two distinct heartbeat timestamps, and the
@@ -3202,6 +3224,81 @@ namespace FastDiskInfo
             {
                 Console.WriteLine("  ALL-IN-ONE problems=" + allProblems);
                 problems += allProblems;
+            }
+        }
+
+        // 一体化自检用的子进程运行结果 / the child process run result used by the merged mode self test
+        private sealed class AllExitRun
+        {
+            internal bool Launched;
+            internal string Failure;
+            internal bool Exited;
+            internal int ExitCode = -1;
+            internal long ElapsedMs = -1;
+        }
+
+        // 起一个带 --tray-exit-ms 的 --all 子进程，等它自己退出，测出退出耗时与退出码。
+        // 这里刻意不杀进程：断言的内容就是「它会不会自己退出」，提前杀掉等于把要测的对像删掉了。
+        // Starts an --all child carrying --tray-exit-ms and waits for it to exit on its own, measuring how long it took and
+        // which code it returned. The child is deliberately not killed early: "does it exit by itself" is the thing under
+        // test, and killing it first would delete the subject.
+        private static AllExitRun RunAllExitChild(string outRoot, int autoExitMs, int windowMs)
+        {
+            var run = new AllExitRun();
+            Process child = null;
+            try
+            {
+                if (Directory.Exists(outRoot))
+                {
+                    try { Directory.Delete(outRoot, true); } catch { }
+                }
+                Directory.CreateDirectory(outRoot);
+
+                string exe = CurrentExePath();
+                if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
+                {
+                    run.Failure = "exe not found";
+                    return run;
+                }
+                string args = "--all --out \"" + outRoot + "\" --no-notify --no-wmi --no-startup-scan" +
+                              " --poll-secs 1 --heartbeat-secs 1 --tray-exit-ms " +
+                              autoExitMs.ToString(CultureInfo.InvariantCulture);
+                var psi = new ProcessStartInfo(exe, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WorkingDirectory = Path.GetDirectoryName(exe);
+                child = Process.Start(psi);
+                if (child == null)
+                {
+                    run.Failure = "cannot start the child";
+                    return run;
+                }
+                run.Launched = true;
+
+                var sw = Stopwatch.StartNew();
+                bool exited = child.WaitForExit(windowMs);
+                sw.Stop();
+                run.Exited = exited;
+                run.ElapsedMs = sw.ElapsedMilliseconds;
+                if (exited)
+                {
+                    try { run.ExitCode = child.ExitCode; } catch { run.ExitCode = -1; }
+                }
+                return run;
+            }
+            catch (Exception ex)
+            {
+                run.Failure = ex.GetType().Name + ": " + ex.Message;
+                return run;
+            }
+            finally
+            {
+                if (child != null)
+                {
+                    try { if (!child.HasExited) child.Kill(); } catch { }
+                    try { child.WaitForExit(5000); } catch { }
+                    try { child.Dispose(); } catch { }
+                }
             }
         }
 
@@ -4720,6 +4817,7 @@ namespace FastDiskInfo
             aio.TrayEnabledByConfig = trayEnabled;
             aio.TrayInitFail = s_options.TrayInitFail;
             aio.UiBlockMs = s_options.UiBlockMs;
+            aio.AutoExitMs = s_options.AutoExitMs;
 
             Log.Info("[all] 一体化启动 / merged start: tray.enabled=" + (trayEnabled ? "true" : "false") +
                      " trayInitFail=" + (s_options.TrayInitFail ? "true" : "false") +

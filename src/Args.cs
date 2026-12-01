@@ -189,6 +189,10 @@ namespace FastDiskInfo
         // prove the background scan and heartbeat keep running while the UI thread is stuck.
         internal int UiBlockMs = 0;
 
+        // 测试钩子：一体化模式下 N 毫秒后自动触发「退出托盘」（默认 0 = 不触发）
+        // test hook: in the merged mode, fire the tray exit after N milliseconds (0 means never)
+        internal int AutoExitMs = 0;
+
         // --portable-probe 的目标卷根（只读诊断用，不进 --help）/ the target volume root of --portable-probe
         internal string PortableProbeRoot = null;
     }
@@ -221,6 +225,8 @@ namespace FastDiskInfo
             sb.AppendLine("                                          （扫描跑在后台线程；托盘初始化失败或无交互桌面时只降级为 headless，进程不退出）");
             sb.AppendLine("                                          (the scan runs on a background thread; a failed tray or the absence of an");
             sb.AppendLine("                                          interactive desktop degrades to headless instead of exiting)");
+            sb.AppendLine("                                          （退出托盘 = 退出整个程序：扫描与托盘一起结束，不留「关了图标还在扫」）");
+            sb.AppendLine("                                          (exiting the tray exits the whole program, never an icon gone with a scan left running)");
             sb.AppendLine();
             sb.AppendLine("通用参数 / common options:");
             sb.AppendLine("  --out <目录>        输出根目录，默认 C:\\FastDiskInfo");
@@ -349,6 +355,22 @@ namespace FastDiskInfo
                     if (v == null) { o.ParseError = "--portable-probe 需要一个卷根参数 / requires a volume root"; return o; }
                     o.PortableProbeRoot = v;
                     o.Mode = RunMode.PortableProbe;
+                    continue;
+                }
+                if (string.Equals(key, "--tray-exit-ms", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 测试钩子：一体化模式下自动触发「退出托盘」，让自检能无人值守地验证「退出托盘=退出程序」
+                    // test hook: fire the tray exit automatically in the merged mode so the self test can verify
+                    // "exiting the tray exits the program" unattended
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--tray-exit-ms 需要毫秒整数 / requires a millisecond value"; return o; }
+                    int exitMs;
+                    if (!int.TryParse(v, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out exitMs) || exitMs < 0 || exitMs > 600000)
+                    {
+                        o.ParseError = "--tray-exit-ms 需要 0..600000 的整数";
+                        return o;
+                    }
+                    o.AutoExitMs = exitMs;
                     continue;
                 }
                 if (string.Equals(key, "--tray-init-fail", StringComparison.OrdinalIgnoreCase))                {

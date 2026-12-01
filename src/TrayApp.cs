@@ -41,7 +41,7 @@ namespace FastDiskInfo
         // Runs the message loop on the calling thread, used by --all: the main thread becomes the UI thread while the scan
         // runs on its own background thread. The only difference from Run is who hosts the loop: Run starts an STA thread
         // and joins it, while RunInline blocks right here. The --tray behaviour is untouched.
-        internal static int RunInline(string configPath, string outRoot, int uiBlockMs, string stateDir)
+        internal static int RunInline(string configPath, string outRoot, int uiBlockMs, string stateDir, int autoExitMs)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -50,6 +50,9 @@ namespace FastDiskInfo
                 // 测试钩子：进入消息循环后把 UI 线程卡住一段时间（0 = 不启用）
                 // test hook: block the UI thread once the loop is running, 0 disables it
                 if (uiBlockMs > 0) context.ScheduleUiBlock(uiBlockMs, stateDir);
+                // 测试钩子：稍后自动走一次「退出托盘」（0 = 不启用），让自检不必靠人手点菜单
+                // test hook: fire the tray exit a moment later, 0 disables it, so the self test never needs a human click
+                if (autoExitMs > 0) context.ScheduleAutoExit(autoExitMs);
                 Application.Run(context);
             }
             return 0;
@@ -480,6 +483,28 @@ namespace FastDiskInfo
                 try { Log.Info("[all] UI 线程阻塞结束 / the UI thread is unblocked"); } catch { }
             };
             Application.Idle += onIdle;
+        }
+
+        // 测试钩子：消息循环启动后 N 毫秒自动触发「退出托盘」，走的是与菜单项完全相同的 ExitTray()。
+        // 为什么要注入而不是模拟点击：自检跑在无人值守的环境里，弹菜单再点需要交互式输入且不可靠；
+        // 走同一个 ExitTray() 才能保证验的是真实处理路径。
+        // test hook: fire the tray exit N milliseconds after the loop starts, through exactly the same ExitTray() the menu
+        // item uses. Why inject instead of simulating a click: the self test runs unattended, and popping a menu and
+        // clicking it would need interactive input and stay unreliable; going through the same ExitTray() is what makes the
+        // real handling path the thing under test.
+        internal void ScheduleAutoExit(int afterMs)
+        {
+            if (afterMs <= 0) return;
+            var timer = new System.Windows.Forms.Timer();
+            timer.Interval = afterMs;
+            timer.Tick += delegate
+            {
+                timer.Stop();
+                timer.Dispose();
+                try { Log.Info("[all] 测试钩子触发「退出托盘」/ the test hook triggers the tray exit"); } catch { }
+                ExitTray();
+            };
+            timer.Start();
         }
 
         // 退出：先隐藏再释放图标，最后结束消息循环 / exit: hide then dispose the icon, then end the message loop
