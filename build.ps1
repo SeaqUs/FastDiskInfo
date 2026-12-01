@@ -1,6 +1,12 @@
 ﻿# 构建脚本：封装 README 第 9.1 节的手工 csc 命令 / Build script wrapping the manual csc command from README section 9.1
 # 用途：一条命令把 src\*.cs 编译成 bin\FastDiskInfo.exe / Purpose: one command compiles src\*.cs into bin\FastDiskInfo.exe
-# 背景：本机与 CI runner 都使用 .NET Framework 自带的 csc.exe，不依赖 .NET SDK / Background: both this machine and CI runners use the built-in .NET Framework csc.exe, no .NET SDK needed
+# 背景：本机与 CI runner 都不依赖 .NET SDK：优先用 Visual Studio / Build Tools 的 Roslyn 版 csc.exe（支持 /deterministic，
+#       让同一台机器上的两次干净重建产出字节完全相同的 exe），找不到才退回 .NET Framework 自带的老 csc.exe（不支持该开关，
+#       脚本会显式告警「本次构建不确定」）。
+# Background: neither this machine nor the CI runner needs the .NET SDK. A Roslyn csc.exe from Visual Studio / Build Tools is
+# preferred because it supports /deterministic, which makes two clean rebuilds on the same machine byte identical. Only when
+# none is found does the script fall back to the built-in .NET Framework csc, which lacks that switch, so an explicit "this
+# build is not deterministic" warning is printed instead.
 # 要点：必须是 /target:exe 而不是 /target:winexe，否则自检（selftest）没有控制台输出 / Note: use /target:exe, not /target:winexe, or the self test prints nothing to the console
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +40,56 @@ if (-not (Test-Path $csc)) {
     exit 1
 }
 
+# ---- 确定性构建：优先用支持 /deterministic 的 Roslyn 版 csc / deterministic build: prefer a Roslyn csc that supports it ----
+# 为什么必须换编译器才能加 /deterministic：
+#   .NET Framework 自带的老 csc（Framework64\v4.0.30319\csc.exe，文件版本 14.8.10001.0）是 Roslyn 之前的编译器，
+#   实测对它加 /deterministic 会直接报 CS2007「无法识别的选项」并中止构建。因此这里按下面的顺序找 Roslyn 版：
+#   ① 环境变量 FD_CSC 显式指定；② Visual Studio / Build Tools 的 MSBuild\Current\Bin\Roslyn\csc.exe
+#   （本机实测路径 C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe，
+#   文件版本 5.900.26.35703）；③ Framework64\*\Roslyn\csc.exe（个别机器会这么放）。
+#   都找不到时退回老 csc 并显式告警「本次构建不确定」——绝不假装确定。
+# Why the compiler has to change before /deterministic can be added: the built-in .NET Framework csc
+# (Framework64\v4.0.30319\csc.exe, file version 14.8.10001.0) predates Roslyn and rejects /deterministic outright with
+# CS2007 "unrecognized option", aborting the build. So a Roslyn csc is located in this order: an explicit FD_CSC, then
+# the Visual Studio / Build Tools MSBuild\Current\Bin\Roslyn\csc.exe (measured here at ...\18\BuildTools\..., file version
+# 5.900.26.35703), then a Framework64\*\Roslyn\csc.exe. If none is found the old csc is used with an explicit warning that
+# this build is not deterministic; the script never pretends otherwise.
+$useDeterministic = $false
+$roslynCsc = $null
+
+if ($env:FD_CSC -and (Test-Path -LiteralPath $env:FD_CSC)) {
+    $roslynCsc = $env:FD_CSC
+    $useDeterministic = $true
+    Write-Host "使用 FD_CSC 指定的编译器 / using the compiler from FD_CSC: $roslynCsc"
+}
+
+if (-not $roslynCsc) {
+    $roslynCandidates = @(
+        (Join-Path $env:ProgramFiles 'Microsoft Visual Studio\*\*\MSBuild\Current\Bin\Roslyn\csc.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\*\*\MSBuild\Current\Bin\Roslyn\csc.exe'),
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\*\Roslyn\csc.exe')
+    )
+    foreach ($pattern in $roslynCandidates) {
+        if (-not $pattern) { continue }
+        $hit = @(Get-ChildItem $pattern -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1)
+        if ($hit.Count -gt 0) {
+            $roslynCsc = $hit[0].FullName
+            break
+        }
+    }
+    if ($roslynCsc) {
+        $useDeterministic = $true
+        Write-Host "使用 Roslyn 版 csc（可确定性构建）/ using the Roslyn csc, which supports deterministic builds: $roslynCsc"
+    }
+}
+
+if ($useDeterministic) {
+    $csc = $roslynCsc
+} else {
+    Write-Host "警告：没找到 Roslyn 版 csc，退回 Framework csc——本次构建**不确定**，两次重建的 SHA-256 会不同" 
+    Write-Host "WARN: no Roslyn csc found, falling back to the Framework one; this build is NOT deterministic and two rebuilds will differ"
+}
+
 # 按通配收集源文件，新增 .cs 无需改脚本 / collect sources by wildcard so new .cs files need no edit here
 $files = @(Get-ChildItem (Join-Path $src '*.cs') | ForEach-Object { $_.FullName })
 if ($files.Count -eq 0) {
@@ -56,10 +112,16 @@ if (-not (Test-Path -LiteralPath $iconPath)) {
     exit 1
 }
 
-& $csc /nologo /platform:x64 /optimize+ /warn:4 /target:exe `
-    /r:System.Management.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll `
-    ('/win32icon:' + $iconPath) `
-    /out:$outExe $files
+$scannerArgs = @(
+    '/nologo', '/platform:x64', '/optimize+', '/warn:4', '/target:exe',
+    '/r:System.Management.dll', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll'
+)
+if ($useDeterministic) { $scannerArgs += '/deterministic' }
+$scannerArgs += ('/win32icon:' + $iconPath)
+$scannerArgs += ('/out:' + $outExe)
+$scannerArgs += $files
+
+& $csc @scannerArgs
 $code = $LASTEXITCODE
 
 if ($code -ne 0) {
@@ -68,5 +130,8 @@ if ($code -ne 0) {
 }
 
 $bytes = (Get-Item $outExe).Length
-Write-Host ("构建成功 / build succeeded: {0}（{1} 字节 / bytes，{2} 个源文件 / sources）" -f $outExe, $bytes, $files.Count)
+$sha = (Get-FileHash $outExe -Algorithm SHA256).Hash
+$mode = if ($useDeterministic) { 'deterministic' } else { 'NON-deterministic' }
+Write-Host ("构建成功 / build succeeded: {0}（{1} 字节 / bytes，{2} 个源文件 / sources，{3}）" -f $outExe, $bytes, $files.Count, $mode)
+Write-Host ("  sha256={0}" -f $sha)
 exit 0

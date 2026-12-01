@@ -122,11 +122,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci\selftest.ps1 -Str
 
 ## 四、部署注意事项
 
-**这一条最容易踩：`csc.exe` 的产物是非确定性的。** 同一份源码、同一台机器，两次编译得到的
-exe 字节数和 SHA-256 都可能不同（编译器嵌入的时间戳/路径等信息）。所以：
+**构建已改为确定性（2026-12-01）。** 历史事实：.NET Framework 自带的老 `csc.exe`
+（`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`，文件版本 14.8.10001.0）**不支持 `/deterministic`**
+——实测直接报 `CS2007: 无法识别的选项`，它产出的 exe 每次重建的时间戳与模块 MVID 都不同，字节数和 SHA-256 都会变。
+现在的 `build.ps1` 按下列顺序寻找**支持 `/deterministic` 的 Roslyn 版 csc**：① 环境变量 `FD_CSC`；
+② Visual Studio / Build Tools 的 `MSBuild\Current\Bin\Roslyn\csc.exe`（本机实测路径
+`C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe`，
+文件版本 5.900.26.35703）；③ `Framework64\*\Roslyn\csc.exe`。找到就用 `/deterministic` 编译，并在构建输出里
+打印 `deterministic` 与 sha256；**找不到才退回老 csc，并显式打印「本次构建不确定」的警告**，绝不假装确定。
 
-- **验收方式只能是「新 bin 与已部署 exe 的对比」**，即在部署目录用文件大小 + 行为
-  （比如日志里出现新版本才有的那行）确认换上了，不要用「哈希前后一致」当验收标准。
+因此：
+
+- 同一台机器、同一份源码、同一输出路径，**两次干净重建的 exe 字节数与 SHA-256 完全相同**（2026-12-01 实测：
+  连续两次 `build.ps1` 都是 352,256 字节 / `DC8831B779ECB60012A44351DC11D712D22A73C1E097D39BED5728D17E73333A`）。
+  注意输出路径本身也是输入：Roslyn 把输出文件名写进模块名，换个输出文件名必然得到不同字节，那不算「不确定」。
+- **跨机器仍不要拿 SHA 当验收标准**：不同版本的 Roslyn 产出的字节不同，本机与 CI runner 的编译器版本并不相同。
 - 部署时若守护与托盘都在跑，先停掉再替换 exe，否则文件被占用替换失败。
 - 部署目录（例如 `C:\FastDiskInfo`）里的 `rules.json`、`config.json`、`index\` 是**线上数据**，
   测试或基准测量一律用 `--out` 指向临时目录 + 复制出来的清单副本，不要直接对线上目录跑。
@@ -140,4 +150,4 @@ exe 字节数和 SHA-256 都可能不同（编译器嵌入的时间戳/路径等
 
 ---
 
-最后编辑时间：2026-11-30 20:45（北京时间）
+最后编辑时间：2026-12-01 19:40（北京时间）
