@@ -76,6 +76,13 @@ namespace FastDiskInfo
         // decide between "one process" and "two processes" from the same value.
         public bool TrayEnabled = true;
 
+        // 盘内索引开关，默认**关**（管理员五条之五：新功能默认关）。
+        // 关：本机不写盘内索引；开：扫描收尾时把索引与笔记一并写到 <卷根>\fastdiskinfo-index\（阶段 3b-1）。
+        // The on-volume index switch, off by default (the fifth of the five decisions: a new feature starts off).
+        // Off: nothing is written to the volume root. On: at the end of a scan the inventory plus the notes are written to
+        // <volume root>\fastdiskinfo-index\ (stage 3b-1).
+        public bool PortableIndexEnabled = false;
+
         // 某个序列号是否在常驻清单里（大小写不敏感；空序列号一律 false）
         // whether a serial number is in the persistent list (case-insensitive; an empty serial is always false)
         public bool IsPersistent(string serial)
@@ -494,6 +501,10 @@ namespace FastDiskInfo
             // current value must be visible at a glance
             sb.AppendLine("[config] tray.enabled=" + (cfg.TrayEnabled ? "true" : "false") +
                           "（默认 / default true：--all 是否在同一进程里起托盘 / whether --all starts the tray in process）");
+            // 盘内索引开关：默认 false，界面/日志都要能看出当前是开还是关
+            // the on-volume index switch, false by default; both the UI and the log must show which way it is set
+            sb.AppendLine("[config] portableIndex.enabled=" + (cfg.PortableIndexEnabled ? "true" : "false") +
+                          "（默认 / default false：是否把索引与笔记写到卷根 / whether the index and notes go to the volume root）");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
                 PersistentVolume v = cfg.PersistentVolumes[i];
@@ -527,6 +538,9 @@ namespace FastDiskInfo
             // 托盘开关单独占一个对象：未来还会有 tray.autoStart 之类的子项，先固定结构免得下次改格式
             // the tray switch gets its own object: more tray.* keys are expected later, so the shape is fixed now
             sb.Append("  \"tray\": { \"enabled\": ").Append(cfg.TrayEnabled ? "true" : "false").Append(" },\n");
+            // 盘内索引开关：默认 false，写出来是为了让人一眼看到当前取值（新功能默认关）
+            // the on-volume index switch, false by default; it is written out so the current value is visible at a glance
+            sb.Append("  \"portableIndex\": { \"enabled\": ").Append(cfg.PortableIndexEnabled ? "true" : "false").Append(" },\n");
             sb.Append("  \"persistentVolumes\": [");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
@@ -648,6 +662,24 @@ namespace FastDiskInfo
                     {
                         string trayObj = text.Substring(trayBrace, trayEnd - trayBrace + 1);
                         cfg.TrayEnabled = ReadBoolLiteral(trayObj, "enabled", true);
+                    }
+                }
+            }
+
+            // 盘内索引开关：缺这个节点（含所有旧配置）一律按默认「关」，新功能绝不因为字段缺失而被悄悄打开
+            // the on-volume index switch: a missing node (every older configuration) keeps the default of off, because a new
+            // feature must never be enabled silently by an absent field
+            int portablePos = text.IndexOf("\"portableIndex\"", StringComparison.Ordinal);
+            if (portablePos >= 0)
+            {
+                int portableBrace = text.IndexOf('{', portablePos);
+                if (portableBrace > 0)
+                {
+                    int portableEnd = FindMatchingBrace(text, portableBrace);
+                    if (portableEnd > portableBrace)
+                    {
+                        string portableObj = text.Substring(portableBrace, portableEnd - portableBrace + 1);
+                        cfg.PortableIndexEnabled = ReadBoolLiteral(portableObj, "enabled", false);
                     }
                 }
             }

@@ -3058,6 +3058,9 @@ namespace FastDiskInfo
             // 盘内索引读侧（阶段 3a）：信任闸的四道否决 + 只读负对照
             // the read side of the on-volume index (stage 3a): the four trust gate rejections plus the read only control
             RunPortableIndexSelfTest(ref problems);
+            // 盘内索引写侧基础（阶段 3b-1）：写入闭环 + 三道安全闸 + 开关关闭的只读负对照
+            // the write side basics (stage 3b-1): the write loop, the three safety gates and the switch-off read only control
+            RunPortableWriteSelfTest(ref problems);
 
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
@@ -3888,6 +3891,393 @@ namespace FastDiskInfo
             try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { }
         }
 
+        // ---- 盘内索引写侧（阶段 3b-1）/ the write side of the on-volume index ----
+        // 时机：扫描完成且渲染成功之后（笔记是渲染产物）。决策用 PortableIndexPlan.Decide(trusted, switchOn)，
+        // 也就是设计文档第四节那张矩阵，3b-2 接线跳过逻辑时读的是同一张表，不会出现两处口径打架。
+        // When: after a complete scan and a successful render, since the notes are a render product. The decision comes from
+        // PortableIndexPlan.Decide(trusted, switchOn), the very matrix in section four of the design document, so stage 3b-2
+        // reads the same table when it wires the skip logic and the two can never disagree.
+        // 纪律：任何失败都只记日志，绝不影响扫描/渲染的退出码；开关关时本方法在第一次决策后就返回，一个字节都不写。
+        // Discipline: every failure is logged only and never changes the scan or render exit code; with the switch off this
+        // returns right after the first decision, having written not one byte.
+        private static void MaybeWritePortableIndex(string drive)
+        {
+            try
+            {
+                if (!s_options.WriteInventory) return;
+                // 子树扫描只覆盖了盘的一部分：拿它当整卷索引会误导将来做增量的人，一律不写
+                // a subtree scan covers only part of the volume, and using it as a whole volume index would mislead anyone
+                // doing an incremental update later, so nothing is written
+                if (!string.IsNullOrEmpty(s_options.Subtree))
+                {
+                    Log.Info("[portable] 子树扫描不写盘内索引 / a subtree scan never writes the on-volume index");
+                    return;
+                }
+
+                string cfgPath = ConfigStore.DefaultPath(s_options.OutRoot);
+                VolumeConfig cfg = null;
+                try { cfg = ConfigStore.Load(cfgPath); }
+                catch (Exception ex)
+                {
+                    Log.Warn("[portable] 读配置失败，按默认（关）处理 / cannot read the configuration, treating the switch as off: " +
+                             ex.GetType().Name + ": " + ex.Message);
+                }
+                bool switchOn = cfg != null && cfg.PortableIndexEnabled;
+
+                string root = ArgParser.DriveRoot(VolumeIdentity.Letter(drive) + ":");
+                PortableIndexExpectation expected = PortableIndexExpectation.FromDrive(drive);
+
+                // 信任闸：先看卷上现在有没有、可不可信，再交给矩阵决定「用不用基线 / 回不回写」
+                // the trust gate: first look at what is on the volume and whether it can be trusted, then let the matrix decide
+                PortableIndexReport existing = PortableIndex.Detect(root, expected);
+                PortableIndexPlan plan = PortableIndexPlan.Decide(existing.Trusted, switchOn);
+                Log.Info("[portable] 写入决策 / write decision: trusted=" + existing.Trusted +
+                         " reason=" + existing.ReasonCode + " switch=" + (switchOn ? "on" : "off") + " -> " + plan.Why);
+                if (!plan.WriteBack)
+                {
+                    Log.Info("[portable] 本次不回写盘内索引 / nothing is written back this round");
+                    return;
+                }
+
+                string stateDir = Path.Combine(s_options.OutRoot, "_state");
+                string volumeId = ScanTask.VolumeId(drive);
+                string statePath = ScanStateFile.PathFor(stateDir, volumeId);
+                ScanStateFile st = ScanStateFile.Load(statePath);
+                if (st == null || !string.Equals(st.ScanState, "complete", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 只允许写「完整扫描」的索引：半截索引比没有索引更坏
+                    // only a complete scan may be published: a half index is worse than none
+                    Log.Info("[portable] 状态不是 complete，跳过写入 / the state is not complete, skipping the write: " +
+                             (st == null ? "null" : st.ScanState));
+                    return;
+                }
+
+                var wopt = new PortableIndexWriteOptions();
+                wopt.VolumeRoot = root;
+                wopt.Expectation = expected;
+                wopt.SwitchEnabled = switchOn;
+                wopt.LocalInventoryPath = Path.Combine(stateDir, volumeId + ".inventory.jsonl");
+                wopt.LocalStatePath = statePath;
+                wopt.VolumeDirName = VolumeIdentity.Tag(drive);
+                wopt.LocalNotesDir = Path.Combine(s_options.OutRoot, wopt.VolumeDirName);
+                wopt.ToolVersion = AppVersion;
+                PortableIndexWriteResult wr = PortableIndexWriter.Write(wopt);
+                Log.Info("[portable] " + wr.DescribeOneLine());
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("[portable] 写盘内索引的入口异常（已忽略）/ the on-volume index entry point failed and was ignored: " +
+                         ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        // ---- 盘内索引写侧自检（阶段 3b-1）/ self test for the write side of the on-volume index ----
+        // 全部断言都用真实目录与真实文件跑；「假卷」是一个临时目录，卷身份由夹具直接给定。
+        // Every assertion uses real directories and files; the fake volume is a temporary directory whose identity the
+        // fixture supplies directly.
+        private static void RunPortableWriteSelfTest(ref int problems)
+        {
+            Console.WriteLine();
+            Console.WriteLine("== 盘内索引写侧 / on-volume index, write side ==");
+            int wp = 0;
+            string baseDir = Path.Combine(s_options.OutRoot, "_selftest_portable_write");
+            try
+            {
+                if (Directory.Exists(baseDir)) Directory.Delete(baseDir, true);
+                Directory.CreateDirectory(baseDir);
+
+                // ---- 配置项：portableIndex.enabled 缺省 false / 打开 / 往返 ----
+                // ---- the configuration switch: false by default, parsed when set, and round tripped ----
+                var cfgOld = ConfigStore.Parse("{ \"version\": 1, \"persistentVolumes\": [] }");
+                bool cfgDefaultOff = cfgOld != null && !cfgOld.PortableIndexEnabled;
+                var cfgOn = ConfigStore.Parse("{ \"version\": 1, \"portableIndex\": { \"enabled\": true }, \"persistentVolumes\": [] }");
+                bool cfgParseOn = cfgOn != null && cfgOn.PortableIndexEnabled;
+                var cfgBad = ConfigStore.Parse("{ \"version\": 1, \"portableIndex\": { \"enabled\": maybe }, \"persistentVolumes\": [] }");
+                bool cfgBadOff = cfgBad != null && !cfgBad.PortableIndexEnabled;
+                var cfgRound = new VolumeConfig();
+                cfgRound.PortableIndexEnabled = true;
+                string cfgText = ConfigStore.Serialize(cfgRound);
+                var cfgBack = ConfigStore.Parse(cfgText);
+                bool cfgRoundOk = cfgBack != null && cfgBack.PortableIndexEnabled &&
+                                  cfgText.IndexOf("\"portableIndex\"", StringComparison.Ordinal) >= 0;
+                bool cfgOk = cfgDefaultOff && cfgParseOn && cfgBadOff && cfgRoundOk;
+                Console.WriteLine("  pw-cfg          -> default false=" + cfgDefaultOff + " parse true=" + cfgParseOn +
+                                  " broken->false=" + cfgBadOff + " roundtrip=" + cfgRoundOk + (cfgOk ? " OK" : " FAIL"));
+                if (!cfgOk) wp++;
+
+                const string serial = "W1W2W3W4";
+                const string label = "WRITEVOL";
+                const string fs = "NTFS";
+                const long totalSize = 2000000000L;
+                string fingerprint = PortableIndexExpectation.BuildFingerprint(serial, label, fs, totalSize);
+                var expected = new PortableIndexExpectation();
+                expected.Serial = serial;
+                expected.Label = label;
+                expected.FileSystem = fs;
+                expected.TotalSize = totalSize;
+
+                string localRoot = Path.Combine(baseDir, "local");
+                const string volumeId = "W_W1W2W3W4";
+                const string volumeTag = "W_WRITEVOL_W1W2W3W4";
+                CreateLocalIndexFixture(localRoot, volumeId, volumeTag, 4, 2);
+
+                PortableIndexWriteOptions Options(string fakeVolume)
+                {
+                    var o = new PortableIndexWriteOptions();
+                    o.VolumeRoot = fakeVolume;
+                    o.Expectation = expected;
+                    o.SwitchEnabled = true;
+                    o.LocalInventoryPath = Path.Combine(localRoot, "_state", volumeId + ".inventory.jsonl");
+                    o.LocalStatePath = Path.Combine(localRoot, "_state", volumeId + ".state.json");
+                    o.LocalNotesDir = Path.Combine(localRoot, volumeTag);
+                    o.VolumeDirName = volumeTag;
+                    o.ToolVersion = AppVersion;
+                    return o;
+                }
+
+                // ================= 断言 A：开关开 → 写成功且闭环可验 =================
+                string volA = Path.Combine(baseDir, "volA");
+                Directory.CreateDirectory(volA);
+                PortableIndexWriteResult wa = PortableIndexWriter.Write(Options(volA));
+                string dirA = PortableIndex.DirFor(volA);
+                bool dirExists = Directory.Exists(dirA);
+                FileAttributes attrs = dirExists ? File.GetAttributes(dirA) : FileAttributes.Normal;
+                bool hiddenSystem = dirExists &&
+                                    (attrs & FileAttributes.Hidden) != 0 && (attrs & FileAttributes.System) != 0;
+                string manifestPath = Path.Combine(dirA, PortableIndex.ManifestName);
+                string manifestText = File.Exists(manifestPath) ? File.ReadAllText(manifestPath) : string.Empty;
+                bool manifestFields = manifestText.IndexOf("\"formatVersion\"", StringComparison.Ordinal) >= 0 &&
+                                      manifestText.IndexOf("\"toolVersion\"", StringComparison.Ordinal) >= 0 &&
+                                      manifestText.IndexOf("\"machine\"", StringComparison.Ordinal) >= 0 &&
+                                      manifestText.IndexOf("\"builtAt\"", StringComparison.Ordinal) >= 0 &&
+                                      manifestText.IndexOf("\"volumeFingerprint\"", StringComparison.Ordinal) >= 0 &&
+                                      manifestText.IndexOf("\"entries\"", StringComparison.Ordinal) >= 0 &&
+                                      manifestText.IndexOf("\"notes\"", StringComparison.Ordinal) >= 0 &&
+                                      manifestText.IndexOf("\"inventorySha256\"", StringComparison.Ordinal) >= 0 &&
+                                      manifestText.IndexOf("\"stateSha256\"", StringComparison.Ordinal) >= 0;
+                // 笔记树完整：本机 notes 目录下的每一个文件都要在 notes\<卷目录>\ 下出现
+                // the notes tree is complete: every file of the local notes directory must reappear under notes\<volume dir>
+                var localNotes = new List<string>();
+                foreach (string f in Directory.GetFiles(Path.Combine(localRoot, volumeTag), "*", SearchOption.AllDirectories))
+                {
+                    localNotes.Add(f.Substring(Path.Combine(localRoot, volumeTag).Length).TrimStart('\\', '/'));
+                }
+                var portableNotes = new List<string>();
+                string portableNotesRoot = Path.Combine(dirA, PortableIndex.NotesName, volumeTag);
+                if (Directory.Exists(portableNotesRoot))
+                {
+                    foreach (string f in Directory.GetFiles(portableNotesRoot, "*", SearchOption.AllDirectories))
+                    {
+                        portableNotes.Add(f.Substring(portableNotesRoot.Length).TrimStart('\\', '/'));
+                    }
+                }
+                bool notesComplete = localNotes.Count > 0 && localNotes.Count == portableNotes.Count;
+                if (notesComplete)
+                {
+                    foreach (string rel in localNotes)
+                    {
+                        if (!portableNotes.Contains(rel)) { notesComplete = false; break; }
+                    }
+                }
+                // 闭环：用 3a 的读侧检测器立刻验一遍
+                // the loop closes here: the stage 3a detector verifies the freshly written index right away
+                PortableIndexReport verify = PortableIndex.Detect(volA, expected);
+                // notes 的期望值不能写死：夹具里的 .md 数量就是本地笔记树里的文件数（含 _index.md）
+                // the expected notes count must not be hard coded: it is simply the number of .md files in the local notes tree,
+                // _index.md included
+                bool loopOk = verify.Found && verify.Trusted && verify.Entries == 4 && verify.Notes == localNotes.Count;
+                bool writeA = wa.Written && wa.Code == "ok" && dirExists && hiddenSystem && manifestFields &&
+                              notesComplete && loopOk;
+                Console.WriteLine("  pw-write        -> written=" + wa.Written + " code=" + wa.Code +
+                                  " dir=" + dirExists + " attr=" + (hiddenSystem ? "Hidden+System" : attrs.ToString()) +
+                                  " manifest=" + manifestFields + " notes=" + localNotes.Count + "/" + portableNotes.Count +
+                                  " readback trusted=" + verify.Trusted + " entries=" + verify.Entries + " notes=" + verify.Notes +
+                                  (writeA ? " OK" : " FAIL"));
+                if (!writeA) wp++;
+
+                // ================= 负对照 1：开关关 → 卷根零新增零改动 =================
+                string volB = Path.Combine(baseDir, "volB");
+                Directory.CreateDirectory(volB);
+                File.WriteAllText(Path.Combine(volB, "existing.txt"), "already here", new UTF8Encoding(false));
+                SortedDictionary<string, string> beforeOff = SnapshotTree(volB);
+                PortableIndexWriteOptions offOpt = Options(volB);
+                offOpt.SwitchEnabled = false;
+                PortableIndexWriteResult wb = PortableIndexWriter.Write(offOpt);
+                SortedDictionary<string, string> afterOff = SnapshotTree(volB);
+                int addedOff = 0, changedOff = 0, removedOff = 0;
+                foreach (KeyValuePair<string, string> kv in afterOff)
+                {
+                    if (!beforeOff.ContainsKey(kv.Key)) addedOff++;
+                    else if (!string.Equals(beforeOff[kv.Key], kv.Value, StringComparison.Ordinal)) changedOff++;
+                }
+                foreach (KeyValuePair<string, string> kv in beforeOff)
+                {
+                    if (!afterOff.ContainsKey(kv.Key)) removedOff++;
+                }
+                bool switchOffOk = !wb.Written && wb.Code == "switch-off" &&
+                                   addedOff == 0 && changedOff == 0 && removedOff == 0 &&
+                                   !Directory.Exists(PortableIndex.DirFor(volB));
+                Console.WriteLine("  pw-switch-off   -> written=" + wb.Written + " code=" + wb.Code +
+                                  " files=" + beforeOff.Count + " added=" + addedOff + " changed=" + changedOff +
+                                  " removed=" + removedOff + (switchOffOk ? " OK" : " FAIL"));
+                if (!switchOffOk) wp++;
+
+                // ================= 负对照 2：空间闸 =================
+                // 造「空间不足」：把可用空间伪造成 1 字节；再短路空间闸，同一场景必须写成——两条一起才证明是这道闸在拦。
+                // Builds an "out of space" case by faking one byte of free space; then short circuits the gate and the very
+                // same case must succeed. Only both together prove that this gate is the one that blocks.
+                string volC = Path.Combine(baseDir, "volC");
+                Directory.CreateDirectory(volC);
+                bool spaceGateOk;
+                bool spaceGateFlipOk;
+                try
+                {
+                    PortableIndexWriter.FreeSpaceOverrideForTest = 1;
+                    PortableIndexWriteResult wc = PortableIndexWriter.Write(Options(volC));
+                    bool blocked = !wc.Written && wc.Code == "space" && !Directory.Exists(PortableIndex.DirFor(volC));
+                    PortableIndexWriter.SkipSpaceCheckForTest = true;
+                    PortableIndexWriteResult wc2 = PortableIndexWriter.Write(Options(volC));
+                    bool flipped = wc2.Written && wc2.Code == "ok";
+                    spaceGateOk = blocked;
+                    spaceGateFlipOk = flipped;
+                    Console.WriteLine("  pw-space-gate   -> blocked(code=" + wc.Code + " written=" + wc.Written + ")=" + blocked +
+                                      " | gate-off written=" + wc2.Written + "=" + flipped +
+                                      ((blocked && flipped) ? " OK" : " FAIL"));
+                }
+                finally
+                {
+                    PortableIndexWriter.FreeSpaceOverrideForTest = -1;
+                    PortableIndexWriter.SkipSpaceCheckForTest = false;
+                }
+                if (!(spaceGateOk && spaceGateFlipOk)) wp++;
+
+                // ================= 负对照 3：manifest 里的 SHA 被改坏 → 读侧必须判不可信 =================
+                string tampered = Path.Combine(dirA, PortableIndex.ManifestName);
+                string original = File.ReadAllText(tampered);
+                try
+                {
+                    string badInv = PortableIndex.Sha256OfFile(Path.Combine(dirA, PortableIndex.InventoryName));
+                    string bad = badInv.Substring(0, badInv.Length - 1) +
+                                 (badInv.EndsWith("0", StringComparison.Ordinal) ? "1" : "0");
+                    File.WriteAllText(tampered, original.Replace(badInv, bad), new UTF8Encoding(false));
+                    PortableIndexReport badReport = PortableIndex.Detect(volA, expected);
+                    bool shaTamperOk = badReport.Found && !badReport.Trusted && badReport.ReasonCode == "sha256";
+                    Console.WriteLine("  pw-sha-tamper   -> trusted=" + badReport.Trusted + " reason=" + badReport.ReasonCode +
+                                      (shaTamperOk ? " OK" : " FAIL"));
+                    if (!shaTamperOk) wp++;
+                }
+                finally
+                {
+                    File.WriteAllText(tampered, original, new UTF8Encoding(false));
+                }
+
+                // 覆盖重建：坏索引 + 开关开 → 重写后必须重新可信（信任闸的「覆盖重建」那一格）
+                // rebuild: a broken index plus the switch on must come back trusted after the rewrite, which is the
+                // "rebuild" cell of the trust gate
+                PortableIndexWriteResult wr = PortableIndexWriter.Write(Options(volA));
+                PortableIndexReport afterRebuild = PortableIndex.Detect(volA, expected);
+                bool rebuildOk = wr.Written && afterRebuild.Trusted && afterRebuild.ReasonCode == "trusted";
+                Console.WriteLine("  pw-rebuild      -> written=" + wr.Written + " trusted=" + afterRebuild.Trusted +
+                                  " reason=" + afterRebuild.ReasonCode + (rebuildOk ? " OK" : " FAIL"));
+                if (!rebuildOk) wp++;
+
+                // ================= 只读闸（1）网络盘 =================
+                string volD = Path.Combine(baseDir, "volD");
+                Directory.CreateDirectory(volD);
+                try
+                {
+                    PortableIndexWriter.ForcedDriveTypeForTest = DriveType.Network;
+                    PortableIndexWriteResult wd = PortableIndexWriter.Write(Options(volD));
+                    bool netOk = !wd.Written && wd.Code == "readonly-network" && !Directory.Exists(PortableIndex.DirFor(volD));
+                    Console.WriteLine("  pw-network      -> written=" + wd.Written + " code=" + wd.Code + (netOk ? " OK" : " FAIL"));
+                    if (!netOk) wp++;
+                }
+                finally
+                {
+                    PortableIndexWriter.ForcedDriveTypeForTest = null;
+                }
+
+                // ================= 只读闸（2）无法建目录 =================
+                // 在「卷根」上先放一个同名的**文件**，于是建同名目录必然失败：这模拟只读卷/无权限，且必须不抛异常、只记日志。
+                // A file with the target name is placed on the volume root first, so creating the directory must fail. That
+                // stands in for a read only or unauthorised volume: it must not throw, only log.
+                string volE = Path.Combine(baseDir, "volE");
+                Directory.CreateDirectory(volE);
+                File.WriteAllText(Path.Combine(volE, PortableIndex.DirName), "not a directory", new UTF8Encoding(false));
+                PortableIndexWriteResult we = PortableIndexWriter.Write(Options(volE));
+                bool createOk = !we.Written && we.Code == "readonly-cannot-create";
+                Console.WriteLine("  pw-cannotcreate -> written=" + we.Written + " code=" + we.Code +
+                                  " detail='" + (we.Detail.Length > 60 ? we.Detail.Substring(0, 60) + "..." : we.Detail) + "'" +
+                                  (createOk ? " OK" : " FAIL"));
+                if (!createOk) wp++;
+
+                // 暂存目录不得残留（原子写的收尾证据）
+                // no staging directory may survive, which is the evidence that the atomic write cleaned up
+                bool noStaging = !Directory.Exists(Path.Combine(volA, PortableIndexWriter.StagingDirName)) &&
+                                 !Directory.Exists(Path.Combine(volE, PortableIndexWriter.StagingDirName)) &&
+                                 !Directory.Exists(Path.Combine(volC, PortableIndexWriter.StagingDirName));
+                Console.WriteLine("  pw-no-staging   -> clean=" + noStaging + (noStaging ? " OK" : " FAIL"));
+                if (!noStaging) wp++;
+
+                try { Directory.Delete(baseDir, true); } catch { }
+
+                if (wp > 0)
+                {
+                    Console.WriteLine("  PORTABLE-WRITE problems=" + wp);
+                    problems += wp;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  PORTABLE-WRITE 段异常 / section failed: " + ex.GetType().Name + ": " + ex.Message);
+                problems++;
+            }
+            finally
+            {
+                PortableIndexWriter.SkipSpaceCheckForTest = false;
+                PortableIndexWriter.FreeSpaceOverrideForTest = -1;
+                PortableIndexWriter.ForcedDriveTypeForTest = null;
+            }
+        }
+
+        // 造一份「本机索引」夹具：清单 + 状态 + 笔记树（对应 <out>\_state 与 <out>\<卷目录>）
+        // builds a local index fixture: inventory, state and the notes tree, matching <out>\_state and <out>\<volume dir>
+        private static void CreateLocalIndexFixture(string outRoot, string volumeId, string volumeTag, int entries, int notes)
+        {
+            string stateDir = Path.Combine(outRoot, "_state");
+            Directory.CreateDirectory(stateDir);
+
+            string inventoryPath = Path.Combine(stateDir, volumeId + ".inventory.jsonl");
+            using (var writer = new InventoryWriter(inventoryPath, false))
+            {
+                for (int i = 0; i < entries; i++)
+                {
+                    writer.WriteLine("{\"p\":\"folder" + i.ToString(CultureInfo.InvariantCulture) + "\\\\file" +
+                                     i.ToString(CultureInfo.InvariantCulture) + ".md\",\"d\":0,\"s\":12," +
+                                     "\"c\":\"2026-01-01 00:00:00\",\"e\":\"md\"}");
+                    writer.CountEntry();
+                }
+            }
+
+            var st = new ScanStateFile();
+            st.VolumeId = volumeId;
+            st.Root = "W:\\";
+            st.ScanState = "complete";
+            st.StartedAt = ScanStateFile.NowUtcIso();
+            st.FinishedAt = st.StartedAt;
+            st.Fingerprint = "fixture";
+            st.Save(Path.Combine(stateDir, volumeId + ".state.json"));
+
+            string notesDir = Path.Combine(outRoot, volumeTag);
+            Directory.CreateDirectory(Path.Combine(notesDir, "folder0"));
+            File.WriteAllText(Path.Combine(notesDir, volumeTag + "_index.md"), "# 索引 / index\n", new UTF8Encoding(false));
+            for (int i = 0; i < notes; i++)
+            {
+                File.WriteAllText(Path.Combine(notesDir, "folder0", "note" + i.ToString(CultureInfo.InvariantCulture) + ".md"),
+                    "# note " + i.ToString(CultureInfo.InvariantCulture) + "\n", new UTF8Encoding(false));
+            }
+        }
+
         // 自检用：在 exe 目录、其上一级与当前目录里找 rules.default.json        // self test helper: look for rules.default.json beside the exe, one level up and in the current directory
         private static string FindRepoRulesFile()
         {
@@ -4206,6 +4596,10 @@ namespace FastDiskInfo
                 }
 
                 if (renderExit != 0) return renderExit;
+                // 渲染成功之后才写盘内索引：笔记是渲染产出的，太早写会拷到上一轮的笔记树
+                // the on-volume index is written only after a successful render, because the notes are a render product and
+                // writing earlier would copy the previous round's notes tree
+                if (renderExit == 0) MaybeWritePortableIndex(drive);
                 return sr.ExitCode;
             }
 
@@ -4587,6 +4981,9 @@ namespace FastDiskInfo
                 // 渲染裁决非 0 时按直枚举分支同一规则返回该退出码
                 // a non-zero render verdict is returned the same way the direct branch returns it
                 if (pagedRenderExit != 0) return pagedRenderExit;
+                // 与直枚举分支同一个时机：渲染成功之后才写盘内索引（笔记来自渲染）
+                // the same moment as the direct branch: the on-volume index is written after a successful render
+                if (complete) MaybeWritePortableIndex(drive);
                 return complete ? 0 : 1;
             }
         }
