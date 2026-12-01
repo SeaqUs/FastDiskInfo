@@ -71,6 +71,38 @@ namespace FastDiskInfo
         // 总开关，由 config.json 的 scanNotify 决定，默认开 / master switch taken from config, on by default
         internal static bool Enabled = true;
 
+        // 输出根：文件信令（NotifyBus）的落点。由 Program.Main 与 Daemon.Run 在解析完路径后设置。
+        // the output root the file signalling (NotifyBus) lives under; set by Program.Main and Daemon.Run once paths are
+        // resolved
+        internal static string OutRoot = string.Empty;
+
+        // 同进程气泡宿主：托盘（TrayContext）起来后注入自己那个 NotifyIcon 的弹泡委托，退出时注入 null。
+        // 注入后**绝不**再 new 第二个 NotifyIcon —— 这正是 2026-12-02 那个「扫描时多冒一个图标」的根因。
+        // the in-process balloon host: TrayContext injects a delegate that uses its own NotifyIcon once the tray is up, and
+        // injects null on exit. While a host is present this code never creates a second NotifyIcon, which is exactly the
+        // root cause of the duplicate icon reported on 2026-12-02.
+        private static Action<string, string, bool> s_balloonHost;
+        internal static void SetBalloonHost(Action<string, string, bool> host)
+        {
+            s_balloonHost = host;
+        }
+        internal static bool HasBalloonHost
+        {
+            get { return s_balloonHost != null; }
+        }
+
+        // ---- 自检计数：三条通道各走没走，必须能被观测（否则「没多图标」只是一句空话）----
+        // ---- self test counters: which of the three channels ran must be observable, otherwise "no extra icon" is just a claim
+        // 走同进程托盘 / went through the in-process tray host
+        internal static int ViaTrayHostCount;
+        // 走跨进程请求文件 / went through the cross process request file
+        internal static int ViaTrayRequestCount;
+        // 建了临时 NotifyIcon（回退路径，只允许在没有托盘时发生）/ a temporary NotifyIcon was created, the fallback only
+        internal static int TemporaryIconCount;
+        // 测试钩子：把「托盘存活」判定强制成 false，用来证明分支确实在起作用（负对照 B）
+        // test hook: forces the "tray alive" verdict to false, which proves the branch really matters (negative control B)
+        internal static bool ForceTrayDeadForTest;
+
         // 开关合并规则（守护与单卷扫描共用）：配置默认开，--no-notify 一律优先。
         // 抽成纯函数是为了让自检能直接验证两条路径（守护 / 单次扫描）的合并结果一致，
         // 而不是各自写一份布尔表达式、漏掉其中一条分支。
@@ -352,30 +384,27 @@ namespace FastDiskInfo
             return sb.ToString();
         }
 
-        // 真正弹气泡：ShowBalloonTip 一次，然后撤掉托盘图标（气泡由系统继续显示约 10 秒）
-        // actually show the balloon once, then remove the tray icon; the balloon itself keeps showing for about 10 seconds
-        internal static bool Show(string title, string text, bool warning)
+        // 回退路径：只在「进程内没有托盘、且另一个进程也没有托盘」时才临时建一个 NotifyIcon 弹泡。
+        // 图标不再借 NoConfig 语义（那是「没有配置」的意思，拿来表示「索引未生成/部分完成」会误导人）：
+        // 这里统一用 Idle 图标，严重程度全部由气泡自身的 ToolTipIcon.Warning/Info 表达。
+        // The fallback: only used when there is no tray in this process and no tray in another process either. The icon no
+        // longer borrows the NoConfig meaning, because that means "nothing configured" and using it for "index not
+        // generated" or "partial" is misleading; the Idle icon is used instead and the severity is carried by the balloon's
+        // own ToolTipIcon.
+        private static bool ShowTemporaryIcon(string title, string text, bool warning)
         {
-            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(text))
-            {
-                Log.Warn("[notify] 空文案，跳过 / empty text, skipped");
-                return false;
-            }
             Icon icon = null;
             NotifyIcon balloon = null;
             try
             {
-                icon = TrayIconLogic.BuildIcon(warning ? TrayIconState.NoConfig : TrayIconState.Idle, 32);
+                icon = TrayIconLogic.BuildIcon(TrayIconState.Idle, 32);
                 balloon = new NotifyIcon();
                 balloon.Icon = icon;
                 balloon.Text = "FastDiskInfo";
                 balloon.Visible = true;
                 balloon.ShowBalloonTip(BalloonMs, title, text, warning ? ToolTipIcon.Warning : ToolTipIcon.Info);
 
-                LastShownTitle = title;
-                LastShownText = text;
-                ShownCount++;
-                Log.Info("[notify] balloon shown: title='" + title + "' text='" + text +
+                Log.Info("[notify] balloon shown (temporary icon, no tray is running): title='" + title + "' text='" + text +
                          "' ms=" + BalloonMs.ToString(CultureInfo.InvariantCulture) +
                          " warning=" + (warning ? "true" : "false"));
 
@@ -408,8 +437,87 @@ namespace FastDiskInfo
             }
         }
 
-        // 投递层：自检时可以拦住，正常运行时就是 Show（真实 ShowBalloonTip）
-        // the delivery layer: interceptable in the self test, and a real ShowBalloonTip call in normal runs
+        // 三选一的投递路径 / the three-way delivery decision
+        //   ① 同进程有托盘 → 用它的 NotifyIcon（0 个新图标）
+        //   ② 另一进程的托盘心跳新鲜 → 写请求文件，由托盘弹（0 个新图标）
+        //   ③ 都没有 → 回退到临时图标（这是唯一允许新建 NotifyIcon 的分支）
+        //   ① a tray in this process: use its NotifyIcon, no new icon at all
+        //   ② a fresh heartbeat from a tray in another process: write a request file and let the tray show it, no new icon
+        //   ③ neither: fall back to a temporary icon, the only branch allowed to create one
+        internal static bool Show(string title, string text, bool warning)
+        {
+            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(text))
+            {
+                Log.Warn("[notify] 空文案，跳过 / empty text, skipped");
+                return false;
+            }
+
+            bool forcedDead = ForceTrayDeadForTest;
+
+            // ① 同进程托盘：直接借它的图标 / the in-process tray: borrow its icon
+            Action<string, string, bool> host = s_balloonHost;
+            if (!forcedDead && host != null)
+            {
+                ViaTrayHostCount++;
+                LastShownTitle = title;
+                LastShownText = text;
+                ShownCount++;
+                Log.Info("[notify] via tray (in-process NotifyIcon): title='" + title + "' warning=" + (warning ? "true" : "false"));
+                try
+                {
+                    host(title, text, warning);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    // 托盘宿主自己出错不能连累扫描：退到请求文件 / 临时图标继续把话说出去
+                    // a broken host must not take the scan down: fall through to the request file or the temporary icon
+                    Log.Warn("[notify] 托盘宿主弹泡失败，改走后续通道 / the tray host failed, falling back: " +
+                             ex.GetType().Name + ": " + ex.Message);
+                }
+            }
+
+            // ② 跨进程托盘：心跳新鲜就写请求 / a tray in another process: write a request when its heartbeat is fresh
+            long ageMs = -1;
+            bool trayAlive = false;
+            if (!forcedDead && !string.IsNullOrEmpty(OutRoot)) trayAlive = NotifyBus.IsTrayAlive(OutRoot, out ageMs);
+            if (trayAlive)
+            {
+                string id = NotifyBus.WriteRequest(OutRoot, title, text, warning);
+                if (id != null)
+                {
+                    ViaTrayRequestCount++;
+                    LastShownTitle = title;
+                    LastShownText = text;
+                    ShownCount++;
+                    Log.Info("[notify] via tray (cross-process request " + id + ", heartbeat age " +
+                             ageMs.ToString(CultureInfo.InvariantCulture) + " ms): title='" + title + "'");
+                    return true;
+                }
+            }
+
+            // ③ 没有托盘：回退到临时图标 / no tray at all: the temporary icon is the fallback
+            TemporaryIconCount++;
+            LastShownTitle = title;
+            LastShownText = text;
+            ShownCount++;
+            if (TrayHealthProbeForTest != null)
+            {
+                // 自检：不真的碰 Shell，只记下「走了回退路径」
+                // self test: never touch the shell, only record that the fallback path was taken
+                Log.Info("[notify] suppressed fallback (self test): title='" + title + "'");
+                return true;
+            }
+            return ShowTemporaryIcon(title, text, warning);
+        }
+
+        // 自检用：非 null 时不真的建 NotifyIcon（CI 上没有桌面），只让计数与日志说明路径
+        // self test only: when not null no NotifyIcon is created at all (CI has no desktop); the counters and the log still
+        // show which path was taken
+        internal static object TrayHealthProbeForTest;
+
+        // 投递层：自检时可以拦住，正常运行时就是走三条通道之一的 Show
+        // the delivery layer: interceptable in the self test, and a real Show through one of the three channels otherwise
         internal static bool Deliver(string title, string text, bool warning)
         {
             DeliverCount++;
@@ -418,6 +526,8 @@ namespace FastDiskInfo
             LastDeliveryWarning = warning;
             if (SuppressDelivery)
             {
+                // 自检的「只到投递层」模式：仍然记录路径计数，但不碰 Shell
+                // the self test's "stop at delivery" mode: still record which path would run, but never touch the shell
                 Log.Info("[notify] suppressed (self test): title='" + title + "' text='" + text + "'");
                 return true;
             }

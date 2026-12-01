@@ -36,8 +36,54 @@ namespace FastDiskInfo
         // the canonical "no interactive desktop" message, shared so the tray and the merged mode cannot drift apart
         internal const string NoDesktopMessage = "需要交互式桌面会话 / an interactive desktop session is required";
 
-        // 在当前线程上直接跑消息循环（供 --all 使用）：主线程必须是 UI 线程，扫描线程是另一个后台线程。
-        // 与 Run 的区别只在「谁来跑消息循环」：Run 另起一个 STA 线程并 join，RunInline 就地跑完（--tray 的行为不变）。
+        // 消费一条待弹的通知请求（静态，便于自检直接驱动）：弹成功一次才删掉，并按 id 去重。
+        // show 返回 false（例如 explorer 正在重启、图标还没注册好）时**保留**请求，下一次轮询再试；
+        // 只有超过 NotifyBus 的过期上限才会被丢弃，避免一次失败就把提示吞掉。
+        // Consumes one pending notification request; it is static so the self test can drive it directly. The request is
+        // deleted only after the balloon was really shown, and duplicates are filtered by id. When show returns false (for
+        // example explorer is restarting and the icon is not registered yet) the request is KEPT for the next tick and only
+        // the age limit in NotifyBus eventually drops it, so a single failure never swallows the notification.
+        internal static bool ConsumePendingNotification(string outRoot, Func<string, string, bool, bool> show, ref string lastId)
+        {
+            if (show == null || string.IsNullOrEmpty(outRoot)) return false;
+            NotifyRequest req = NotifyBus.ReadRequest(outRoot);
+            if (req == null) return false;
+
+            // 过期请求：丢弃，不做任何提示（例如托盘在扫描结束很久之后才起来）
+            // an expired request is dropped silently, for example when the tray only started long after the scan ended
+            if (!NotifyBus.IsRequestFresh(req, DateTime.UtcNow))
+            {
+                NotifyBus.DeleteRequest(outRoot, req.Id);
+                try { Log.Info("[tray] 丢弃过期的通知请求 / dropped an expired notification request: " + req.Id); } catch { }
+                return false;
+            }
+
+            // 同一条请求只弹一次 / one request is shown exactly once
+            if (!string.IsNullOrEmpty(lastId) && string.Equals(lastId, req.Id, StringComparison.Ordinal))
+            {
+                NotifyBus.DeleteRequest(outRoot, req.Id);
+                return false;
+            }
+
+            bool warning = string.Equals(req.Level, "warning", StringComparison.OrdinalIgnoreCase);
+            bool shown;
+            try
+            {
+                shown = show(req.Title, req.Text, warning);
+            }
+            catch (Exception ex)
+            {
+                try { Log.Warn("[tray] 弹泡委托抛异常，请求保留待下次轮询 / the balloon delegate threw, keeping the request: " + ex.Message); } catch { }
+                return false;
+            }
+            if (!shown) return false;   // 没弹成：留着下次再试 / not shown, retry on the next tick
+
+            lastId = req.Id;
+            NotifyBus.DeleteRequest(outRoot, req.Id);
+            return true;
+        }
+
+        // 在当前线程上直接跑消息循环（供 --all 使用）：主线程必须是 UI 线程，扫描线程是另一个后台线程。        // 与 Run 的区别只在「谁来跑消息循环」：Run 另起一个 STA 线程并 join，RunInline 就地跑完（--tray 的行为不变）。
         // Runs the message loop on the calling thread, used by --all: the main thread becomes the UI thread while the scan
         // runs on its own background thread. The only difference from Run is who hosts the loop: Run starts an STA thread
         // and joins it, while RunInline blocks right here. The --tray behaviour is untouched.
@@ -184,6 +230,10 @@ namespace FastDiskInfo
         // 任务栏重建的监听器（explorer 重启后图标要靠它重新插回通知区域）
         // the taskbar rebuild listener, which is what puts the icon back after explorer restarts
         private TaskbarCreatedWatcher _taskbarWatcher;
+        // 已消费的通知请求 id：同一条请求只弹一次 / the id of the last consumed request, so each one is shown once
+        private string _lastNotifyId = string.Empty;
+        // 托盘自己弹过多少次气泡（自检与日志都看它）/ how many balloons this tray has shown, read by the self test and the log
+        internal static int TrayBalloonShownCount;
 
         internal TrayContext(string configPath, string outRoot)
             : this(configPath, outRoot, false)
@@ -214,7 +264,10 @@ namespace FastDiskInfo
 
             _poll = new System.Windows.Forms.Timer();
             _poll.Interval = PollIntervalMs;
-            _poll.Tick += delegate { RefreshState(false); };
+            // 轮询里顺带做两件事：写「托盘存活」心跳、消费扫描侧留下的通知请求（都用托盘自己的图标弹，不建第二个）
+            // the tick does two extra jobs: write the tray liveness heartbeat and consume notification requests left by a
+            // scan, showing them through this very NotifyIcon instead of creating a second one
+            _poll.Tick += delegate { RefreshState(false); PollNotifyBus(); };
             _poll.Start();
 
             // 任务栏重建：explorer.exe 重启（崩溃、更新、注销重登）会把通知区域整体清空，外壳随后广播
@@ -230,6 +283,16 @@ namespace FastDiskInfo
             // the tray is genuinely up: record it in the heartbeat's trayAlive so the guardian script and a human can both
             // tell whether the tray is present
             Heartbeat.TrayAlive = true;
+
+            // 同进程的通知宿主：把「弹气泡」这件事绑到托盘自己的 NotifyIcon 上。
+            // 只要宿主在，ScanNotify 就绝不会再 new 第二个 NotifyIcon（2026-12-02 多出图标的根因）。
+            // the in-process balloon host binds "show a balloon" to this very NotifyIcon. While the host is installed,
+            // ScanNotify never creates a second NotifyIcon, which is the root cause of the duplicate icon seen 2026-12-02.
+            ScanNotify.SetBalloonHost(delegate(string title, string text, bool warning) { ShowBalloon(title, text, warning); });
+
+            // 立刻写一次心跳，别让扫描等满两秒才看见托盘 / write the heartbeat right away so a scan does not have to wait
+            // a full tick before it can see the tray
+            PollNotifyBus();
 
             Log.Info("[tray] 托盘已启动 / tray started: config=" + _configPath +
                      " state=" + _state.ToString() + " tooltip='" + (_icon == null ? string.Empty : _icon.Text) + "'");
@@ -434,6 +497,56 @@ namespace FastDiskInfo
             }
         }
 
+        // ---- 通知总线：心跳 + 消费请求 / the notification bus: heartbeat and request consumption ----
+
+        // 一次轮询里做两件事：写托盘存活心跳、把扫描侧留下的通知请求用本托盘图标弹掉
+        // one tick does two things: write the tray liveness heartbeat and show any notification request a scan left behind,
+        // through this tray's own icon
+        private void PollNotifyBus()
+        {
+            NotifyBus.WriteAlive(_outRoot);
+            try
+            {
+                bool shown = TrayApp.ConsumePendingNotification(_outRoot, ShowBalloon, ref _lastNotifyId);
+                if (shown) Log.Info("[tray] 已消费跨进程通知请求 / consumed a cross process notification request");
+            }
+            catch (Exception ex)
+            {
+                // 消费失败不能让托盘停摆 / a failed consume must never stall the tray
+                try { Log.Warn("[tray] 消费通知请求失败 / cannot consume the notification request: " + ex.GetType().Name + ": " + ex.Message); } catch { }
+            }
+        }
+
+        // 消费一条待弹的通知请求：见 TrayApp.ConsumePendingNotification（静态实现放在外层类，便于自检直接驱动）
+        // consuming a pending request lives in TrayApp.ConsumePendingNotification, a static so the self test can drive it
+
+        // 用托盘自己的图标弹一次气泡（绝不新建 NotifyIcon）/ shows one balloon through this tray's own icon, never a new one
+        // 返回是否真的弹成了：false 时上层会保留请求、下次轮询再试（例如 explorer 正在重启）
+        // Returns whether the balloon really went out; a false keeps the request alive for the next tick, for example while
+        // explorer is restarting.
+        internal bool ShowBalloon(string title, string text, bool warning)
+        {
+            try
+            {
+                if (_icon == null) return false;
+                TrayBalloonShownCount++;
+                _icon.ShowBalloonTip(ScanNotify.BalloonMs, title, text, warning ? ToolTipIcon.Warning : ToolTipIcon.Info);
+                try
+                {
+                    Log.Info("[tray] 气泡 / balloon: title='" + title + "' warning=" + (warning ? "true" : "false") +
+                             " shown=" + TrayBalloonShownCount.ToString(CultureInfo.InvariantCulture));
+                }
+                catch { }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // 弹泡失败只记日志：托盘本体必须活着 / a failed balloon only logs; the tray itself must stay up
+                try { Log.Warn("[tray] 气泡显示失败 / the balloon failed: " + ex.GetType().Name + ": " + ex.Message); } catch { }
+                return false;
+            }
+        }
+
         // 收到 TaskbarCreated 后把图标重新插回通知区域并强制重画
         // after TaskbarCreated the icon is added back to the notification area and forced to redraw
         private void OnTaskbarCreated()
@@ -531,6 +644,11 @@ namespace FastDiskInfo
             // the moment the tray goes away trayAlive must become false, since it is the only signal an outside observer
             // has for "is the tray there"
             Heartbeat.TrayAlive = false;
+            // 同时撤掉同进程宿主并清掉存活心跳：扫描侧据此立刻改走回退路径，不会再往一个死托盘写请求
+            // the in-process host is removed and the liveness heartbeat cleared, so a scan immediately falls back and never
+            // writes a request to a dead tray
+            try { ScanNotify.SetBalloonHost(null); } catch { }
+            try { NotifyBus.ClearAlive(_outRoot); } catch { }
             NotifyIcon icon = _icon;
             _icon = null;
             if (icon == null) return;

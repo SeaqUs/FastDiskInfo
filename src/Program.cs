@@ -232,6 +232,10 @@ namespace FastDiskInfo
 
             // 钉住配置文件路径 / pin the configuration path
             s_options.ConfigPath = cfgPath;
+            // 通知信令（托盘存活心跳 / 通知请求）落在最终确定的输出根下：覆盖之后才算数
+            // the notification signalling (tray heartbeat and request files) lives under the final output root, which is
+            // only known after the overrides have been applied
+            ScanNotify.OutRoot = s_options.OutRoot;
             return cfgPath;
         }
 
@@ -3061,6 +3065,9 @@ namespace FastDiskInfo
             // 盘内索引写侧基础（阶段 3b-1）：写入闭环 + 三道安全闸 + 开关关闭的只读负对照
             // the write side basics (stage 3b-1): the write loop, the three safety gates and the switch-off read only control
             RunPortableWriteSelfTest(ref problems);
+            // 扫描完成通知：不许出现第二个 NotifyIcon（2026-12-02 管理员报的 bug）
+            // scan notification: a second NotifyIcon is never allowed, the bug reported 2026-12-02
+            RunNotifyBusSelfTest(ref problems);
 
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
@@ -4275,6 +4282,202 @@ namespace FastDiskInfo
             {
                 File.WriteAllText(Path.Combine(notesDir, "folder0", "note" + i.ToString(CultureInfo.InvariantCulture) + ".md"),
                     "# note " + i.ToString(CultureInfo.InvariantCulture) + "\n", new UTF8Encoding(false));
+            }
+        }
+
+        // ---- 扫描完成通知：只允许一个 NotifyIcon / self test for "one NotifyIcon only" ----
+        // 2026-12-02 的 bug：扫描结束时 Show() 直接 new 了一个 NotifyIcon，于是托盘之外短暂多一个图标（而且借用了
+        // NoConfig 图标，看起来像「无配置」）。这里把三条通道逐条验：同进程借托盘图标、跨进程写请求文件、都没有时才回退。
+        // The 2026-12-02 bug: Show() created a NotifyIcon on the spot, so a second icon appeared next to the real tray one
+        // (and it borrowed the NoConfig icon, which read as "nothing configured"). Each of the three channels is verified
+        // here: borrow the in-process tray icon, write a cross process request, and only fall back when neither exists.
+        private static void RunNotifyBusSelfTest(ref int problems)
+        {
+            Console.WriteLine();
+            Console.WriteLine("== 扫描完成通知：只允许一个 NotifyIcon / only one NotifyIcon ==");
+            int np = 0;
+            string baseDir = Path.Combine(s_options.OutRoot, "_selftest_notifybus");
+            string savedOutRoot = ScanNotify.OutRoot;
+            bool savedEnabled = ScanNotify.Enabled;
+            bool savedSuppress = ScanNotify.SuppressDelivery;
+            try
+            {
+                if (Directory.Exists(baseDir)) Directory.Delete(baseDir, true);
+                Directory.CreateDirectory(baseDir);
+                ScanNotify.OutRoot = baseDir;
+                ScanNotify.Enabled = true;
+                ScanNotify.SuppressDelivery = false;
+                ScanNotify.SetBalloonHost(null);
+                ScanNotify.ForceTrayDeadForTest = false;
+                // 不真的碰 Shell：自检里绝不创建 NotifyIcon（CI 没有桌面）
+                // never touch the shell: the self test creates no NotifyIcon at all (CI has no desktop)
+                ScanNotify.TrayHealthProbeForTest = new object();
+
+                var outcome = new ScanOutcome();
+                outcome.Drive = "T:";
+                outcome.Label = string.Empty;
+                outcome.State = "complete";
+                outcome.DirectOnce = true;
+                outcome.ElapsedMs = 6000;
+                var batch = new ScanOutcome[] { outcome };
+
+                // ===== 断言 A1：同进程有托盘 → 借它那个 NotifyIcon，临时图标计数不动 =====
+                int hosted = 0;
+                string hostedTitle = string.Empty;
+                ScanNotify.SetBalloonHost(delegate(string t, string x, bool w) { hosted++; hostedTitle = t; });
+                int tempBefore = ScanNotify.TemporaryIconCount;
+                int reqBefore = ScanNotify.ViaTrayRequestCount;
+                int hostBefore = ScanNotify.ViaTrayHostCount;
+                NotifyBus.ClearAlive(baseDir);
+                bool a1delivered = ScanNotify.Notify(batch);
+                bool a1 = a1delivered &&
+                          ScanNotify.ViaTrayHostCount == hostBefore + 1 &&
+                          hosted == 1 &&
+                          hostedTitle.IndexOf("扫描完成", StringComparison.Ordinal) >= 0 &&
+                          ScanNotify.TemporaryIconCount == tempBefore &&
+                          ScanNotify.ViaTrayRequestCount == reqBefore &&
+                          !File.Exists(NotifyBus.RequestPath(baseDir));
+                Console.WriteLine("  nb-host         -> delivered=" + a1delivered + " hostCalls=" + hosted +
+                                  " tempIcons=" + (ScanNotify.TemporaryIconCount - tempBefore) +
+                                  " requests=" + (ScanNotify.ViaTrayRequestCount - reqBefore) +
+                                  " title='" + hostedTitle + "'" + (a1 ? " OK" : " FAIL"));
+                if (!a1) np++;
+                ScanNotify.SetBalloonHost(null);
+
+                // ===== 断言 A2：跨进程托盘心跳新鲜 → 只写请求，不建图标；托盘侧消费一次 =====
+                NotifyBus.WriteAlive(baseDir);
+                tempBefore = ScanNotify.TemporaryIconCount;
+                reqBefore = ScanNotify.ViaTrayRequestCount;
+                bool a2delivered = ScanNotify.Notify(batch);
+                int requestExists = File.Exists(NotifyBus.RequestPath(baseDir)) ? 1 : 0;
+                int tempAfterA2 = ScanNotify.TemporaryIconCount - tempBefore;
+                int reqAfterA2 = ScanNotify.ViaTrayRequestCount - reqBefore;
+                // 模拟托盘轮询消费：用假的「弹泡」委托，断言弹了一次、请求被删、再消费不重复
+                int trayShows = 0;
+                string lastTrayId = string.Empty;
+                bool consumed1 = TrayApp.ConsumePendingNotification(baseDir,
+                    delegate(string t, string x, bool w) { trayShows++; return true; }, ref lastTrayId);
+                bool consumed2 = TrayApp.ConsumePendingNotification(baseDir,
+                    delegate(string t, string x, bool w) { trayShows++; return true; }, ref lastTrayId);
+                bool a2 = a2delivered && reqAfterA2 == 1 && tempAfterA2 == 0 && requestExists == 1 &&
+                          consumed1 && !consumed2 && trayShows == 1 && !File.Exists(NotifyBus.RequestPath(baseDir));
+                Console.WriteLine("  nb-request      -> delivered=" + a2delivered + " requests=" + reqAfterA2 +
+                                  " tempIcons=" + tempAfterA2 + " fileBeforeConsume=" + requestExists +
+                                  " consumed=" + consumed1 + "/" + consumed2 + " trayShows=" + trayShows +
+                                  (a2 ? " OK" : " FAIL"));
+                if (!a2) np++;
+
+                // ===== 断言 B（负对照）：把「托盘存活」判定短路成 false → A2 的结论必须翻转 =====
+                NotifyBus.WriteAlive(baseDir);   // 心跳依旧新鲜 / the heartbeat is still fresh
+                tempBefore = ScanNotify.TemporaryIconCount;
+                reqBefore = ScanNotify.ViaTrayRequestCount;
+                bool bDelivered;
+                int tempAfterB, reqAfterB, requestExistsB;
+                try
+                {
+                    ScanNotify.ForceTrayDeadForTest = true;
+                    bDelivered = ScanNotify.Notify(batch);
+                    tempAfterB = ScanNotify.TemporaryIconCount - tempBefore;
+                    reqAfterB = ScanNotify.ViaTrayRequestCount - reqBefore;
+                    requestExistsB = File.Exists(NotifyBus.RequestPath(baseDir)) ? 1 : 0;
+                }
+                finally
+                {
+                    ScanNotify.ForceTrayDeadForTest = false;
+                }
+                // 短路后：不再写请求、改为走回退（临时图标）——与 A2 完全相反，这就是「分支真的起作用」的证据
+                // with the verdict short circuited: no request is written and the fallback runs instead, the exact opposite
+                // of A2, which is the evidence that the branch really decides
+                bool b = bDelivered && reqAfterB == 0 && tempAfterB == 1 && requestExistsB == 0;
+                Console.WriteLine("  nb-forced-dead  -> delivered=" + bDelivered + " requests=" + reqAfterB +
+                                  " tempIcons=" + tempAfterB + " file=" + requestExistsB + (b ? " OK" : " FAIL"));
+                if (!b) np++;
+                NotifyBus.ClearAlive(baseDir);
+
+                // ===== 断言 C：没有托盘（心跳不存在/过期）→ 回退路径仍能弹，功能不丢 =====
+                tempBefore = ScanNotify.TemporaryIconCount;
+                bool cDelivered = ScanNotify.Notify(batch);
+                int tempAfterC = ScanNotify.TemporaryIconCount - tempBefore;
+                // 过期心跳同样算「没有托盘」/ a stale heartbeat also counts as "no tray"
+                NotifyBus.WriteAliveAt(baseDir, DateTime.UtcNow.AddSeconds(-30));
+                long ageMs;
+                bool staleAlive = NotifyBus.IsTrayAlive(baseDir, out ageMs);
+                tempBefore = ScanNotify.TemporaryIconCount;
+                bool c2Delivered = ScanNotify.Notify(batch);
+                int tempAfterC2 = ScanNotify.TemporaryIconCount - tempBefore;
+                bool c = cDelivered && tempAfterC == 1 && c2Delivered && tempAfterC2 == 1 && !staleAlive;
+                Console.WriteLine("  nb-fallback     -> noHeartbeat: delivered=" + cDelivered + " tempIcons=" + tempAfterC +
+                                  " | staleHeartbeat(30s): alive=" + staleAlive + " delivered=" + c2Delivered +
+                                  " tempIcons=" + tempAfterC2 + (c ? " OK" : " FAIL"));
+                if (!c) np++;
+                NotifyBus.ClearAlive(baseDir);
+
+                // ===== 断言 D：同一批只弹一次（单槽位 + id 去重），过期请求直接丢弃 =====
+                NotifyBus.WriteAlive(baseDir);
+                int reqBeforeD = ScanNotify.ViaTrayRequestCount;
+                ScanNotify.Notify(batch);
+                ScanNotify.Notify(batch);   // 第二批：同名文件被原子替换，仍只有一个槽位
+                int reqAfterD = ScanNotify.ViaTrayRequestCount - reqBeforeD;
+                int slots = File.Exists(NotifyBus.RequestPath(baseDir)) ? 1 : 0;
+                int dShows = 0;
+                string lastDId = string.Empty;
+                bool d1 = TrayApp.ConsumePendingNotification(baseDir,
+                    delegate(string t, string x, bool w) { dShows++; return true; }, ref lastDId);
+                bool d2 = TrayApp.ConsumePendingNotification(baseDir,
+                    delegate(string t, string x, bool w) { dShows++; return true; }, ref lastDId);
+                // 过期请求：写一条 10 分钟前的，托盘必须丢弃而不是补弹
+                // an expired request: one stamped ten minutes ago must be dropped rather than shown late
+                string oldId = NotifyBus.WriteRequest(baseDir, "旧请求 / stale", "text", false);
+                string reqPath = NotifyBus.RequestPath(baseDir);
+                if (oldId != null && File.Exists(reqPath))
+                {
+                    string text = File.ReadAllText(reqPath);
+                    text = text.Replace("createdAt", "createdAt");
+                    // 直接改写成 10 分钟前的时刻 / rewrite it with a timestamp ten minutes in the past
+                    string iso = DateTime.UtcNow.AddMinutes(-10).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+                    var sbOld = new System.Text.StringBuilder();
+                    sbOld.Append("{\n");
+                    sbOld.Append("  \"id\": ").Append(Json.Quote(oldId)).Append(",\n");
+                    sbOld.Append("  \"title\": \"旧请求 / stale\",\n");
+                    sbOld.Append("  \"text\": \"text\",\n");
+                    sbOld.Append("  \"level\": \"info\",\n");
+                    sbOld.Append("  \"createdAt\": ").Append(Json.Quote(iso)).Append("\n");
+                    sbOld.Append("}\n");
+                    File.WriteAllText(reqPath, sbOld.ToString(), new UTF8Encoding(false));
+                }
+                int staleShows = 0;
+                string lastSId = string.Empty;
+                bool staleConsumed = TrayApp.ConsumePendingNotification(baseDir,
+                    delegate(string t, string x, bool w) { staleShows++; return true; }, ref lastSId);
+                bool d = reqAfterD == 2 && slots == 1 && d1 && !d2 && dShows == 1 &&
+                         !staleConsumed && staleShows == 0 && !File.Exists(reqPath);
+                Console.WriteLine("  nb-idempotent   -> requestsWritten=" + reqAfterD + " slots=" + slots +
+                                  " consume1=" + d1 + " consume2=" + d2 + " shows=" + dShows +
+                                  " | stale consumed=" + staleConsumed + " shows=" + staleShows +
+                                  (d ? " OK" : " FAIL"));
+                if (!d) np++;
+
+                try { Directory.Delete(baseDir, true); } catch { }
+
+                if (np > 0)
+                {
+                    Console.WriteLine("  NOTIFY-BUS problems=" + np);
+                    problems += np;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  NOTIFY-BUS 段异常 / section failed: " + ex.GetType().Name + ": " + ex.Message);
+                problems++;
+            }
+            finally
+            {
+                ScanNotify.OutRoot = savedOutRoot;
+                ScanNotify.Enabled = savedEnabled;
+                ScanNotify.SuppressDelivery = savedSuppress;
+                ScanNotify.SetBalloonHost(null);
+                ScanNotify.ForceTrayDeadForTest = false;
+                ScanNotify.TrayHealthProbeForTest = null;
             }
         }
 

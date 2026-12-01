@@ -133,6 +133,10 @@ namespace FastDiskInfo
         internal static int Run(DaemonOptions opt)
         {
             s_opt = opt;
+            // 通知信令的落点：守护自己可能带 --out，覆盖配置里解析出来的值
+            // where the notification signalling goes: the daemon may carry its own --out, overriding whatever the
+            // configuration resolved to
+            ScanNotify.OutRoot = opt.OutRoot;
             // 常驻盘配置：首次运行（文件不存在）在非交互环境写空配置；交互环境只提示
             // persistent volume configuration: a first run writes an empty file when non-interactive and only prints a
             // hint when interactive
