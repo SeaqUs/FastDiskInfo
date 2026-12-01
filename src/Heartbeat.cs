@@ -28,6 +28,18 @@ namespace FastDiskInfo
 
     internal static class Heartbeat
     {
+        // 托盘是否活着：由托盘侧直接置位，心跳写入时原样读出。
+        // 为什么不放进 HeartbeatState：状态对象归守护主循环独占（单线程），而托盘跑在另一个线程上，
+        // 让两边同时改一个结构体会引入竞态；这里用一个 volatile 布尔，读写都是原子的。
+        // Whether the tray is alive: the tray side sets it and the heartbeat writer reads it verbatim.
+        // Why not a field of HeartbeatState: that object belongs to the daemon loop alone (single threaded) while the
+        // tray lives on another thread, and letting both mutate one structure invites a race. A volatile bool keeps both
+        // the read and the write atomic.
+        // 语义 / semantics: true 表示本进程内托盘已成功初始化；false 表示没起托盘、或托盘已退出、或初始化失败降级。
+        // true means the tray was initialised successfully inside this process; false means it was never started, has
+        // already exited, or was degraded after a failed initialisation.
+        internal static volatile bool TrayAlive;
+
         // 写心跳（原子替换，避免读到半个文件）/ write the heartbeat atomically so readers never see a half file
         internal static void Write(string stateDir, HeartbeatState s)
         {
@@ -44,6 +56,10 @@ namespace FastDiskInfo
                 sb.Append("  \"startedAt\": ").Append(Json.Quote(s.StartedUtc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture))).Append(",\n");
                 sb.Append("  \"uptimeSeconds\": ").Append(((int)(DateTime.UtcNow - s.StartedUtc).TotalSeconds).ToString(CultureInfo.InvariantCulture)).Append(",\n");
                 sb.Append("  \"watchMode\": ").Append(Json.Quote(s.WatchMode)).Append(",\n");
+                // 托盘是否在同一进程里活着：守护脚本与人据此判断「一体化模式是否真的起了托盘」
+                // whether the tray is alive inside the same process, so the guardian script and a human can both tell
+                // whether the merged mode really did bring the tray up
+                sb.Append("  \"trayAlive\": ").Append(TrayAlive ? "true" : "false").Append(",\n");
                 sb.Append("  \"drivesManaged\": ").Append(s.DrivesManaged.ToString(CultureInfo.InvariantCulture)).Append(",\n");
                 sb.Append("  \"pendingScans\": ").Append(s.PendingScans.ToString(CultureInfo.InvariantCulture)).Append(",\n");
                 sb.Append("  \"lastEventAt\": ").Append(Json.Quote(s.LastEventAt)).Append(",\n");

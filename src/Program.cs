@@ -19,6 +19,12 @@ namespace FastDiskInfo
 
         private static Options s_options;
 
+        // STAThread 只为 --all 服务：一体化模式要求 WinForms 消息循环跑在**主线程**上（扫描在另一个后台线程），
+        // 而 WinForms 要求 UI 线程是 STA。其余模式行为不变（--tray 仍旧自己起一个 STA 线程再 join）。
+        // STAThread exists for --all: the merged mode wants the WinForms message loop on the main thread (with the scan on
+        // a separate background thread) and WinForms requires an STA UI thread. Every other mode is unaffected; --tray
+        // still starts its own STA thread and joins it.
+        [STAThread]
         private static int Main(string[] args)
         {
             // 抑制 WER 弹窗，异常时进程不会挂住 / suppress the WER dialog so the process never hangs on an exception
@@ -72,6 +78,11 @@ namespace FastDiskInfo
                         return RunOnceScan();
                     case RunMode.Daemon:
                         return RunDaemon();
+                    case RunMode.All:
+                        // 单进程一体化（阶段 2 骨架）：守护扫描 + 托盘在同一个进程里，托盘失败只降级不连坐
+                        // single process merge (stage 2 skeleton): the scan and the tray share one process and a failed
+                        // tray degrades instead of taking the scanner down
+                        return RunAll();
                     case RunMode.Render:
                         return RunRender();
                     case RunMode.PrintConfig:
@@ -3034,14 +3045,341 @@ namespace FastDiskInfo
 
             }
 
+            // ---- 一体化模式（--all）的三条断言 / the three assertions of the merged mode ----
+            // 放在大 try 之外：前面的用例无论成败都要跑到这里，否则「一体化」这一组永远不会变红
+            // placed outside the big try so this group always runs; otherwise a failure earlier would silently skip the
+            // whole merged-mode group instead of turning it red
+            RunAllModeSelfTest(ref problems);
+
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
             return problems == 0 ? 0 : 1;
         }
 
-        // 自检用：在 exe 目录、其上一级与当前目录里找 rules.default.json
-        // self test helper: look for rules.default.json beside the exe, one level up and in the current directory
+        // ---- 一体化模式（--all）自检 / self test for the merged mode ----
+        // 设计取向：三条断言全部用**真实子进程**验证，而不是只断言某个 if 分支存在。
+        // 因为「托盘失败不许连坐」「扫描不许跑在 UI 线程上」这两条，本质是**跨线程/跨进程的运行时行为**，
+        // 源码里有没有 try/catch 证明不了它真的生效：只有把进程拉起来、读心跳、看进程是否还活着，才算验过。
+        // Design: all three assertions are verified against a real child process instead of asserting that some if branch
+        // exists. "A failed tray must not take the scanner down" and "the scan must not run on the UI thread" are runtime
+        // behaviours across threads and processes, and the mere presence of a try/catch in the source proves nothing: only
+        // starting the process, reading its heartbeat and watching it stay alive actually tests them.
+        private static void RunAllModeSelfTest(ref int problems)
+        {
+            Console.WriteLine();
+            Console.WriteLine("== --all 单进程一体化 / single process merge ==");
+            int allProblems = 0;
+
+            // ---- 断言 0：配置项 tray.enabled 的纯逻辑（缺省 true / 设值 / 写坏回退 / 往返一致）----
+            // ---- assertion 0: the pure logic of tray.enabled (default on, explicit value, broken value, round trip) ----
+            var acfgOld = ConfigStore.Parse("{ \"version\": 1, \"persistentVolumes\": [] }");
+            bool acfgOldOk = acfgOld != null && acfgOld.TrayEnabled;
+            Console.WriteLine("  cfg-no-tray-key -> TrayEnabled=" + (acfgOld == null ? "parse-null" : acfgOld.TrayEnabled.ToString()) +
+                              (acfgOldOk ? " OK" : " FAIL"));
+            if (!acfgOldOk) allProblems++;
+
+            var acfgOff = ConfigStore.Parse("{ \"version\": 1, \"scanNotify\": true, \"tray\": { \"enabled\": false }, \"persistentVolumes\": [] }");
+            bool acfgOffOk = acfgOff != null && !acfgOff.TrayEnabled;
+            Console.WriteLine("  cfg-tray-false  -> TrayEnabled=" + (acfgOff == null ? "parse-null" : acfgOff.TrayEnabled.ToString()) +
+                              (acfgOffOk ? " OK" : " FAIL"));
+            if (!acfgOffOk) allProblems++;
+
+            // 写坏的值必须回退到默认「开」：把 tray.enabled 误读成 false 会让托盘「莫名其妙消失」，这比不生效更糟
+            // a broken value must fall back to on: misreading tray.enabled as false makes the tray vanish for no reason,
+            // which is worse than the key having no effect
+            var acfgBroken = ConfigStore.Parse("{ \"version\": 1, \"tray\": { \"enabled\": maybe }, \"persistentVolumes\": [] }");
+            bool acfgBrokenOk = acfgBroken != null && acfgBroken.TrayEnabled;
+            Console.WriteLine("  cfg-tray-broken -> TrayEnabled=" + (acfgBroken == null ? "parse-null" : acfgBroken.TrayEnabled.ToString()) +
+                              (acfgBrokenOk ? " OK" : " FAIL"));
+            if (!acfgBrokenOk) allProblems++;
+
+            var acfgRound = new VolumeConfig();
+            acfgRound.TrayEnabled = false;
+            string acfgText = ConfigStore.Serialize(acfgRound);
+            var acfgBack = ConfigStore.Parse(acfgText);
+            bool acfgRoundOk = acfgBack != null && !acfgBack.TrayEnabled &&
+                               acfgText.IndexOf("\"tray\"", StringComparison.Ordinal) >= 0 &&
+                               acfgText.IndexOf("\"enabled\": false", StringComparison.Ordinal) >= 0;
+            Console.WriteLine("  cfg-roundtrip   -> serialized has tray node=" +
+                              (acfgText.IndexOf("\"tray\"", StringComparison.Ordinal) >= 0).ToString() +
+                              " parsed=" + (acfgBack == null ? "null" : acfgBack.TrayEnabled.ToString()) +
+                              (acfgRoundOk ? " OK" : " FAIL"));
+            if (!acfgRoundOk) allProblems++;
+
+            // ---- 断言 1（负对照）：注入托盘初始化失败 → 进程继续跑、心跳持续更新、trayAlive=false ----
+            // ---- assertion 1 (negative control): an injected tray failure must leave the process running, the heartbeat
+            // advancing and trayAlive=false ----
+            string allRoot = Path.Combine(s_options.OutRoot, "_selftest_all");
+            AllChildRun allFail = RunAllChild(Path.Combine(allRoot, "trayfail"),
+                "--tray-init-fail --ui-block-ms 0", 9000, false);
+            bool allFailOk = allFail.Launched && allFail.Failure == null &&
+                             allFail.StillRunning &&                     // 进程没退出（不连坐）
+                             allFail.HeartbeatBeats >= 2 &&              // 心跳在推进（扫描在跑）
+                             string.Equals(allFail.LastTrayAlive, "false", StringComparison.OrdinalIgnoreCase);
+            Console.WriteLine("  all-tray-fail   -> launched=" + allFail.Launched +
+                              " alive=" + allFail.StillRunning +
+                              " beats=" + allFail.HeartbeatBeats.ToString(CultureInfo.InvariantCulture) +
+                              " first='" + (allFail.FirstHeartbeatAt ?? "-") + "'" +
+                              " last='" + (allFail.LastHeartbeatAt ?? "-") + "'" +
+                              " trayAlive=" + (allFail.LastTrayAlive ?? "-") +
+                              (allFail.Failure == null ? string.Empty : " err=" + allFail.Failure) +
+                              (allFailOk ? " OK" : " FAIL"));
+            if (!allFailOk) allProblems++;
+
+            // ---- 断言 1（正对照）：去掉注入 → trayAlive=true（有交互式桌面时）/ 无桌面时按降级判定 ----
+            // ---- assertion 1 (positive control): without the injection trayAlive must be true (given an interactive
+            // desktop); without a desktop the degradation contract applies instead ----
+            bool allDesktop = TrayApp.HasDesktop();
+            AllChildRun allOkRun = RunAllChild(Path.Combine(allRoot, "trayok"), "--ui-block-ms 0", 9000, false);
+            string expectAlive = allDesktop ? "true" : "false";
+            bool allOkRunOk = allOkRun.Launched && allOkRun.Failure == null &&
+                              allOkRun.StillRunning &&
+                              allOkRun.HeartbeatBeats >= 2 &&
+                              string.Equals(allOkRun.LastTrayAlive, expectAlive, StringComparison.OrdinalIgnoreCase);
+            Console.WriteLine("  all-tray-ok     -> desktop=" + allDesktop + " expect trayAlive=" + expectAlive +
+                              " got=" + (allOkRun.LastTrayAlive ?? "-") +
+                              " alive=" + allOkRun.StillRunning +
+                              " beats=" + allOkRun.HeartbeatBeats.ToString(CultureInfo.InvariantCulture) +
+                              (allOkRun.Failure == null ? string.Empty : " err=" + allOkRun.Failure) +
+                              (allOkRunOk ? " OK" : " FAIL"));
+            if (!allOkRunOk) allProblems++;
+
+            // ---- 断言 2：UI 线程被阻塞时，后台扫描/心跳必须继续推进 ----
+            // ---- assertion 2: while the UI thread is blocked the background scan and heartbeat must keep running ----
+            // 判据（两条都要）：① 阻塞窗口内观察到的不同心跳时间戳 >= 2；② 阻塞标记里 finishedAt-startedAt ≈ 注入时长，
+            // 证明 UI 线程真的被卡住了（否则「心跳在推进」可能只是因为压根没卡）。
+            // Two criteria, both required: the blocked window contains at least two distinct heartbeat timestamps, and the
+            // marker's finishedAt minus startedAt matches the injected duration, proving the UI thread really was stuck
+            // (otherwise an advancing heartbeat could simply mean nothing was blocked at all).
+            AllChildRun allBlock = RunAllChild(Path.Combine(allRoot, "uiblock"), "--ui-block-ms 5000", 14000, true);
+            bool allBlockOk = allBlock.Launched && allBlock.Failure == null &&
+                              allBlock.StillRunning &&
+                              (allBlock.UiBlockObserved
+                                   ? (allBlock.BeatsDuringUiBlock >= 2 && allBlock.UiBlockMeasuredMs >= 4000)
+                                   : !allDesktop);   // 无桌面时 UI 线程不存在，按降级口径放行
+            Console.WriteLine("  all-ui-block    -> blockSeen=" + allBlock.UiBlockObserved +
+                              " measuredMs=" + allBlock.UiBlockMeasuredMs.ToString(CultureInfo.InvariantCulture) +
+                              " beatsDuringBlock=" + allBlock.BeatsDuringUiBlock.ToString(CultureInfo.InvariantCulture) +
+                              " totalBeats=" + allBlock.HeartbeatBeats.ToString(CultureInfo.InvariantCulture) +
+                              " trayAlive=" + (allBlock.LastTrayAlive ?? "-") +
+                              (allDesktop ? string.Empty : " (no desktop: degradation path)") +
+                              (allBlock.Failure == null ? string.Empty : " err=" + allBlock.Failure) +
+                              (allBlockOk ? " OK" : " FAIL"));
+            if (!allBlockOk) allProblems++;
+
+            // ---- 断言 3：--daemon / --tray 的既有断言全部保持通过（回归）----
+            // ---- assertion 3: the existing --daemon and --tray assertions all still pass (regression) ----
+            // 做法：这两条模式的既有断言就在本函数之前的那一组用例里（trayProblems / dmProblems / iconProblems），
+            // 它们已经计入 problems。这里显式复核一次「--daemon / --tray 的模式判定没有因为 --all 而走偏」，
+            // 避免将来有人把 --all 的加入写成「顺手改了 ResolveDefaultMode」。
+            // Approach: the existing assertions for those two modes live in the groups above (trayProblems, dmProblems and
+            // iconProblems) and already feed problems. This adds an explicit re-check that the mode decision for --daemon
+            // and --tray did not drift because --all was added, so nobody can land --all by quietly editing
+            // ResolveDefaultMode.
+            bool allModeDaemon = ArgParser.Parse(new string[] { "--daemon" }).Mode == RunMode.Daemon;
+            bool allModeTray = ArgParser.Parse(new string[] { "--tray" }).Mode == RunMode.Tray;
+            bool allModeAll = ArgParser.Parse(new string[] { "--all" }).Mode == RunMode.All;
+            bool allModeNone = ArgParser.Parse(new string[0]).Mode == RunMode.TrayWithSettings;
+            bool allModeHooks = ArgParser.Parse(new string[] { "--all", "--tray-init-fail", "--ui-block-ms", "1234" }).UiBlockMs == 1234 &&
+                                ArgParser.Parse(new string[] { "--all", "--tray-init-fail" }).TrayInitFail &&
+                                !ArgParser.Parse(new string[] { "--all" }).TrayInitFail;
+            bool allModeOk = allModeDaemon && allModeTray && allModeAll && allModeNone && allModeHooks;
+            Console.WriteLine("  all-modes       -> daemon=" + allModeDaemon + " tray=" + allModeTray + " all=" + allModeAll +
+                              " none=TrayWithSettings(" + allModeNone + ") hooks=" + allModeHooks +
+                              (allModeOk ? " OK" : " FAIL"));
+            if (!allModeOk) allProblems++;
+
+            if (allProblems > 0)
+            {
+                Console.WriteLine("  ALL-IN-ONE problems=" + allProblems);
+                problems += allProblems;
+            }
+        }
+
+        // 一体化自检用的子进程运行结果 / the child process run result used by the merged mode self test
+        private sealed class AllChildRun
+        {
+            internal bool Launched;
+            internal string Failure;
+            internal bool StillRunning;
+            internal int HeartbeatBeats;
+            internal string FirstHeartbeatAt;
+            internal string LastHeartbeatAt;
+            internal string LastTrayAlive;
+            internal int BeatsDuringUiBlock;
+            internal bool UiBlockObserved;
+            internal long UiBlockMeasuredMs;
+        }
+
+        // 起一个 --all 子进程，采样它的心跳与 UI 阻塞标记，然后杀掉它。
+        // 采样全部用「读文件」而不是「读管道」：沙箱下管道捕获会 Access denied，而且读文件更贴近守护脚本的真实判活方式。
+        // Starts an --all child, samples its heartbeat and the UI block marker, then kills it. Everything is sampled by
+        // reading files rather than pipes: pipe capture is denied under this sandbox, and reading files is closer to how
+        // the guardian script really judges liveness.
+        private static AllChildRun RunAllChild(string outRoot, string extraArgs, int windowMs, bool watchUiBlock)
+        {
+            var run = new AllChildRun();
+            Process child = null;
+            try
+            {
+                if (Directory.Exists(outRoot))
+                {
+                    try { Directory.Delete(outRoot, true); } catch { }
+                }
+                Directory.CreateDirectory(outRoot);
+
+                string exe = CurrentExePath();
+                if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
+                {
+                    run.Failure = "exe not found";
+                    return run;
+                }
+
+                string args = "--all --out \"" + outRoot + "\" --no-notify --no-wmi --no-startup-scan" +
+                              " --poll-secs 1 --heartbeat-secs 1";
+                if (!string.IsNullOrEmpty(extraArgs)) args = args + " " + extraArgs;
+
+                var psi = new ProcessStartInfo(exe, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WorkingDirectory = Path.GetDirectoryName(exe);
+                child = Process.Start(psi);
+                if (child == null)
+                {
+                    run.Failure = "cannot start the child";
+                    return run;
+                }
+                run.Launched = true;
+
+                string heartbeatPath = Path.Combine(outRoot, "_state", "fastdiskinfo-heartbeat.json");
+                string markerPath = Path.Combine(outRoot, "_state", AllInOne.UiBlockMarkerName);
+                var seen = new List<string>();
+                var seenDuringBlock = new List<string>();
+                DateTime deadline = DateTime.UtcNow.AddMilliseconds(windowMs);
+                bool blockOpen = false;
+
+                while (DateTime.UtcNow < deadline)
+                {
+                    System.Threading.Thread.Sleep(250);
+
+                    string at = ReadJsonStringField(heartbeatPath, "at");
+                    if (!string.IsNullOrEmpty(at))
+                    {
+                        if (seen.Count == 0 || seen[seen.Count - 1] != at) seen.Add(at);
+                        if (blockOpen && (seenDuringBlock.Count == 0 || seenDuringBlock[seenDuringBlock.Count - 1] != at))
+                        {
+                            seenDuringBlock.Add(at);
+                        }
+                    }
+                    string trayAlive = ReadJsonStringField(heartbeatPath, "trayAlive");
+                    if (!string.IsNullOrEmpty(trayAlive)) run.LastTrayAlive = trayAlive;
+
+                    if (watchUiBlock)
+                    {
+                        string finished = ReadJsonStringField(markerPath, "finishedAt");
+                        string started = ReadJsonStringField(markerPath, "startedAt");
+                        if (!string.IsNullOrEmpty(started))
+                        {
+                            bool hasFinished = !string.IsNullOrEmpty(finished);
+                            if (!hasFinished)
+                            {
+                                // 阻塞中：从这一刻起统计心跳 / the block is running, count heartbeats from here on
+                                run.UiBlockObserved = true;
+                                blockOpen = true;
+                            }
+                            else if (blockOpen)
+                            {
+                                blockOpen = false;
+                                DateTime s0, s1;
+                                if (TryParseIsoUtc(started, out s0) && TryParseIsoUtc(finished, out s1))
+                                {
+                                    run.UiBlockMeasuredMs = (long)(s1 - s0).TotalMilliseconds;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                run.HeartbeatBeats = seen.Count;
+                if (seen.Count > 0)
+                {
+                    run.FirstHeartbeatAt = seen[0];
+                    run.LastHeartbeatAt = seen[seen.Count - 1];
+                }
+                run.BeatsDuringUiBlock = seenDuringBlock.Count;
+
+                try { run.StillRunning = !child.HasExited; }
+                catch { run.StillRunning = false; }
+                return run;
+            }
+            catch (Exception ex)
+            {
+                run.Failure = ex.GetType().Name + ": " + ex.Message;
+                return run;
+            }
+            finally
+            {
+                if (child != null)
+                {
+                    try { if (!child.HasExited) child.Kill(); } catch { }
+                    try { child.WaitForExit(5000); } catch { }
+                    try { child.Dispose(); } catch { }
+                }
+            }
+        }
+
+        // 读一个 JSON 里的字符串或字面量字段（只用于自检读心跳/标记，不追求通用）
+        // reads a string or literal field out of a JSON document; only used by the self test to read the heartbeat and the
+        // marker, so it is deliberately not a general purpose parser
+        private static string ReadJsonStringField(string path, string field)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                string text;
+                // FileShare.ReadWrite：心跳是「写临时文件再替换」，读的一方不能独占
+                // FileShare.ReadWrite because the heartbeat is written as a temporary file that is then replaced; a reader
+                // must never take an exclusive lock
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var reader = new StreamReader(fs, new UTF8Encoding(false)))
+                {
+                    text = reader.ReadToEnd();
+                }
+                if (string.IsNullOrEmpty(text)) return null;
+                int pos = text.IndexOf("\"" + field + "\"", StringComparison.Ordinal);
+                if (pos < 0) return null;
+                int colon = text.IndexOf(':', pos);
+                if (colon < 0) return null;
+                int p = colon + 1;
+                while (p < text.Length && char.IsWhiteSpace(text[p])) p++;
+                if (p >= text.Length) return null;
+                if (text[p] == '"')
+                {
+                    int end = text.IndexOf('"', p + 1);
+                    if (end < 0) return null;
+                    return text.Substring(p + 1, end - p - 1);
+                }
+                int q = p;
+                while (q < text.Length && !char.IsWhiteSpace(text[q]) && text[q] != ',' && text[q] != '}') q++;
+                return text.Substring(p, q - p);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // 解析心跳里的 ISO-8601 UTC 时间 / parse the ISO-8601 UTC timestamp used in the heartbeat
+        private static bool TryParseIsoUtc(string text, out DateTime value)
+        {
+            value = DateTime.MinValue;
+            if (string.IsNullOrEmpty(text)) return false;
+            return DateTime.TryParse(text, CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out value);
+        }
+
+        // 自检用：在 exe 目录、其上一级与当前目录里找 rules.default.json        // self test helper: look for rules.default.json beside the exe, one level up and in the current directory
         private static string FindRepoRulesFile()
         {
             var candidates = new List<string>();
@@ -3892,6 +4230,16 @@ namespace FastDiskInfo
             // state directory and the --out handed to every child process
             ApplyConfigOverrides();
             InitLogging();
+            return Daemon.Run(BuildDaemonOptions());
+        }
+
+        // 把命令行翻成守护参数：--daemon 与 --all 共用同一条翻译，避免两个入口对同一开关出现两种解释。
+        // 调用前必须已经执行过 ApplyConfigOverrides 与 InitLogging（输出根与层数的最终值在那一步定下）。
+        // Turns the command line into daemon options. --daemon and --all share this single translation so the same switch
+        // can never mean two different things. ApplyConfigOverrides and InitLogging must already have run, because the
+        // final output root and note depth are decided there.
+        private static DaemonOptions BuildDaemonOptions()
+        {
             var opt = new DaemonOptions();
             opt.OutRoot = s_options.OutRoot;
             opt.RulesPath = s_options.RulesPath;
@@ -3928,7 +4276,49 @@ namespace FastDiskInfo
             // pass the depth down to the child: rendering happens inside the child process, so without this the daemon
             // would honour the value while the actual rendering kept using the default of five
             opt.IndexDepth = s_options.IndexDepth;
-            return Daemon.Run(opt);
+            return opt;
+        }
+
+        // ---- --all（单进程一体化，阶段 2 骨架）/ single process merge, stage 2 skeleton ----
+        // 职责边界：这里只做三件事——把配置读出来（tray.enabled）、把守护参数翻译好、把控制权交给 AllInOne。
+        // 真正的「后台线程跑扫描 + 主线程跑消息循环 + 托盘失败降级」全部在 AllInOne 里，便于单点阅读与回退。
+        // Scope: this method does three things only. It reads the configuration (tray.enabled), translates the daemon
+        // options and hands control to AllInOne. The real work (scan on a background thread, message loop on the main
+        // thread, tray failure degradation) lives in AllInOne so the whole arrangement can be read and reverted in one place.
+        private static int RunAll()
+        {
+            string cfgPath = ApplyConfigOverrides();
+            InitLogging();
+
+            VolumeConfig cfg = null;
+            try { cfg = ConfigStore.Load(cfgPath); }
+            catch (Exception ex)
+            {
+                Log.Warn("[all] 读取配置失败，按默认处理（tray.enabled=true）/ cannot read the configuration, using the " +
+                         "default of tray.enabled=true: " + ex.GetType().Name + ": " + ex.Message);
+            }
+            // 缺配置（首次运行）时按默认「开」：与「旧配置没有 tray 节点」保持同一个口径
+            // a missing configuration (first run) keeps the default of on, the same rule as "an old configuration without
+            // a tray node"
+            bool trayEnabled = cfg == null ? true : cfg.TrayEnabled;
+
+            var aio = new AllInOneOptions();
+            aio.OutRoot = s_options.OutRoot;
+            aio.ConfigPath = cfgPath;
+            aio.TrayEnabledByConfig = trayEnabled;
+            aio.TrayInitFail = s_options.TrayInitFail;
+            aio.UiBlockMs = s_options.UiBlockMs;
+
+            Log.Info("[all] 一体化启动 / merged start: tray.enabled=" + (trayEnabled ? "true" : "false") +
+                     " trayInitFail=" + (s_options.TrayInitFail ? "true" : "false") +
+                     " uiBlockMs=" + s_options.UiBlockMs.ToString(CultureInfo.InvariantCulture) +
+                     " out='" + s_options.OutRoot + "'");
+            if (!TrayApp.HasDesktop())
+            {
+                Log.Info("[all] 当前进程没有交互式桌面，托盘会降级为 headless（扫描照跑）/ this process has no interactive " +
+                         "desktop, so the tray degrades to headless while the scan keeps running");
+            }
+            return AllInOne.Run(BuildDaemonOptions(), aio);
         }
 
         // ---- --export-tray-icons（导出三态图标预览，内部诊断用）/ export the three-state icon previews, internal only ----
@@ -4199,5 +4589,10 @@ namespace FastDiskInfo
     {
         [System.Runtime.InteropServices.DllImport("kernel32.dll")]
         internal static extern uint SetErrorMode(uint uMode);
+
+        // 注册一个系统广播消息号（托盘用它认领 TaskbarCreated）
+        // registers a system broadcast message id, which is how the tray claims TaskbarCreated
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        internal static extern int RegisterWindowMessage(string lpString);
     }
 }

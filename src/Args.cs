@@ -39,7 +39,13 @@ namespace FastDiskInfo
         // --export-icons: a development only switch that exports the three states at six sizes as PNG files and
         // additionally produces the multi size ICO the exe uses. It is deliberately absent from --help, because end users
         // never need it; its purpose is to give the checked in assets\fastdiskinfo.ico a reproducible origin.
-        ExportIcons = 15
+        ExportIcons = 15,
+        // --all：单进程一体化（阶段 2 骨架）。一个进程内扫描/心跳跑在后台线程、WinForms 消息循环跑在主线程，
+        // 托盘初始化失败时只降级为 headless 守护，绝不连坐退出。
+        // --all: single process merge (stage 2 skeleton). Inside one process the scan/heartbeat loop runs on a
+        // background thread while the WinForms message loop owns the main thread, and a failed tray initialisation only
+        // degrades to the headless daemon instead of taking the scanner down with it.
+        All = 16
     }
 
     internal sealed class Options
@@ -167,6 +173,17 @@ namespace FastDiskInfo
         // the target directory of --export-icons, a development only switch that is absent from the help text; both the
         // exported PNG files and fastdiskinfo.ico end up in it
         internal string ExportIconsDir = null;
+
+        // 测试钩子：强制一体化模式下的托盘初始化抛异常（默认关闭）。只用于自检验证「托盘失败必须降级、
+        // 扫描不许连坐」，正式使用绝不打开；它不写进 --help。
+        // test hook: force the tray initialisation of the merged mode to throw (off by default). It exists only so the
+        // self test can prove that a failed tray degrades instead of taking the scanner down; it is absent from --help.
+        internal bool TrayInitFail = false;
+
+        // 测试钩子：让 UI 线程阻塞若干毫秒（默认 0 = 不阻塞）。用于自检验证「UI 线程被卡住时后台扫描与心跳仍在推进」。
+        // test hook: block the UI thread for a number of milliseconds (0 means never). It exists so the self test can
+        // prove the background scan and heartbeat keep running while the UI thread is stuck.
+        internal int UiBlockMs = 0;
     }
 
     internal static class ArgParser
@@ -192,6 +209,11 @@ namespace FastDiskInfo
             sb.AppendLine("                                          system tray: pick the persistent volumes, show the configuration, exit");
             sb.AppendLine("                                          （只起托盘不弹窗口；无参数才是托盘 + 设置窗口）");
             sb.AppendLine("                                          (tray only, no window; no arguments means tray plus the settings window)");
+            sb.AppendLine("  FastDiskInfo.exe --all                  一体化：单进程内同时跑守护扫描与托盘（等价 --daemon --tray）");
+            sb.AppendLine("                                          merged: one process runs the resident scan and the tray together");
+            sb.AppendLine("                                          （扫描跑在后台线程；托盘初始化失败或无交互桌面时只降级为 headless，进程不退出）");
+            sb.AppendLine("                                          (the scan runs on a background thread; a failed tray or the absence of an");
+            sb.AppendLine("                                          interactive desktop degrades to headless instead of exiting)");
             sb.AppendLine();
             sb.AppendLine("通用参数 / common options:");
             sb.AppendLine("  --out <目录>        输出根目录，默认 C:\\FastDiskInfo");
@@ -301,6 +323,35 @@ namespace FastDiskInfo
                 if (string.Equals(key, "--tray", StringComparison.OrdinalIgnoreCase))
                 {
                     o.Mode = RunMode.Tray;
+                    continue;
+                }
+                if (string.Equals(key, "--all", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 单进程一体化：守护扫描 + 托盘在同一个进程里跑，托盘失败只降级不连坐
+                    // single process merge: the resident scan and the tray live in one process, and a failed tray only
+                    // degrades instead of taking the scanner down with it
+                    o.Mode = RunMode.All;
+                    continue;
+                }
+                if (string.Equals(key, "--tray-init-fail", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 测试钩子：强制托盘初始化失败，用于验证「降级而不是连坐」/ test hook: force the tray init to fail
+                    o.TrayInitFail = true;
+                    continue;
+                }
+                if (string.Equals(key, "--ui-block-ms", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 测试钩子：让 UI 线程阻塞若干毫秒，验证后台扫描/心跳与 UI 线程互相独立
+                    // test hook: block the UI thread so the self test can prove the background loop is independent of it
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--ui-block-ms 需要毫秒整数 / requires a millisecond value"; return o; }
+                    int ms;
+                    if (!int.TryParse(v, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out ms) || ms < 0 || ms > 600000)
+                    {
+                        o.ParseError = "--ui-block-ms 需要 0..600000 的整数";
+                        return o;
+                    }
+                    o.UiBlockMs = ms;
                     continue;
                 }
                 if (string.Equals(key, "--install-autostart", StringComparison.OrdinalIgnoreCase))

@@ -32,6 +32,29 @@ namespace FastDiskInfo
         // 无交互式桌面会话时的退出码 / the exit code used when there is no interactive desktop session
         internal const int ExitNoDesktop = 64;
 
+        // 无交互式桌面的标准提示：托盘与一体化模式共用同一条文案，避免两处写法漂移
+        // the canonical "no interactive desktop" message, shared so the tray and the merged mode cannot drift apart
+        internal const string NoDesktopMessage = "需要交互式桌面会话 / an interactive desktop session is required";
+
+        // 在当前线程上直接跑消息循环（供 --all 使用）：主线程必须是 UI 线程，扫描线程是另一个后台线程。
+        // 与 Run 的区别只在「谁来跑消息循环」：Run 另起一个 STA 线程并 join，RunInline 就地跑完（--tray 的行为不变）。
+        // Runs the message loop on the calling thread, used by --all: the main thread becomes the UI thread while the scan
+        // runs on its own background thread. The only difference from Run is who hosts the loop: Run starts an STA thread
+        // and joins it, while RunInline blocks right here. The --tray behaviour is untouched.
+        internal static int RunInline(string configPath, string outRoot, int uiBlockMs, string stateDir)
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            using (var context = new TrayContext(configPath, outRoot, false))
+            {
+                // 测试钩子：进入消息循环后把 UI 线程卡住一段时间（0 = 不启用）
+                // test hook: block the UI thread once the loop is running, 0 disables it
+                if (uiBlockMs > 0) context.ScheduleUiBlock(uiBlockMs, stateDir);
+                Application.Run(context);
+            }
+            return 0;
+        }
+
         // 入口：跑托盘消息循环并返回退出码 / entry point: run the tray message loop and return an exit code
         // openSettingsOnStart 为真时，图标起来之后再弹一次设置窗口（无参数启动就是这条路）
         // when openSettingsOnStart is true the settings window pops up right after the icon is up, which is what a
@@ -52,7 +75,7 @@ namespace FastDiskInfo
         // 打印「需要交互式桌面会话」并记日志 / print the "interactive desktop required" message and log it
         private static void ReportNoDesktop(Exception ex)
         {
-            string message = "需要交互式桌面会话 / an interactive desktop session is required";
+            string message = NoDesktopMessage;
             if (ex != null) message = message + " (" + ex.GetType().Name + ": " + ex.Message + ")";
             try { Console.Error.WriteLine(message); } catch { }
             try { Log.Error("[tray] " + message); } catch { }
@@ -155,6 +178,9 @@ namespace FastDiskInfo
         private int _iconPixelSize;
         // 上次真正读取配置的时刻（UTC）；用于 reload 去抖 / when the configuration was really loaded last (UTC), used for debouncing
         private DateTime _lastReloadUtc = DateTime.MinValue;
+        // 任务栏重建的监听器（explorer 重启后图标要靠它重新插回通知区域）
+        // the taskbar rebuild listener, which is what puts the icon back after explorer restarts
+        private TaskbarCreatedWatcher _taskbarWatcher;
 
         internal TrayContext(string configPath, string outRoot)
             : this(configPath, outRoot, false)
@@ -187,6 +213,20 @@ namespace FastDiskInfo
             _poll.Interval = PollIntervalMs;
             _poll.Tick += delegate { RefreshState(false); };
             _poll.Start();
+
+            // 任务栏重建：explorer.exe 重启（崩溃、更新、注销重登）会把通知区域整体清空，外壳随后广播
+            // 「TaskbarCreated」。不监听它，图标就永久消失，用户只能重启整个托盘进程。
+            // 这里在构造函数里就挂上监听，保证「图标出现」与「图标可恢复」是同一时刻成立的。
+            // Taskbar rebuild: an explorer.exe restart wipes the whole notification area and the shell then broadcasts
+            // "TaskbarCreated". Without listening for it the icon disappears for good and the only fix is restarting the
+            // tray process. The listener is installed right here so "the icon appears" and "the icon can come back" hold
+            // at the same moment.
+            _taskbarWatcher = new TaskbarCreatedWatcher(delegate { OnTaskbarCreated(); });
+
+            // 托盘确实活着了：写进心跳的 trayAlive，让守护脚本与人都能看出「托盘在不在」
+            // the tray is genuinely up: record it in the heartbeat's trayAlive so the guardian script and a human can both
+            // tell whether the tray is present
+            Heartbeat.TrayAlive = true;
 
             Log.Info("[tray] 托盘已启动 / tray started: config=" + _configPath +
                      " state=" + _state.ToString() + " tooltip='" + (_icon == null ? string.Empty : _icon.Text) + "'");
@@ -391,6 +431,57 @@ namespace FastDiskInfo
             }
         }
 
+        // 收到 TaskbarCreated 后把图标重新插回通知区域并强制重画
+        // after TaskbarCreated the icon is added back to the notification area and forced to redraw
+        private void OnTaskbarCreated()
+        {
+            try
+            {
+                if (_icon == null) return;
+                // 先置不可见再置可见：通知区域已被清空，单纯重设 Icon 不会重新注册，必须走一次「加回」。
+                // 顺序不能省：New NotifyIcon 的注册发生在 Visible 由 false 变 true 的那一刻。
+                // hide then show: the notification area was wiped, so assigning the Icon again does not re-register it and
+                // an explicit "add back" is required. The order matters because the registration happens on the
+                // false to true transition of Visible.
+                _icon.Visible = false;
+                _icon.Visible = true;
+                RefreshState(true);
+                Log.Info("[tray] 检测到任务栏重建，图标已重新注册 / the taskbar was rebuilt, the icon was registered again");
+            }
+            catch (Exception ex)
+            {
+                // 重插失败也不能让托盘进程死掉：只记一条错误，等下一次广播或下一次轮询
+                // a failed re-registration must never kill the tray: log it and wait for the next broadcast or tick
+                try { Log.Error("[tray] 任务栏重建后重插图标失败 / cannot re-register the icon after the taskbar rebuild: " + ex.GetType().Name + ": " + ex.Message); } catch { }
+            }
+        }
+
+        // 测试钩子：消息循环启动后把 UI 线程阻塞一段时间，并写出起止时间供自检判定
+        // test hook: block the UI thread once the message loop is up and record the start and end for the self test
+        internal void ScheduleUiBlock(int blockedMs, string stateDir)
+        {
+            if (blockedMs <= 0) return;
+            bool done = false;
+            EventHandler onIdle = null;
+            onIdle = delegate(object sender, EventArgs e)
+            {
+                if (done) return;
+                done = true;
+                try { Application.Idle -= onIdle; } catch { }
+                // 故意用 Thread.Sleep 占住 UI 线程：这正是要验证的场景——UI 线程被卡死时后台扫描与心跳必须照跑
+                // Thread.Sleep on purpose: this is exactly the scenario under test, the UI thread is stuck while the
+                // background scan and heartbeat must keep going
+                DateTime startedUtc = DateTime.UtcNow;
+                AllInOne.WriteUiBlockStart(stateDir, startedUtc, blockedMs);
+                try { Log.Info("[all] UI 线程开始阻塞 " + blockedMs.ToString(CultureInfo.InvariantCulture) + " 毫秒（测试钩子）/ the UI thread starts blocking for the test hook"); } catch { }
+                try { Thread.Sleep(blockedMs); } catch { }
+                DateTime finishedUtc = DateTime.UtcNow;
+                AllInOne.WriteUiBlockFinish(stateDir, startedUtc, blockedMs, finishedUtc);
+                try { Log.Info("[all] UI 线程阻塞结束 / the UI thread is unblocked"); } catch { }
+            };
+            Application.Idle += onIdle;
+        }
+
         // 退出：先隐藏再释放图标，最后结束消息循环 / exit: hide then dispose the icon, then end the message loop
         private void ExitTray()
         {
@@ -411,6 +502,10 @@ namespace FastDiskInfo
 
         private void DisposeIcon()
         {
+            // 托盘一消失，心跳里的 trayAlive 必须立刻变成 false：它是外部判断「托盘在不在」的唯一依据
+            // the moment the tray goes away trayAlive must become false, since it is the only signal an outside observer
+            // has for "is the tray there"
+            Heartbeat.TrayAlive = false;
             NotifyIcon icon = _icon;
             _icon = null;
             if (icon == null) return;
@@ -432,6 +527,12 @@ namespace FastDiskInfo
             {
                 DisposePoll();
                 DisposeIcon();
+                TaskbarCreatedWatcher watcher = _taskbarWatcher;
+                _taskbarWatcher = null;
+                if (watcher != null)
+                {
+                    try { watcher.Detach(); } catch { }
+                }
                 ContextMenuStrip menu = _menu;
                 _menu = null;
                 if (menu != null)
@@ -440,6 +541,50 @@ namespace FastDiskInfo
                 }
             }
             base.Dispose(disposing);
+        }
+    }
+
+    // 任务栏重建监听器 / the taskbar rebuild listener
+    // 为什么用一个隐藏的 NativeWindow 而不是普通控件：我们只需要收一条广播消息，不需要任何可见窗口或布局；
+    // NativeWindow 直接拿到窗口句柄，开销最小，也不会插进设置窗口的控件树。
+    // Why a hidden NativeWindow instead of an ordinary control: only one broadcast message has to be received, no visible
+    // window or layout is needed. NativeWindow gives a window handle with the least overhead and never enters the control
+    // tree of the settings window.
+    internal sealed class TaskbarCreatedWatcher : NativeWindow
+    {
+        private readonly int _taskbarCreatedMessage;
+        private readonly Action _onCreated;
+
+        internal TaskbarCreatedWatcher(Action onCreated)
+        {
+            _onCreated = onCreated;
+            // 消息号由系统在运行时分配，必须现场注册；注册失败时给出 0，此时监听自动失效但绝不影响托盘
+            // the message id is assigned by the system at run time, so it must be registered here. A failed registration
+            // yields 0, which disables the listener without ever affecting the tray itself.
+            try { _taskbarCreatedMessage = NativeMethods.RegisterWindowMessage("TaskbarCreated"); }
+            catch { _taskbarCreatedMessage = 0; }
+
+            var cp = new CreateParams();
+            cp.Caption = "FastDiskInfoTaskbarWatcher";
+            cp.Style = 0;
+            cp.ExStyle = 0;
+            CreateHandle(cp);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (_taskbarCreatedMessage != 0 && m.Msg == _taskbarCreatedMessage && _onCreated != null)
+            {
+                try { _onCreated(); } catch { }
+            }
+            base.WndProc(ref m);
+        }
+
+        // 释放窗口句柄：托盘销毁时一并摘掉，避免句柄泄漏
+        // release the window handle together with the tray so no handle is leaked
+        internal void Detach()
+        {
+            try { DestroyHandle(); } catch { }
         }
     }
 }

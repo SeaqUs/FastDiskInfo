@@ -67,6 +67,15 @@ namespace FastDiskInfo
         // It only decides whether the daemon passes --engine to its child; a manual --once keeps its own default.
         public string ScanEngine = "auto";
 
+        // 托盘开关，默认开：为「一体化单进程」阶段化落地留的接口。
+        // 本阶段只读不写、也不改守护脚本：--all 启动时按它决定要不要在同一进程里起托盘，
+        // 将来的守护脚本再按它决定「起一个进程还是两个进程」。
+        // The tray switch, on by default: the hook for landing the single-process design in stages.
+        // This stage only reads it and never rewrites it, and the guardian script stays untouched: --all consults it to
+        // decide whether the tray is started inside the same process, and a later stage will let the guardian script
+        // decide between "one process" and "two processes" from the same value.
+        public bool TrayEnabled = true;
+
         // 某个序列号是否在常驻清单里（大小写不敏感；空序列号一律 false）
         // whether a serial number is in the persistent list (case-insensitive; an empty serial is always false)
         public bool IsPersistent(string serial)
@@ -480,6 +489,11 @@ namespace FastDiskInfo
                           "（" + MinIndexDepth.ToString(CultureInfo.InvariantCulture) + ".." +
                           MaxIndexDepth.ToString(CultureInfo.InvariantCulture) + "，默认 / default " +
                           DefaultIndexDepth.ToString(CultureInfo.InvariantCulture) + "）");
+            // 托盘开关也打出来：阶段 4 的守护脚本要按它选「一个进程还是两个进程」，人得能一眼看到当前取值
+            // the tray switch is printed too: the stage 4 guardian script picks one or two processes from it, so the
+            // current value must be visible at a glance
+            sb.AppendLine("[config] tray.enabled=" + (cfg.TrayEnabled ? "true" : "false") +
+                          "（默认 / default true：--all 是否在同一进程里起托盘 / whether --all starts the tray in process）");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
                 PersistentVolume v = cfg.PersistentVolumes[i];
@@ -510,6 +524,9 @@ namespace FastDiskInfo
             // people expect when they edit the file by hand
             sb.Append("  \"scanNotify\": ").Append(cfg.ScanNotify ? "true" : "false").Append(",\n");
             sb.Append("  \"scanEngine\": ").Append(Json.Quote(ScanPolicy.NormalizeScanEngine(cfg.ScanEngine, false))).Append(",\n");
+            // 托盘开关单独占一个对象：未来还会有 tray.autoStart 之类的子项，先固定结构免得下次改格式
+            // the tray switch gets its own object: more tray.* keys are expected later, so the shape is fixed now
+            sb.Append("  \"tray\": { \"enabled\": ").Append(cfg.TrayEnabled ? "true" : "false").Append(" },\n");
             sb.Append("  \"persistentVolumes\": [");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
@@ -617,6 +634,24 @@ namespace FastDiskInfo
                 cfg.ScanEngine = ScanPolicy.NormalizeScanEngine(rawEngine, true);
             }
 
+            // 托盘开关：旧配置（没有 tray 节点）一律按默认「开」，绝不因为缺字段而把托盘关掉
+            // the tray switch: an old configuration without a tray node keeps the default of on, so a missing field can
+            // never silently disable the tray
+            int trayPos = text.IndexOf("\"tray\"", StringComparison.Ordinal);
+            if (trayPos >= 0)
+            {
+                int trayBrace = text.IndexOf('{', trayPos);
+                if (trayBrace > 0)
+                {
+                    int trayEnd = FindMatchingBrace(text, trayBrace);
+                    if (trayEnd > trayBrace)
+                    {
+                        string trayObj = text.Substring(trayBrace, trayEnd - trayBrace + 1);
+                        cfg.TrayEnabled = ReadBoolLiteral(trayObj, "enabled", true);
+                    }
+                }
+            }
+
             // 逐个对象提取（花括号配对，容忍字符串里的花括号）
             // extract object by object using brace matching, tolerating braces inside strings
             pos = lb + 1;
@@ -650,6 +685,26 @@ namespace FastDiskInfo
                 pos = oe + 1;
             }
             return cfg;
+        }
+
+        // 读一个布尔字面量（true/false）：只认这两个词，其余一律回退到默认值。
+        // 为什么不复用 scanNotify 那段内联写法：那段只判 "fals" 前缀，遇到写坏的值会静默当真，
+        // 而 tray.enabled 一旦被误读成 false，托盘就会「莫名其妙消失」，必须严格。
+        // Reads a boolean literal (true/false): only those two words are accepted and anything else falls back to the
+        // default. Why not the inline trick used for scanNotify: that one only checks the "fals" prefix, so a broken
+        // value silently reads as true, and a tray.enabled misread as false would make the tray vanish for no reason.
+        private static bool ReadBoolLiteral(string text, string key, bool fallback)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(key)) return fallback;
+            int pos = text.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
+            if (pos < 0) return fallback;
+            int colon = text.IndexOf(':', pos);
+            if (colon < 0) return fallback;
+            int p = colon + 1;
+            while (p < text.Length && char.IsWhiteSpace(text[p])) p++;
+            if (p + 4 <= text.Length && string.Compare(text, p, "true", 0, 4, StringComparison.OrdinalIgnoreCase) == 0) return true;
+            if (p + 5 <= text.Length && string.Compare(text, p, "false", 0, 5, StringComparison.OrdinalIgnoreCase) == 0) return false;
+            return fallback;
         }
 
         private static PersistentVolume ParseVolume(string obj)
