@@ -3081,6 +3081,10 @@ namespace FastDiskInfo
             // archive (.stale-*) reclamation: keep the newest, delete all, delete by age, reclaim this run's archive,
             // never touch unrelated directories, plus the negative control
             RunStaleCleanupSelfTest(ref problems);
+            // 命名迁移（2026-12-03 去盘符）：目录/笔记前缀/wikilink/状态键/frag 成套搬迁 + 幂等 + dry-run 零改动 + 负对照
+            // name migration (drive letter removal, 2026-12-03): the whole family moves together, and the case also checks
+            // idempotency, the dry run writing nothing and the negative control
+            RunIndexMigrationSelfTest(ref problems);
 
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
@@ -3229,6 +3233,230 @@ namespace FastDiskInfo
             }
             problems += sp;
             Console.WriteLine("  STALE problems=" + sp);
+        }
+
+        // ---- 索引命名迁移自检 / self test for index name migration ----
+
+        // 造一套旧格式索引夹具：一个卷目录（索引笔记 + 3 篇互相链接的笔记）、旧键状态文件、旧 tag 的 frag、
+        // 以及一个旧命名时代的孤儿状态文件（应保持原样）
+        // Builds one old style fixture: a volume directory (an index note plus three notes linking to each other), an old
+        // key state file, a fragment named after the old tag and one orphan state file from the letter era that must stay.
+        private static string MakeOldFixture(string root, string letter, string label, string serial)
+        {
+            string tag = letter + "_" + label + "_" + serial;
+            string dir = Path.Combine(root, tag);
+            Directory.CreateDirectory(dir);
+            string stateDir = Path.Combine(root, "_state");
+            Directory.CreateDirectory(stateDir);
+            string fragDir = Path.Combine(stateDir, "volumes");
+            Directory.CreateDirectory(fragDir);
+
+            // 索引笔记链接到三篇笔记 / the index note links to the three notes
+            string[] names = { "L1_a", "L1_b", "L1_c" };
+            var index = new StringBuilder();
+            index.Append("# ").Append(tag).Append("\n\n");
+            foreach (string n in names) index.Append("- [[").Append(tag).Append("_").Append(n).Append("]]\n");
+            File.WriteAllText(Path.Combine(dir, tag + "_index.md"), index.ToString(), new UTF8Encoding(false));
+
+            // 三篇笔记互相链接（a->b,c / b->a,c / c->a,b），并各自再链回索引
+            // the three notes link to each other and back to the index
+            for (int i = 0; i < names.Length; i++)
+            {
+                var sb = new StringBuilder();
+                sb.Append("# ").Append(names[i]).Append("\n\n");
+                for (int j = 0; j < names.Length; j++)
+                {
+                    if (i == j) continue;
+                    sb.Append("- 去 / to [[").Append(tag).Append("_").Append(names[j]).Append("]]\n");
+                }
+                sb.Append("- 回到索引 / back to [[").Append(tag).Append("_index]]\n");
+                File.WriteAllText(Path.Combine(dir, tag + "_" + names[i] + ".md"), sb.ToString(), new UTF8Encoding(false));
+            }
+
+            // 旧键状态文件 + 旧 tag 键的清单 / old key state file plus the old tag keyed inventory
+            File.WriteAllText(Path.Combine(stateDir, letter + "_" + serial + ".state.json"),
+                              "{\"volumeId\": \"" + letter + "_" + serial + "\", \"root\": \"" + letter + ":\\\\\"}\n",
+                              new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(stateDir, tag + ".inventory.jsonl"), "{\"p\":\"" + names[0] + "\"}\n",
+                              new UTF8Encoding(false));
+
+            // 旧 tag 的全局片段 / the global fragment carrying the old tag
+            File.WriteAllText(Path.Combine(fragDir, tag + ".frag"),
+                              "serial=" + serial + "\n- [[" + tag + "_index]]  文件 3 个\n", new UTF8Encoding(false));
+
+            // 旧命名时代的孤儿状态文件：迁移只许告警，绝不许删 / an orphan from the letter era: warned about, never deleted
+            File.WriteAllText(Path.Combine(stateDir, letter + ".state.json"), "{\"root\": \"" + letter + ":\\\\\"}\n",
+                              new UTF8Encoding(false));
+            return dir;
+        }
+
+        // 收集目录内所有 .md 的文件名（去扩展名）/ collect every .md base name in the directory
+        private static List<string> MdBaseNames(string dir)
+        {
+            var list = new List<string>();
+            foreach (string f in Directory.GetFiles(dir, "*.md"))
+            {
+                list.Add(Path.GetFileNameWithoutExtension(f));
+            }
+            list.Sort(StringComparer.OrdinalIgnoreCase);
+            return list;
+        }
+
+        // 核心断言：逐条取出每个 [[目标]]，检查它能不能对应到目录里真实存在的 .md
+        // The core assertion: every [[target]] is looked up one by one and must match a .md file that really exists.
+        private static bool AllLinksResolve(string dir, out int links, out int bad, out string firstBad)
+        {
+            links = 0;
+            bad = 0;
+            firstBad = null;
+            var names = new HashSet<string>(MdBaseNames(dir), StringComparer.OrdinalIgnoreCase);
+            foreach (string file in Directory.GetFiles(dir, "*.md"))
+            {
+                string text = File.ReadAllText(file, Encoding.UTF8);
+                int i = 0;
+                while (true)
+                {
+                    int open = text.IndexOf("[[", i, StringComparison.Ordinal);
+                    if (open < 0) break;
+                    int close = text.IndexOf("]]", open + 2, StringComparison.Ordinal);
+                    if (close < 0) break;
+                    string target = text.Substring(open + 2, close - open - 2).Trim();
+                    int bar = target.IndexOf('|');
+                    if (bar > 0) target = target.Substring(0, bar).Trim();
+                    links++;
+                    if (!names.Contains(target))
+                    {
+                        bad++;
+                        if (firstBad == null) firstBad = Path.GetFileName(file) + " -> [[" + target + "]]";
+                    }
+                    i = close + 2;
+                }
+            }
+            return bad == 0 && links > 0;
+        }
+
+        // 整树指纹：相对路径 + 长度 + 内容 SHA-256，用于断言 dry-run 零改动
+        // Whole tree fingerprint: relative path, length and content SHA-256, used to prove the dry run changed nothing.
+        private static string TreeFingerprint(string root)
+        {
+            var sb = new StringBuilder();
+            var files = new List<string>(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
+            files.Sort(StringComparer.OrdinalIgnoreCase);
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                foreach (string f in files)
+                {
+                    string rel = f.Substring(root.Length).TrimStart('\\');
+                    byte[] body = File.ReadAllBytes(f);
+                    byte[] hash = sha.ComputeHash(body);
+                    sb.Append(rel).Append('|').Append(body.Length).Append('|')
+                      .Append(BitConverter.ToString(hash)).Append('\n');
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static void RunIndexMigrationSelfTest(ref int problems)
+        {
+            int sp = 0;
+            string root = Path.Combine(Path.GetTempPath(), "fdi-migrate-" + Guid.NewGuid().ToString("N"));
+            IndexNameMigration.DisableLinkRewriteForTest = false;
+            try
+            {
+                Directory.CreateDirectory(root);
+
+                // 一、真实迁移：目录/笔记前缀/wikilink/状态键/frag 全部成套搬走
+                // 1) a real migration: directories, note prefixes, wikilinks, state keys and fragments all move together
+                string oldDir = MakeOldFixture(root, "F", "exFAT", "6E8BB28F");
+                string newDir = Path.Combine(root, "exFAT_6E8BB28F");
+                IndexNameMigration.MigrationStats st1 = IndexNameMigration.Run(root, false);
+                int links1, bad1;
+                string firstBad1;
+                bool linksOk1 = AllLinksResolve(newDir, out links1, out bad1, out firstBad1);
+
+                var newNames = new List<string>(MdBaseNames(newDir));
+                bool prefixOk = newNames.Count == 4;
+                foreach (string n in newNames) if (!n.StartsWith("exFAT_6E8BB28F_", StringComparison.Ordinal)) prefixOk = false;
+                bool dirOk = Directory.Exists(newDir) && !Directory.Exists(oldDir);
+                bool stateOk = File.Exists(Path.Combine(root, "_state", "exFAT_6E8BB28F.state.json"))
+                            && !File.Exists(Path.Combine(root, "_state", "F_6E8BB28F.state.json"))
+                            && File.Exists(Path.Combine(root, "_state", "exFAT_6E8BB28F.inventory.jsonl"));
+                string fragPath = Path.Combine(root, "_state", "volumes", "exFAT_6E8BB28F.frag");
+                string fragText = File.Exists(fragPath) ? File.ReadAllText(fragPath, Encoding.UTF8) : string.Empty;
+                bool fragOk = File.Exists(fragPath)
+                           && !File.Exists(Path.Combine(root, "_state", "volumes", "F_exFAT_6E8BB28F.frag"))
+                           && fragText.Contains("[[exFAT_6E8BB28F_index]]")
+                           && fragText.Contains("serial=6E8BB28F");
+                bool orphanKept = File.Exists(Path.Combine(root, "_state", "F.state.json"));
+                bool ok1 = dirOk && prefixOk && linksOk1 && stateOk && fragOk && orphanKept && st1.Failed == 0;
+                if (!ok1) sp++;
+                Console.WriteLine("  mig-core dir=" + dirOk + " prefix=" + prefixOk + " links=" + links1 +
+                                  " bad=" + bad1 + " state=" + stateOk + " frag=" + fragOk + " orphanKept=" + orphanKept +
+                                  " counters(dir=" + st1.DirsRenamed + " notes=" + st1.NotesRenamed +
+                                  " links=" + st1.LinksRewritten + " state=" + st1.StateFilesRenamed +
+                                  " frag=" + st1.FragsRenamed + " failed=" + st1.Failed + ")" +
+                                  (ok1 ? " OK" : " FAIL(" + (firstBad1 ?? "-") + ")"));
+
+                // 二、幂等：同一夹具再跑一遍必须 0 改动 / 2) idempotency: a second run on the same fixture changes nothing
+                string before2 = TreeFingerprint(root);
+                IndexNameMigration.MigrationStats st2 = IndexNameMigration.Run(root, false);
+                string after2 = TreeFingerprint(root);
+                int changed2 = st2.DirsRenamed + st2.NotesRenamed + st2.StateFilesRenamed + st2.FragsRenamed;
+                bool ok2 = changed2 == 0 && st2.LinksRewritten == 0 && st2.Failed == 0
+                        && string.Equals(before2, after2, StringComparison.Ordinal);
+                if (!ok2) sp++;
+                Console.WriteLine("  mig-idempotent changed=" + changed2 + " links=" + st2.LinksRewritten +
+                                  " treeSame=" + string.Equals(before2, after2, StringComparison.Ordinal) +
+                                  (ok2 ? " OK" : " FAIL"));
+
+                // 三、dry-run：计划非空但磁盘整树逐文件零改动
+                // 3) the dry run: it reports work to do while the whole tree stays byte identical
+                MakeOldFixture(Path.Combine(root, "dry"), "G", "NTFS", "0A0B0C0D");
+                string dryRoot = Path.Combine(root, "dry");
+                string before3 = TreeFingerprint(dryRoot);
+                IndexNameMigration.MigrationStats st3 = IndexNameMigration.Run(dryRoot, true);
+                string after3 = TreeFingerprint(dryRoot);
+                int planned3 = st3.DirsRenamed + st3.NotesRenamed + st3.StateFilesRenamed + st3.FragsRenamed;
+                bool ok3 = planned3 > 0 && string.Equals(before3, after3, StringComparison.Ordinal)
+                        && Directory.Exists(Path.Combine(dryRoot, "G_NTFS_0A0B0C0D"));
+                if (!ok3) sp++;
+                Console.WriteLine("  mig-dryrun planned=" + planned3 + " links=" + st3.LinksRewritten +
+                                  " treeSame=" + string.Equals(before3, after3, StringComparison.Ordinal) +
+                                  (ok3 ? " OK" : " FAIL"));
+
+                // 四、负对照：把「改写 wikilink」短路掉，链接目标必须与改名后的文件对不上（变红）
+                // 4) negative control: short circuit the wikilink rewrite and the link targets no longer match the renamed
+                //    files, which is the red confirmation this case exists for.
+                string redRoot = Path.Combine(root, "red");
+                Directory.CreateDirectory(redRoot);
+                MakeOldFixture(redRoot, "H", "exFAT", "11223344");
+                string redNewDir = Path.Combine(redRoot, "exFAT_11223344");
+                // 负对照：短路链接改写后照常跑一次迁移——目录与文件名照改，但链接目标不跟着改
+                // the negative control runs a normal migration with the link rewrite short circuited: the directory and
+                // the file names still change, the link targets do not follow.
+                IndexNameMigration.DisableLinkRewriteForTest = true;
+                IndexNameMigration.Run(redRoot, false);
+                int links4, bad4;
+                string firstBad4;
+                bool linksOk4 = AllLinksResolve(redNewDir, out links4, out bad4, out firstBad4);
+                IndexNameMigration.DisableLinkRewriteForTest = false;
+                bool red = !linksOk4 && bad4 > 0;
+                if (!red) sp++;
+                Console.WriteLine("  mig-red linksResolve=" + linksOk4 + " links=" + links4 + " bad=" + bad4 +
+                                  " firstBad='" + (firstBad4 ?? "-") + "'" + (red ? " OK" : " FAIL"));
+            }
+            catch (Exception ex)
+            {
+                sp++;
+                Console.WriteLine("  mig-* 异常 / exception: " + ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                IndexNameMigration.DisableLinkRewriteForTest = false;
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+            }
+            problems += sp;
+            Console.WriteLine("  MIGRATE problems=" + sp);
         }
 
         // ---- 一体化模式（--all）自检 / self test for the merged mode ----

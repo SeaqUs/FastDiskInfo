@@ -6,6 +6,12 @@
 
 ---
 
+## 2026-12-03（beta 26.1130）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 04:30 | **索引命名去盘符 + 一次性迁移**（管理员拍板：盘符会变，今天 E 明天被占用变 F 就留一个 `.stale`，一块盘用遍 21 个盘符会留 21 个）。新命名：`<清洗后卷标或文件系统>_<serial8>`（如 `exFAT_6E8BB28F`）；serial 为 `na`/全 0 时 `<卷标>_<总容量GB>G_<文件系统>`（如 `P123_31G_exFAT`，容量向上取整）；撞名追加 `_2/_3`（同一输出根内确定性选槽，判「槽位是否我的」靠该槽位状态文件记录的 root 序列号，读不到即视为占用）。状态/队列/清单/笔记清单的键一并改为该 tag（`Key(drive)` 直接返回 tag）。新增 `--migrate-index-names [--dry-run]`：成套搬目录名 + 目录内 `.md` 文件名前缀 + `.md` 内 `[[wikilink]]` 目标 + `_state` 四类文件键 + `<tag>.frag` 及其内容；目标已存在时先把目标备份成 `<目标>.premigrate-<时间戳>` 再就位（绝不覆盖）；孤儿状态文件（`E.state.json`）只 WARN 不删；失败只 WARN 不中断；幂等可重跑。**修掉一处会致命的旧写法**：`Render.cs` 原用 `volumeTag.Substring(0,1)` 反推盘符取序列号，新 tag 首字符已非盘符（构建能过但运行会算错 frag 的 serial，进而错判换卷标归档），改为直接用 drive；`WriteGlobalIndex` 增参传 drive。自检新增 4 条断言全绿：`mig-core`（目录 / 4 个笔记前缀 / 12 条链接全部解析到真实文件 / 状态键 / frag / 孤儿保留，counters dir=1 notes=4 links=12 state=2 frag=1 failed=0）、`mig-idempotent`（第二遍 changed=0 links=0 且整树指纹相同）、`mig-dryrun`（计划 8 项 + 12 处链接，磁盘整树 SHA-256 指纹零改动）、`mig-red`（短路 wikilink 改写 → 12 条链接全部对不上、`linksResolve=False`，红相确认）。CLI 端到端另跑：`--dry-run` 退出码 0 且（排除 `_logs` 命令日志）整树零改动；真实迁移后目录/笔记/链接/状态/frag 全部就位。两次 clean 重建 SHA-256 一致 `33E23A818BC57392799C727FBD33180EF641265407D7F85089595A2B492B5A51`（422,400 B）；`--selftest` problems=0；`scripts\ci\selftest.ps1 -StrictWarnings` 退出码 0（账本 13/13/0，新增「旧命名时代的孤儿状态文件」一条入账）。**未动** `C:\FastDiskInfo` 生产索引（真实迁移由管理员部署时执行），未改守护脚本，未部署，未提权 | `src\VolumeIdentity.cs`、`src\IndexNameMigration.cs`（新）、`src\Render.cs`、`src\ScanTask.cs`、`src\Args.cs`、`src\Program.cs`、`scripts\ci\selftest.ps1`、`README.md` | exe 408,064 → 422,400 B |
+
 ## 2026-12-02（beta 26.1130）
 
 | 时间 | 动作 | 文件 | 大小 |

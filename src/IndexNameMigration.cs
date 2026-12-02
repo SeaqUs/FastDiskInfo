@@ -184,7 +184,9 @@ namespace FastDiskInfo
                 }
 
                 // 二、目录内的笔记：文件名前缀 + 内容里的 wikilink / second, the notes: file name prefix and wikilinks
-                MigrateNotes(target, oldName, newTag, stats);
+                // dry-run 时目录还没改名，只能读改名前的目录；否则读到的是已就位的新目录
+                // in a dry run the directory has not been renamed yet, so the source directory is read instead of the target
+                MigrateNotes(dryRun ? dir : target, oldName, newTag, stats);
 
                 // 三、全局索引片段 / third, the global index fragment
                 MigrateFrag(fragDir, outRoot, oldName, newTag, stats);

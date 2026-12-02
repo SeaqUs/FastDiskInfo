@@ -252,6 +252,9 @@ namespace FastDiskInfo
             sb.AppendLine("  --max-entries <N>   条目上限（测试用，0=不限）/ entry cap for tests");
             sb.AppendLine("  --render <盘符>     用已有清单渲染 Markdown / render markdown from the existing inventory");
             sb.AppendLine("  --verify-links      机械校验所有 Obsidian 双链 / mechanically verify every wiki link");
+            sb.AppendLine("  --migrate-index-names 把旧格式（含盘符）索引命名一次性迁到新格式（需 --out，幂等）");
+            sb.AppendLine("                      migrate old letter carrying index names to the new form, idempotent, needs --out");
+            sb.AppendLine("  --dry-run           配合 --migrate-index-names 只打印计划不落盘 / plan only, write nothing");
             sb.AppendLine("  --rules <文件>      指定规则文件 / use a specific rules file");
             sb.AppendLine("  --no-render         扫描后不做渲染 / skip rendering after a scan");
             sb.AppendLine("  --max-age-hours <N> 定期刷新阈值（小时，0=禁用，默认 0）：常驻盘与网盘都按它复查");
