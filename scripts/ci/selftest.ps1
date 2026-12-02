@@ -48,6 +48,7 @@ $expectedWarnPatterns = @(
     '清单与队列不一致'                                       # journal 已推进但清单没落盘时的正常提示 / expected notice when the journal ran ahead of the inventory
     '清单不可读'                                             # 旧清单读不出来时改为全新写入 / expected notice when the old inventory cannot be read
     '配置文件写坏，已另存为'                                  # [CONFIG] corrupt-preserve 用例故意写坏配置 / the corrupt-preserve case writes a broken configuration on purpose
+    '渲染未成功，保留本轮归档目录'                            # [STALE] 渲染失败用例故意让它保住本轮归档 / the failed-render case keeps this run's archive on purpose
 )
 
 if (-not (Test-Path $exePath)) {

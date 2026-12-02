@@ -224,6 +224,10 @@ namespace FastDiskInfo
             // ③ 记录 --depth 是否显式给出：显式降层数时渲染不再把「笔记数少于上一轮」当成清单损坏
             // ③ record whether --depth was explicit so an intentional lower depth is not refused as a shrunk inventory
             Renderer.SetDepthExplicit(s_options.DepthExplicit);
+            // 归档目录回收策略：config.json 的 index.staleKeep / index.staleMaxAgeDays，缺省保留最新 1 个、超过 7 天也删
+            // The archive reclamation policy from config.json: index.staleKeep and index.staleMaxAgeDays, defaulting to
+            // keeping the newest one and deleting anything older than seven days.
+            Renderer.SetStalePolicy(ConfigStore.ResolveStaleKeep(cfg), ConfigStore.ResolveStaleMaxAgeDays(cfg));
             // 扫描完成通知总开关：config.json 的 scanNotify（默认开）再被 --no-notify 压掉
             // the notification switch: scanNotify from config.json (on by default), overridden by --no-notify
             ScanNotify.Enabled = ScanNotify.ResolveEnabled(cfg, s_options.NoNotify);
@@ -3071,11 +3075,158 @@ namespace FastDiskInfo
             // 阶段 3b-2：盘内索引作为增量基线（采纳 / 不采纳 / 笔记复用 / 不写卷根）
             // stage 3b-2: the on-volume index as an incremental baseline (adopted, refused, notes reused, nothing written back)
             RunPortableAdoptionSelfTest(ref problems);
+            // 归档目录（.stale-*）回收：保留最新 1 个 / 全删 / 按年龄删 / 本轮归档即刻回收 / 无关目录不动 / 负对照
+            // archive (.stale-*) reclamation: keep the newest, delete all, delete by age, reclaim this run's archive,
+            // never touch unrelated directories, plus the negative control
+            RunStaleCleanupSelfTest(ref problems);
 
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
             Log.Info("selftest finished problems=" + problems);
             return problems == 0 ? 0 : 1;
+        }
+
+        // ---- 归档目录（.stale-*）回收自检 / self test for archive (.stale-*) reclamation ----
+
+        // 造一个归档目录：写一个指定大小的文件，再把目录的最后写入时间挪到 minutesAgo 分钟前
+        // Builds one archive directory: writes a file of the given size and then moves the directory's last write time
+        // back by the given number of minutes so the age rule can be driven directly.
+        private static string MakeStaleDir(string root, string name, double minutesAgo, int bytes)
+        {
+            string dir = Path.Combine(root, name);
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, "note.md"), new byte[bytes]);
+            Directory.SetLastWriteTimeUtc(dir, DateTime.UtcNow.AddMinutes(-minutesAgo));
+            return dir;
+        }
+
+        private static void RunStaleCleanupSelfTest(ref int problems)
+        {
+            int sp = 0;
+            string root = Path.Combine(Path.GetTempPath(), "fdi-stale-" + Guid.NewGuid().ToString("N"));
+            StaleArchive.DisableKeepForTest = false;
+            try
+            {
+                Directory.CreateDirectory(root);
+
+                // 一、同基名三个归档（时间递增）+ 无关目录 + 真实卷目录 + _state 保留目录 + 子目录里的同名归档
+                // 1) three archives of one base name in ascending time order, an unrelated directory, a real volume
+                //    directory, the reserved _state directory and a same-named archive nested one level down
+                string newest = MakeStaleDir(root, "C_OS.stale-20261125-200659", 1, 1024);
+                string mid = MakeStaleDir(root, "C_OS.stale-20261120-200659", 2, 2048);
+                string old = MakeStaleDir(root, "C_OS.stale-20261115-200659", 3, 4096);
+                string unrelated = Path.Combine(root, "not-an-archive");
+                Directory.CreateDirectory(unrelated);
+                File.WriteAllText(Path.Combine(unrelated, "keep.txt"), "x");
+                string volumeDir = Path.Combine(root, "F_exFAT_6E8BB28F");
+                Directory.CreateDirectory(volumeDir);
+                File.WriteAllText(Path.Combine(volumeDir, "F_exFAT_6E8BB28F_index.md"), "keep");
+                string stateDir = Path.Combine(root, "_state");
+                Directory.CreateDirectory(stateDir);
+                File.WriteAllText(Path.Combine(stateDir, "s.json"), "{}");
+                // 保留名（下划线开头）即使带 .stale- 也不许碰 / a reserved name (leading underscore) is never touched
+                string reservedStale = MakeStaleDir(root, "_state.stale-20260101-000000", 4, 512);
+                // 子目录里的同名归档不碰（只扫顶层）/ a same-named archive one level down is never touched (top level only)
+                string nestedParent = Path.Combine(root, "real-parent");
+                Directory.CreateDirectory(nestedParent);
+                string nested = Path.Combine(nestedParent, "C_OS.stale-20260101-000000");
+                Directory.CreateDirectory(nested);
+
+                int d1, k1, f1;
+                long b1;
+                StaleArchive.Cleanup(root, 1, 7, null, true, out d1, out k1, out b1, out f1);
+                bool onlyNewestKept = Directory.Exists(newest) && !Directory.Exists(mid) && !Directory.Exists(old);
+                bool untouched = Directory.Exists(unrelated) && File.Exists(Path.Combine(unrelated, "keep.txt"))
+                              && Directory.Exists(volumeDir) && File.Exists(Path.Combine(volumeDir, "F_exFAT_6E8BB28F_index.md"))
+                              && Directory.Exists(stateDir) && File.Exists(Path.Combine(stateDir, "s.json"))
+                              && Directory.Exists(reservedStale) && Directory.Exists(nested);
+                bool counters1 = d1 == 2 && k1 == 1 && b1 == (2048L + 4096L) && f1 == 0;
+                bool ok1 = onlyNewestKept && untouched && counters1;
+                if (!ok1) sp++;
+                Console.WriteLine("  stale-keep1 deleted=" + d1 + " kept=" + k1 + " freed=" + b1 +
+                                  " onlyNewest=" + onlyNewestKept + " untouched=" + untouched +
+                                  " counters=" + counters1 + (ok1 ? " OK" : " FAIL"));
+
+                // 二、staleKeep=0 -> 全删（含上一用例留下的那个最新归档：0 就是不留任何一代）
+                // 2) a keep count of zero deletes every archive, including the newest one left by the previous case
+                MakeStaleDir(root, "D_X.stale-20261120-010101", 1, 100);
+                MakeStaleDir(root, "D_X.stale-20261121-010101", 2, 200);
+                MakeStaleDir(root, "D_X.stale-20261122-010101", 3, 300);
+                int d2, k2, f2;
+                long b2;
+                StaleArchive.Cleanup(root, 0, 7, null, true, out d2, out k2, out b2, out f2);
+                bool ok2 = d2 == 4 && k2 == 0 && b2 == (600L + 1024L)
+                        && !Directory.Exists(Path.Combine(root, "D_X.stale-20261122-010101"))
+                        && !Directory.Exists(newest);
+                if (!ok2) sp++;
+                Console.WriteLine("  stale-keep0 deleted=" + d2 + " kept=" + k2 + " freed=" + b2 + (ok2 ? " OK" : " FAIL"));
+
+                // 三、staleMaxAgeDays=1 且归档已 3 天 -> 即使排在最新也被删
+                // 3) with an age limit of one day an archive that is three days old is deleted even when it is the newest
+                string aged = MakeStaleDir(root, "E_Y.stale-20261101-000000", 3 * 24 * 60, 700);
+                int d3, k3, f3;
+                long b3;
+                StaleArchive.Cleanup(root, 5, 1, null, true, out d3, out k3, out b3, out f3);
+                bool ok3 = d3 == 1 && k3 == 0 && b3 == 700L && !Directory.Exists(aged);
+                if (!ok3) sp++;
+                Console.WriteLine("  stale-age deleted=" + d3 + " kept=" + k3 + " freed=" + b3 + (ok3 ? " OK" : " FAIL"));
+
+                // 四、本轮刚归档出来的目录：策略本来是保留 5 个，也必须被即刻回收
+                // 4) the directory this very run just archived is reclaimed outright even though the policy would keep five
+                string justArchived = MakeStaleDir(root, "F_Z.stale-20261202-000000", 1, 800);
+                var thisRun = new List<string>();
+                thisRun.Add(justArchived);
+                int d4, k4, f4;
+                long b4;
+                StaleArchive.Cleanup(root, 5, 0, thisRun, true, out d4, out k4, out b4, out f4);
+                bool ok4 = d4 == 1 && k4 == 0 && b4 == 800L && !Directory.Exists(justArchived);
+                if (!ok4) sp++;
+                Console.WriteLine("  stale-thisrun deleted=" + d4 + " kept=" + k4 + " freed=" + b4 + (ok4 ? " OK" : " FAIL"));
+
+                // 五、渲染失败时不动本轮归档：新目录可能不完整，旧目录还是唯一可用的一代
+                // 5) a failed render leaves this run's archive alone, because the new directory may be incomplete
+                string keptOnFailure = MakeStaleDir(root, "G_W.stale-20261202-010101", 1, 900);
+                var failedRun = new List<string>();
+                failedRun.Add(keptOnFailure);
+                int d5, k5, f5;
+                long b5;
+                StaleArchive.Cleanup(root, 5, 0, failedRun, false, out d5, out k5, out b5, out f5);
+                bool ok5 = d5 == 0 && k5 == 1 && Directory.Exists(keptOnFailure);
+                if (!ok5) sp++;
+                Console.WriteLine("  stale-renderfail deleted=" + d5 + " kept=" + k5 +
+                                  " stillThere=" + Directory.Exists(keptOnFailure) + (ok5 ? " OK" : " FAIL"));
+
+                // 六、负对照：把「保留最新 N 个」短路成「全不删」，上面第一条断言必须变红
+                // 6) negative control: short circuit the retention rule into "delete nothing"; the first assertion must go red
+                // 先清掉上一条用例故意留下的目录，免得计数被它干扰
+                // clear the directory the previous case kept on purpose so the count is not polluted
+                try { if (Directory.Exists(keptOnFailure)) Directory.Delete(keptOnFailure, true); } catch { }
+                string redNewest = MakeStaleDir(root, "H_R.stale-20261125-200659", 1, 10);
+                MakeStaleDir(root, "H_R.stale-20261120-200659", 2, 20);
+                MakeStaleDir(root, "H_R.stale-20261115-200659", 3, 30);
+                StaleArchive.DisableKeepForTest = true;
+                int d6, k6, f6;
+                long b6;
+                StaleArchive.Cleanup(root, 1, 0, null, true, out d6, out k6, out b6, out f6);
+                // 短路后三个都留下 = 第一条断言「只留最新 1 个」在这里必然为假（这就是红）
+                bool red = d6 == 0 && k6 == 3 && Directory.Exists(redNewest);
+                if (!red) sp++;
+                Console.WriteLine("  stale-red deleted=" + d6 + " kept=" + k6 +
+                                  " keepShortCircuited=" + red + (red ? " OK" : " FAIL"));
+                StaleArchive.DisableKeepForTest = false;
+            }
+            catch (Exception ex)
+            {
+                sp++;
+                Console.WriteLine("  stale-* 异常 / exception: " + ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                StaleArchive.DisableKeepForTest = false;
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+            }
+            problems += sp;
+            Console.WriteLine("  STALE problems=" + sp);
         }
 
         // ---- 一体化模式（--all）自检 / self test for the merged mode ----

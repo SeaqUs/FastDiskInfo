@@ -83,6 +83,15 @@ namespace FastDiskInfo
         // <volume root>\fastdiskinfo-index\ (stage 3b-1).
         public bool PortableIndexEnabled = false;
 
+        // 归档目录（<旧卷目录>.stale-时间戳）回收策略，配置节点 index.staleKeep / index.staleMaxAgeDays
+        // 保留数缺省 1：同一老卷名（同一块盘的前几代）最多留最新 1 个；最大年龄缺省 7 天，0 表示不按年龄删
+        // Reclamation policy for archive directories (<oldTag>.stale-timestamp), configured as index.staleKeep and
+        // index.staleMaxAgeDays. The default keep count is one, so at most the newest archive of one old volume name
+        // (the previous generations of one disk) survives; the default maximum age is seven days and zero turns the
+        // age rule off.
+        public int StaleKeep = ConfigStore.DefaultStaleKeep;
+        public int StaleMaxAgeDays = ConfigStore.DefaultStaleMaxAgeDays;
+
         // 某个序列号是否在常驻清单里（大小写不敏感；空序列号一律 false）
         // whether a serial number is in the persistent list (case-insensitive; an empty serial is always false)
         public bool IsPersistent(string serial)
@@ -173,6 +182,12 @@ namespace FastDiskInfo
         internal const int MaxIndexDepth = 5;
         internal const int DefaultIndexDepth = 5;
 
+        // 归档目录回收的缺省值：同一基名保留最新 1 个、超过 7 天的也删；范围校验只要求非负
+        // The defaults for archive reclamation: keep the newest one per base name and also delete anything older than
+        // seven days. Validation only requires the values to be non-negative.
+        internal const int DefaultStaleKeep = 1;
+        internal const int DefaultStaleMaxAgeDays = 7;
+
         // 把层数夹到 1..5 / clamp the depth into 1..5
         internal static int ClampIndexDepth(int value)
         {
@@ -190,8 +205,38 @@ namespace FastDiskInfo
             return DefaultIndexDepth;
         }
 
+        // 归档回收策略解析：配置值非法（负数）时回落到缺省并留 WARN，绝不让坏配置把清理逻辑带偏
+        // Resolve the reclamation policy: an illegal (negative) configured value falls back to the default with a WARN,
+        // so a broken configuration can never steer the cleanup logic.
+        internal static int ResolveStaleKeep(VolumeConfig cfg)
+        {
+            if (cfg == null) return DefaultStaleKeep;
+            if (cfg.StaleKeep < 0)
+            {
+                Log.Warn("[config] index.staleKeep 不能为负，按缺省处理 / index.staleKeep cannot be negative, using the default: " +
+                         cfg.StaleKeep.ToString(CultureInfo.InvariantCulture) +
+                         " -> " + DefaultStaleKeep.ToString(CultureInfo.InvariantCulture));
+                return DefaultStaleKeep;
+            }
+            return cfg.StaleKeep;
+        }
+
+        // 归档回收的最大年龄解析：0 表示不按年龄删；负数同样回落到缺省并留 WARN
+        // Resolve the maximum age: zero disables the age rule, and a negative value falls back to the default with a WARN
+        internal static int ResolveStaleMaxAgeDays(VolumeConfig cfg)
+        {
+            if (cfg == null) return DefaultStaleMaxAgeDays;
+            if (cfg.StaleMaxAgeDays < 0)
+            {
+                Log.Warn("[config] index.staleMaxAgeDays 不能为负，按缺省处理 / index.staleMaxAgeDays cannot be negative, " +
+                         "using the default: " + cfg.StaleMaxAgeDays.ToString(CultureInfo.InvariantCulture) +
+                         " -> " + DefaultStaleMaxAgeDays.ToString(CultureInfo.InvariantCulture));
+                return DefaultStaleMaxAgeDays;
+            }
+            return cfg.StaleMaxAgeDays;
+        }
+
         // 输出根解析：命令行显式给出 > config.json 的 outRoot > 内置默认 C:\FastDiskInfo
-        // resolve the output root: an explicit command line value wins, then outRoot from config.json, then the default
         internal static string ResolveOutRoot(string cliOutRoot, bool cliExplicit, VolumeConfig cfg, string fallbackRoot)
         {
             string fallback = string.IsNullOrEmpty(fallbackRoot) ? DefaultOutRoot : fallbackRoot;
@@ -505,6 +550,14 @@ namespace FastDiskInfo
             // the on-volume index switch, false by default; both the UI and the log must show which way it is set
             sb.AppendLine("[config] portableIndex.enabled=" + (cfg.PortableIndexEnabled ? "true" : "false") +
                           "（默认 / default false：是否把索引与笔记写到卷根 / whether the index and notes go to the volume root）");
+            // 归档目录回收策略：让人一眼看清当前的保留数与最大年龄
+            // the archive reclamation policy, so the current keep count and maximum age are visible at a glance
+            sb.AppendLine("[config] index.staleKeep=" + ResolveStaleKeep(cfg).ToString(CultureInfo.InvariantCulture) +
+                          "（默认 / default " + DefaultStaleKeep.ToString(CultureInfo.InvariantCulture) +
+                          "：同一旧卷名下最多保留最新几个 .stale 归档 / how many archives of one old volume name survive）");
+            sb.AppendLine("[config] index.staleMaxAgeDays=" + ResolveStaleMaxAgeDays(cfg).ToString(CultureInfo.InvariantCulture) +
+                          "（默认 / default " + DefaultStaleMaxAgeDays.ToString(CultureInfo.InvariantCulture) +
+                          "，0 = 不按年龄删 / zero turns the age rule off）");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
                 PersistentVolume v = cfg.PersistentVolumes[i];
@@ -541,6 +594,10 @@ namespace FastDiskInfo
             // 盘内索引开关：默认 false，写出来是为了让人一眼看到当前取值（新功能默认关）
             // the on-volume index switch, false by default; it is written out so the current value is visible at a glance
             sb.Append("  \"portableIndex\": { \"enabled\": ").Append(cfg.PortableIndexEnabled ? "true" : "false").Append(" },\n");
+            // 归档目录回收策略单独占一个 index 节点：index.staleKeep / index.staleMaxAgeDays
+            // the archive reclamation policy gets its own index node: index.staleKeep and index.staleMaxAgeDays
+            sb.Append("  \"index\": { \"staleKeep\": ").Append(ResolveStaleKeep(cfg).ToString(CultureInfo.InvariantCulture));
+            sb.Append(", \"staleMaxAgeDays\": ").Append(ResolveStaleMaxAgeDays(cfg).ToString(CultureInfo.InvariantCulture)).Append(" },\n");
             sb.Append("  \"persistentVolumes\": [");
             for (int i = 0; i < cfg.PersistentVolumes.Count; i++)
             {
@@ -684,6 +741,25 @@ namespace FastDiskInfo
                 }
             }
 
+            // 归档目录回收策略：缺节点（含所有旧配置）一律取缺省 1 / 7，绝不因为字段缺失而把清理关掉或放大
+            // the archive reclamation policy: a missing node (every older configuration) keeps the defaults of one and
+            // seven days, so an absent field can neither disable nor amplify the cleanup
+            int indexPos = text.IndexOf("\"index\"", StringComparison.Ordinal);
+            if (indexPos >= 0)
+            {
+                int indexBrace = text.IndexOf('{', indexPos);
+                if (indexBrace > 0)
+                {
+                    int indexEnd = FindMatchingBrace(text, indexBrace);
+                    if (indexEnd > indexBrace)
+                    {
+                        string indexObj = text.Substring(indexBrace, indexEnd - indexBrace + 1);
+                        cfg.StaleKeep = ReadLongLiteral(indexObj, "staleKeep", DefaultStaleKeep);
+                        cfg.StaleMaxAgeDays = ReadLongLiteral(indexObj, "staleMaxAgeDays", DefaultStaleMaxAgeDays);
+                    }
+                }
+            }
+
             // 逐个对象提取（花括号配对，容忍字符串里的花括号）
             // extract object by object using brace matching, tolerating braces inside strings
             pos = lb + 1;
@@ -737,6 +813,37 @@ namespace FastDiskInfo
             if (p + 4 <= text.Length && string.Compare(text, p, "true", 0, 4, StringComparison.OrdinalIgnoreCase) == 0) return true;
             if (p + 5 <= text.Length && string.Compare(text, p, "false", 0, 5, StringComparison.OrdinalIgnoreCase) == 0) return false;
             return fallback;
+        }
+
+        // 读一个整数（非负）字面量：写坏的、超界的、缺失的一律回退默认值，并在越界时留 WARN
+        // Reads a non-negative integer literal: a broken, out of range or missing value falls back to the default, and an
+        // out of range value leaves a WARN.
+        private static int ReadLongLiteral(string text, string key, int fallback)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(key)) return fallback;
+            int pos = text.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
+            if (pos < 0) return fallback;
+            int colon = text.IndexOf(':', pos);
+            if (colon < 0) return fallback;
+            int p = colon + 1;
+            while (p < text.Length && char.IsWhiteSpace(text[p])) p++;
+            long value = 0;
+            bool any = false;
+            while (p < text.Length && char.IsDigit(text[p]))
+            {
+                value = value * 10 + (text[p] - '0');
+                any = true;
+                p++;
+                if (value > int.MaxValue) break;
+            }
+            if (!any) return fallback;
+            if (value > int.MaxValue)
+            {
+                Log.Warn("[config] " + key + " 超出整数范围，按缺省处理 / " + key + " is out of range, using the default: " +
+                         fallback.ToString(CultureInfo.InvariantCulture));
+                return fallback;
+            }
+            return (int)value;
         }
 
         private static PersistentVolume ParseVolume(string obj)

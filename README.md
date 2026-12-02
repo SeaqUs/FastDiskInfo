@@ -176,6 +176,7 @@ FastDiskInfo.exe --uninstall-autostart
   "version": 1,
   "outRoot": "C:\\FastDiskInfo",
   "indexDepth": 5,
+  "index": { "staleKeep": 1, "staleMaxAgeDays": 7 },
   "persistentVolumes": [
     {
       "serial": "12345678",
@@ -201,6 +202,25 @@ FastDiskInfo.exe --uninstall-autostart
 | `persistentVolumes[].letter` | 字符串 | — | 记录时的盘符，仅作参考，每次都会重新解析 |
 | `persistentVolumes[].driveType` | 字符串 | — | 卷类型：`Fixed` / `Removable` / `Network` 等 |
 | `persistentVolumes[].addedAt` | 字符串 | — | 加入时间（ISO 8601，UTC） |
+| `index.staleKeep` | 整数 | `1` | 同一旧卷目录名（即同一块盘的前几代）下最多保留几个 `.stale-*` 归档目录，`0` = 全删。负数按缺省处理并记 WARN |
+| `index.staleMaxAgeDays` | 整数 | `7` | `.stale-*` 归档目录的最大保留天数，超过即删，`0` = 不按年龄删。负数按缺省处理并记 WARN |
+
+### 5.1 归档目录 `.stale-*` 的回收
+
+卷身份用「卷序列号」而不是盘符，所以**盘符变了不会产生垃圾目录**；只有**同一块盘换了卷标**时，渲染会把旧卷目录整目录改名归档成
+`<旧卷目录名>.stale-yyyyMMdd-HHmmss`。这类目录全仓**没有任何读取方**（笔记巡检显式跳过 `.stale-`），旧目录与新目录是同一块物理盘的前后两代，
+新的一代已完整落盘，因此留着只会白占空间（本机实测一份 C: 归档 141.51 MB）。
+
+回收规则（每轮渲染收尾执行，配置项见上表）：
+
+1. **本轮刚归档的那一个**：在本轮新卷目录完整写完（渲染成功）之后**直接删除**，不再保留。渲染失败时反过来——保留旧的一代，因为新目录可能不完整，
+   此时日志会留一条 WARN 说明它被保住了。
+2. **历史遗留**：扫 `<out>` 顶层的 `*.stale-*`，同一旧卷目录名下按最后写入时间保留最新 `index.staleKeep` 个，并删除超过
+   `index.staleMaxAgeDays` 天的。
+3. **绝不触碰**：非 `.stale-` 后缀的目录、真实卷目录、`_state`、`_logs`、`config.json`，以及下划线开头的保留名（即使名字里含 `.stale-`）；
+   只扫顶层、不递归，子目录里的同名目录一律不碰。
+4. 统计进渲染日志：`deleted` / `kept` / `freed`（释放字节数）/ `failed`（删除失败数）。删除失败只告警并计数，绝不影响渲染结论。
+
 
 首次运行（配置文件不存在）时：交互环境只提示用 `--config` / 托盘设置去配置，不自动创建；
 非交互环境（守护后台）会写一份空配置并继续运行。**配置文件被手工改坏也不会导致程序起不来**：

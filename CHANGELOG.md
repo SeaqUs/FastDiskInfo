@@ -6,6 +6,12 @@
 
 ---
 
+## 2026-12-02（beta 26.1130）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 20:30 | **`.stale-*` 归档目录自动回收**（不改命名规则，命名改动等管理员拍板）：卷身份用序列号，盘符变了不会产生垃圾目录；只有同一块盘换卷标时渲染才把旧卷目录改名归档成 `<旧卷目录名>.stale-yyyyMMdd-HHmmss`，而这类目录全仓没有读取方（笔记巡检显式跳过 `.stale-`），留着只白占空间（本机实测 5 个历史归档共 173.07 MB，其中一份 C: 归档 141.51 MB）。新行为：① **本轮刚归档的那一个**在新卷目录完整写完（渲染成功）后**立即删除**，渲染失败则保留旧一代并留 WARN；② 每轮渲染收尾扫 `<out>` 顶层的 `*.stale-*`，同一旧卷名按最后写入时间保留最新 `index.staleKeep`（缺省 1）个，并删除超过 `index.staleMaxAgeDays`（缺省 7，`0` = 不按年龄删）天的；③ 统计 `staleDeleted` / `staleKept` / `staleBytesFreed` / `staleDeleteFailed` 进渲染统计与日志；④ **绝不触碰**非 `.stale-` 目录、真实卷目录、`_state`、`_logs`、`config.json` 与下划线开头的保留名（即使名字含 `.stale-`），且只扫顶层不递归。`--help` 未新增开关（仅配置项）。自检新增六条断言并实测全绿：`stale-keep1`（3 个同基名 + 无关目录 + 真实卷目录 → deleted=2 kept=1 freed=6144 onlyNewest=True untouched=True）、`stale-keep0`（全删 deleted=4 freed=1624）、`stale-age`（3 天前 + 限 1 天 → deleted=1）、`stale-thisrun`（策略本可留 5 个也即刻回收）、`stale-renderfail`（渲染失败保留旧一代）、`stale-red`（把保留规则短路成「全不删」→ 第一条断言必须变红）。**红相实测**：把 `effectiveKeep` 强制成 `int.MaxValue` 后 `stale-keep1` FAIL（onlyNewest=False）、`STALE problems=6`、`--selftest` 退出码 1；回滚后 `STALE problems=0`、退出码 0。另：`scripts\ci\selftest.ps1 -StrictWarnings` 退出码 0（账本 9/9/0，新增「渲染未成功，保留本轮归档目录」一条入账）。两次 clean 重建 SHA-256 一致 `B43A64E1…32F95`（408,064 B） | `src\StaleArchive.cs`（新）、`src\Render.cs`、`src\Config.cs`、`src\Program.cs`、`scripts\ci\selftest.ps1`、`README.md` | exe 382,976 → 408,064 B |
+
 ## 2026-11-30（beta 26.1130）
 
 | 时间 | 动作 | 文件 | 大小 |

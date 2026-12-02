@@ -59,6 +59,16 @@ namespace FastDiskInfo
         internal string RefuseReason = string.Empty;
         internal int BackupMoved;            // R2-01：移入回收站的旧笔记数 / old notes moved into the trash folder
         internal int StaleVolumeDirs;        // R2-03：因换卷标而归档的旧卷目录数 / old volume directories archived after a relabel
+        // 归档目录回收（2026-12-02）：删除数、保留数、释放字节数、删除失败数
+        // archive reclamation (2026-12-02): deleted count, kept count, bytes freed and failed deletions
+        internal int StaleDeleted;
+        internal int StaleKept;
+        internal long StaleBytesFreed;
+        internal int StaleDeleteFailed;
+        // 本轮因换卷标刚归档出来的目录全路径（渲染成功后立即回收，不再保留）
+        // the full paths this run just archived because a volume was relabelled; they are reclaimed right after a
+        // successful render instead of being kept
+        internal List<string> ArchivedStaleThisRun = new List<string>();
         internal string VolumeDir = string.Empty;
         internal string IndexPath = string.Empty;
         // 清单缺失标记：拿不到清单时不能静默产出空索引 / set when the inventory is missing so we never emit an empty index silently
@@ -101,6 +111,27 @@ namespace FastDiskInfo
         {
             s_depthExplicit = explicitDepth;
         }
+
+        // 归档目录（.stale-*）回收策略：保留数与最大年龄，由 config.json 的 index 节点决定
+        // The archive (.stale-*) reclamation policy: the keep count and the maximum age, taken from the index node of
+        // config.json.
+        private static int s_staleKeep = ConfigStore.DefaultStaleKeep;
+        private static int s_staleMaxAgeDays = ConfigStore.DefaultStaleMaxAgeDays;
+
+        internal static void SetStalePolicy(int keep, int maxAgeDays)
+        {
+            // 负数一律按 0 处理：0 个保留 = 全删、0 天 = 不按年龄删，语义明确且不会误伤
+            // negatives become zero: a keep count of zero deletes everything and an age of zero disables the age rule,
+            // both with clear semantics and no collateral damage
+            s_staleKeep = keep < 0 ? 0 : keep;
+            s_staleMaxAgeDays = maxAgeDays < 0 ? 0 : maxAgeDays;
+            Log.Info("[render] 归档目录回收策略 / archive reclamation policy: staleKeep=" +
+                     s_staleKeep.ToString(CultureInfo.InvariantCulture) +
+                     " staleMaxAgeDays=" + s_staleMaxAgeDays.ToString(CultureInfo.InvariantCulture));
+        }
+
+        internal static int CurrentStaleKeep() { return s_staleKeep; }
+        internal static int CurrentStaleMaxAgeDays() { return s_staleMaxAgeDays; }
 
         // 设置层数（越界一律夹到 1..5，保证任何调用路径都拿不到非法值）
         // set the depth; anything out of range is clamped into 1..5 so no call path can install an illegal value
@@ -682,6 +713,45 @@ namespace FastDiskInfo
             // 全局入口 / the global entry note
             WriteGlobalIndex(outRoot, volumeTag, volumeDirName, root, state, stats);
 
+            // 归档目录回收（2026-12-02）：
+            //   1) 本轮因换卷标刚归档出来的目录，在新卷目录已完整写完（本轮渲染没有失败）后直接删掉；
+            //   2) 其余历史遗留按 index.staleKeep / index.staleMaxAgeDays 处理。
+            // 走到这里说明本轮笔记与总索引都已落盘，且状态文件在上游已是 complete（渲染只在 state=complete 时才会被调用）。
+            // Reclaim the archives (2026-12-02): the directories this run archived are deleted once the new volume
+            // directory is fully written (this render did not fail), and the historical leftovers follow
+            // index.staleKeep / index.staleMaxAgeDays. Reaching this point means the notes and the master index are on
+            // disk, and the state file was already complete upstream (a render only runs when state is complete).
+            bool renderSucceeded = !stats.PostCheckFailed && stats.DuplicateNoteNames == 0 && !stats.Refused;
+            try
+            {
+                int staleDeleted;
+                int staleKept;
+                long staleFreed;
+                int staleFailed;
+                StaleArchive.Cleanup(outRoot, s_staleKeep, s_staleMaxAgeDays, stats.ArchivedStaleThisRun,
+                    renderSucceeded, out staleDeleted, out staleKept, out staleFreed, out staleFailed);
+                stats.StaleDeleted = staleDeleted;
+                stats.StaleKept = staleKept;
+                stats.StaleBytesFreed = staleFreed;
+                stats.StaleDeleteFailed = staleFailed;
+                if (staleDeleted > 0 || staleFailed > 0)
+                {
+                    Log.Info("[render] 归档目录回收 / archive reclamation: deleted=" +
+                             staleDeleted.ToString(CultureInfo.InvariantCulture) +
+                             " kept=" + staleKept.ToString(CultureInfo.InvariantCulture) +
+                             " freed=" + staleFreed.ToString("N0", CultureInfo.InvariantCulture) + " B" +
+                             " failed=" + staleFailed.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            catch (Exception ex)
+            {
+                // 回收失败绝不能影响渲染结论：只告警并计入失败数
+                // reclamation must never change the render verdict: warn and count it as a failure
+                stats.StaleDeleteFailed++;
+                Log.Warn("[render] 归档目录回收整体失败 / archive reclamation failed as a whole: " +
+                         ex.GetType().Name + ": " + ex.Message);
+            }
+
             return stats;
         }
 
@@ -1037,6 +1107,12 @@ namespace FastDiskInfo
                                 {
                                     Directory.Move(oldDir, archive);
                                     stats.StaleVolumeDirs++;
+                                    // 记下本次归档的目录：新卷目录写完后（渲染成功）直接回收，不再长期保留。
+                                    // 旧目录与新目录是同一块物理盘的前后两代，新一代已完整落盘，旧一代没有读取方。
+                                    // record the archive so the tail of the render can reclaim it once the new volume
+                                    // directory is fully written. Old and new are two generations of one physical disk,
+                                    // the new one is complete and the old one has no reader.
+                                    stats.ArchivedStaleThisRun.Add(archive);
                                     Log.Warn("[render] 卷标已变更，旧卷目录已归档 / volume relabelled, old directory archived: " + oldDir + " -> " + archive);
                                 }
                                 catch (Exception ex)
