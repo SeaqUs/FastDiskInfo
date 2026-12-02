@@ -49,7 +49,10 @@ namespace FastDiskInfo
         // --portable-probe：只读探测某个卷根上的盘内索引（阶段 3a 的读侧诊断命令，刻意不写进 --help）
         // --portable-probe: a read only probe of the on-volume index at one volume root, the stage 3a diagnostic command;
         // it is deliberately absent from --help
-        PortableProbe = 17
+        PortableProbe = 17,
+        // --migrate-index-names：把旧格式（含盘符）的索引命名一次性迁到新格式（2026-12-03 去盘符）
+        // --migrate-index-names: migrate the old letter carrying index names to the new letter free form once
+        MigrateIndexNames = 18
     }
 
     internal sealed class Options
@@ -195,6 +198,10 @@ namespace FastDiskInfo
 
         // --portable-probe 的目标卷根（只读诊断用，不进 --help）/ the target volume root of --portable-probe
         internal string PortableProbeRoot = null;
+
+        // --dry-run：只打印计划不落盘（目前供 --migrate-index-names 使用）
+        // --dry-run: print the plan and write nothing; currently used by --migrate-index-names
+        internal bool DryRun = false;
     }
 
     internal static class ArgParser
@@ -355,6 +362,22 @@ namespace FastDiskInfo
                     if (v == null) { o.ParseError = "--portable-probe 需要一个卷根参数 / requires a volume root"; return o; }
                     o.PortableProbeRoot = v;
                     o.Mode = RunMode.PortableProbe;
+                    continue;
+                }
+                if (string.Equals(key, "--migrate-index-names", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 一次性命名迁移（幂等）：把旧格式 <盘符>_<卷标>_<serial8> 的目录/笔记/状态/frag 迁到新格式。
+                    // 配合 --dry-run 只打印计划、不落盘，用于在生产索引上先做人工确认。
+                    // one shot, idempotent name migration from the old <letter>_<label>_<serial8> family to the new form;
+                    // with --dry-run it only prints the plan so production data can be reviewed first.
+                    o.Mode = RunMode.MigrateIndexNames;
+                    continue;
+                }
+                if (string.Equals(key, "--dry-run", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 只打印计划不落盘：目前只有 --migrate-index-names 使用它
+                    // print the plan without writing anything; currently only --migrate-index-names honours it
+                    o.DryRun = true;
                     continue;
                 }
                 if (string.Equals(key, "--tray-exit-ms", StringComparison.OrdinalIgnoreCase))

@@ -460,14 +460,19 @@ namespace FastDiskInfo
         {
             var stats = new RenderStats();
             string volumeDirName;
-            string volumeTag = VolumeTag(drive, out volumeDirName);
+            // 2026-12-03 起卷 tag 不再含盘符，撞名时由 TagForOutRoot 在同一个输出根内追加 _2/_3 消解
+            // since 2026-12-03 the tag carries no drive letter, and TagForOutRoot resolves collisions inside one output
+            // root by appending _2 or _3
+            string volumeTag = VolumeIdentity.TagForOutRoot(drive, outRoot);
+            volumeDirName = volumeTag;
             stats.VolumeDir = volumeDirName;
 
             string letter = drive.Substring(0, 1).ToUpperInvariant();
             string volumeRoot = letter + @":\";
             string stateDir = Path.Combine(outRoot, "_state");
-            // 清单 / 状态 / 笔记清单都按 <盘符>_<serial8> 命名，与卷目录名一起构成完整的卷身份
-            // inventory, state and note manifest are all keyed by <letter>_<serial8>
+            // 清单 / 状态 / 笔记清单与卷目录同键（2026-12-03 起这个键就是卷 tag，不含盘符）
+            // the inventory, state and note manifest share the key of the volume directory; since 2026-12-03 that key is
+            // the volume tag and carries no drive letter
             string volumeKey = VolumeIdentity.Key(drive);
             string inventoryPath = Path.Combine(stateDir, volumeKey + ".inventory.jsonl");
             string statePath = ScanStateFile.PathFor(stateDir, volumeKey);
@@ -711,7 +716,7 @@ namespace FastDiskInfo
             }
 
             // 全局入口 / the global entry note
-            WriteGlobalIndex(outRoot, volumeTag, volumeDirName, root, state, stats);
+            WriteGlobalIndex(outRoot, volumeTag, volumeDirName, drive, root, state, stats);
 
             // 归档目录回收（2026-12-02）：
             //   1) 本轮因换卷标刚归档出来的目录，在新卷目录已完整写完（本轮渲染没有失败）后直接删掉；
@@ -1035,7 +1040,7 @@ namespace FastDiskInfo
         // FD-10: the global index is now rebuilt from per-volume fragment files instead of read-modify-write.
         // The old form lost concurrent updates and left stale rows after a volume label change; fragments make each
         // volume independent, and the entry page is reduced inside the mutex with orphan fragments removed.
-        private static void WriteGlobalIndex(string outRoot, string volumeTag, string volumeDirName,
+        private static void WriteGlobalIndex(string outRoot, string volumeTag, string volumeDirName, string drive,
             DirNode root, ScanStateFile state, RenderStats stats)
         {
             string path = Path.Combine(outRoot, "_全部存储设备.md");
@@ -1072,7 +1077,7 @@ namespace FastDiskInfo
                     // Naming plan A: the fragment records the serial from the same source as the directory and
                     // state names. The relabel branch fires only when the serial matches and the tag differs; a
                     // different serial means a different disk whose directory must never be archived.
-                    string mySerial = VolumeIdentity.Serial8(volumeTag.Substring(0, 1) + ":");
+                    string mySerial = VolumeIdentity.Serial8(drive);
                     string fragBody = "serial=" + mySerial + "\n" + entry + "\n";
                     File.WriteAllText(Path.Combine(fragmentDir, volumeTag + ".frag"), fragBody, new UTF8Encoding(false));
 

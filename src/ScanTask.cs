@@ -386,7 +386,7 @@ namespace FastDiskInfo
                 {
                     PortableIndexExpectation expected = PortableIndexExpectation.FromDrive(opt.Drive);
                     PortableIndexPlan plan;
-                    baseline = PortableIndexAdoption.TryBuild(root, expected, VolumeIdentity.Tag(opt.Drive), out plan);
+                    baseline = PortableIndexAdoption.TryBuild(root, expected, VolumeIdentity.TagForOutRoot(opt.Drive, opt.OutRoot), out plan);
                     result.PortableBaselineReason = baseline.ReasonCode;
                     Log.Info("[portable] 基线判定 / baseline decision: usable=" + baseline.Usable +
                              " reason=" + baseline.ReasonCode + " plan='" + plan.Why + "' detail='" + baseline.Detail + "'");
@@ -718,7 +718,7 @@ namespace FastDiskInfo
                 {
                     try
                     {
-                        string localNotes = Path.Combine(opt.OutRoot, VolumeIdentity.Tag(opt.Drive));
+                        string localNotes = Path.Combine(opt.OutRoot, VolumeIdentity.TagForOutRoot(opt.Drive, opt.OutRoot));
                         long identical, failed;
                         long copied = PortableIndexAdoption.CopyNotes(baseline, localNotes, out identical, out failed);
                         result.PortableNotesCopied = copied;

@@ -59,11 +59,11 @@ namespace FastDiskInfo
             return serial.ToUpperInvariant();
         }
 
-        // 状态文件 / 清单 / 断点队列的键：<盘符>_<serial8>，例如 C_A1B2C3D4
-        // key used for the state file, inventory and note manifest: <letter>_<serial8>, for example C_A1B2C3D4
+        // 状态文件 / 清单 / 断点队列的键：与卷 tag 完全一致（2026-12-03 去盘符）
+        // key used for the state file, inventory and note manifest: identical to the volume tag (letter removed 2026-12-03)
         internal static string Key(string drive)
         {
-            return Letter(drive) + "_" + Serial8(drive);
+            return Tag(drive);
         }
 
         // 清洗卷标里对 Obsidian 非法的字符；与 Render.Sanitize 保持同一套规则（此处单独实现以免相互依赖）
@@ -90,13 +90,46 @@ namespace FastDiskInfo
             if (s.Length > maxLen) s = s.Substring(0, maxLen);
             return s;
         }
-        // 卷目录名 = 笔记前缀：<盘符>_<清洗后卷标或文件系统>_<serial8>，例如 F_exFAT_6E8BB28F
-        // volume directory name and note prefix: <letter>_<sanitized label or filesystem>_<serial8>
+        // 卷目录名 = 笔记前缀 = 状态文件键（2026-12-03 起不再含盘符：盘符会变，序列号才是身份）
+        // 正常：<清洗后卷标或文件系统>_<serial8>，例如 exFAT_6E8BB28F
+        // 序列号取不到或全 0：<卷标>_<总容量GB>G_<文件系统>，例如 P123_31G_exFAT（身份退化，但同样不含盘符）
+        // The volume directory name, note prefix and state key. Since 2026-12-03 they no longer contain the drive letter
+        // because the letter changes while the serial number is the real identity:
+        //   normal: <sanitized label or filesystem>_<serial8>, for example exFAT_6E8BB28F
+        //   no usable serial: <label>_<total GB>G_<filesystem>, for example P123_31G_exFAT (weaker identity, still letter free)
+        internal const string ZeroSerial = "00000000";
+
+        // 卷信息辅助：总容量与文件系统（FakeLabel 生效时仍要读真实文件系统，否则测试与生产两头都不对）
+        // Volume information helpers: total size and filesystem. They read the real values even when FakeLabel is set,
+        // otherwise neither the tests nor production would be right.
+        private static long TotalBytesOf(string letter)
+        {
+            try { return new DriveInfo(letter).TotalSize; } catch { return 0; }
+        }
+
+        private static string FormatOf(string letter)
+        {
+            try { return new DriveInfo(letter).DriveFormat; } catch { return string.Empty; }
+        }
+
+        // 序列号是否可用（8 位十六进制且不是全 0）/ whether the serial is usable (eight hex digits, not all zeros)
+        internal static bool IsUsableSerial(string serial)
+        {
+            if (string.IsNullOrEmpty(serial) || serial.Length != 8) return false;
+            if (string.Equals(serial, ZeroSerial, StringComparison.OrdinalIgnoreCase)) return false;
+            foreach (char c in serial)
+            {
+                if (!Uri.IsHexDigit(c)) return false;
+            }
+            return true;
+        }
+
         internal static string Tag(string drive)
         {
             string letter = Letter(drive);
             string label = FakeLabel;
             string format = string.Empty;
+            long totalBytes = 0;
             if (label == null)
             {
                 try
@@ -104,6 +137,7 @@ namespace FastDiskInfo
                     var di = new DriveInfo(letter);
                     label = di.VolumeLabel;
                     format = di.DriveFormat;
+                    totalBytes = di.TotalSize;
                 }
                 catch
                 {
@@ -111,18 +145,78 @@ namespace FastDiskInfo
                     label = string.Empty;
                 }
             }
+            else
+            {
+                // 测试钩子给了假卷标：文件系统与容量仍读真盘，避免两种模式口径不一致
+                // the test hook supplied a fake label, so the format and size still come from the real drive
+                format = FormatOf(letter);
+                totalBytes = TotalBytesOf(letter);
+            }
 
             string suffix = !string.IsNullOrWhiteSpace(label) ? label : format;
             if (string.IsNullOrWhiteSpace(suffix)) suffix = "volume";
 
-            string tag = letter + "_" + SanitizeTagPart(suffix, 24);
+            string head = SanitizeTagPart(suffix, 24);
             if (LegacyTag)
             {
                 // 负对照专用：故意退回旧命名（盘符_卷标），用来证明用例会变红
                 // negative control only: deliberately fall back to the old naming so the tests can be shown to fail
-                return tag;
+                return letter + "_" + head;
             }
-            return tag + "_" + Serial8(drive);
+
+            string serial = Serial8(drive);
+            if (IsUsableSerial(serial)) return head + "_" + serial;
+
+            // 序列号不可用：改用「卷标_总容量G_文件系统」；容量向上取整，避免 0G
+            // the serial is unusable, so fall back to label plus total gigabytes plus filesystem; the size is rounded up
+            // so a small volume never shows up as zero
+            long gb = totalBytes <= 0 ? 0 : (totalBytes + (1L << 30) - 1) >> 30;
+            string fs = string.IsNullOrWhiteSpace(format) ? "fs" : SanitizeTagPart(format, 12);
+            return head + "_" + gb.ToString(System.Globalization.CultureInfo.InvariantCulture) + "G_" + fs;
+        }
+
+        // 撞名消解：同标签的另一块盘已经占了 <out>\<tag> 或它的状态文件，就依次尝试 _2、_3……
+        // 判定「这个槽位是不是我的」：槽位既没有目录也没有状态文件 = 空，可以用；否则读它状态里的 root，
+        // 序列号与我相同才算我的（不存在的 root 视为占用，宁可换槽也不覆盖别人的数据）。
+        // Collision resolution: when another volume already occupies <out>\<tag> (directory or state file) the code tries
+        // _2, _3 and so on. A slot is mine when it is empty, or when the serial recorded in its state root equals mine;
+        // an unreadable root counts as occupied, because taking another volume's slot is never acceptable.
+        internal static string TagForOutRoot(string drive, string outRoot)
+        {
+            string baseTag = Tag(drive);
+            if (string.IsNullOrEmpty(outRoot)) return baseTag;
+            string serial = Serial8(drive);
+            for (int n = 1; n <= 99; n++)
+            {
+                string candidate = n == 1 ? baseTag
+                    : baseTag + "_" + n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (SlotIsMine(outRoot, candidate, serial)) return candidate;
+            }
+            return baseTag + "_99";
+        }
+
+        private static bool SlotIsMine(string outRoot, string tag, string serial)
+        {
+            string dir = Path.Combine(outRoot, tag);
+            string statePath = Path.Combine(outRoot, "_state", tag + ".state.json");
+            bool dirExists = Directory.Exists(dir);
+            bool stateExists = File.Exists(statePath);
+            if (!dirExists && !stateExists) return true;
+
+            // 槽位被占：读它的 root，比对序列号 / the slot is taken, so compare the serial of the recorded root
+            if (!stateExists) return false;
+            string root = string.Empty;
+            try
+            {
+                string text = File.ReadAllText(statePath, System.Text.Encoding.UTF8);
+                root = Json.GetString(text, "root", string.Empty);
+            }
+            catch { return false; }
+            if (string.IsNullOrEmpty(root)) return false;
+            string otherSerial;
+            try { otherSerial = DirectEnumerator.VolumeSerial(root); }
+            catch { return false; }
+            return string.Equals(otherSerial, serial, StringComparison.OrdinalIgnoreCase);
         }
     }
 }

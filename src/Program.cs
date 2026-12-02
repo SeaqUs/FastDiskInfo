@@ -90,6 +90,8 @@ namespace FastDiskInfo
                         return RunPortableProbe();
                     case RunMode.Render:
                         return RunRender();
+                    case RunMode.MigrateIndexNames:
+                        return RunMigrateIndexNames();
                     case RunMode.PrintConfig:
                         return RunPrintConfig();
                     case RunMode.ConfigWizard:
@@ -4119,7 +4121,7 @@ namespace FastDiskInfo
                 wopt.SwitchEnabled = switchOn;
                 wopt.LocalInventoryPath = Path.Combine(stateDir, volumeId + ".inventory.jsonl");
                 wopt.LocalStatePath = statePath;
-                wopt.VolumeDirName = VolumeIdentity.Tag(drive);
+                wopt.VolumeDirName = VolumeIdentity.TagForOutRoot(drive, s_options.OutRoot);
                 wopt.LocalNotesDir = Path.Combine(s_options.OutRoot, wopt.VolumeDirName);
                 wopt.ToolVersion = AppVersion;
                 PortableIndexWriteResult wr = PortableIndexWriter.Write(wopt);
@@ -5989,6 +5991,37 @@ namespace FastDiskInfo
         }
 
         // ---- --render ----
+        // --migrate-index-names：一次性把旧格式（含盘符）的索引命名迁到新格式；支持 --dry-run 只打印计划
+        // --migrate-index-names: migrate the old letter carrying index names to the new form once; --dry-run prints the
+        // plan only. Exit codes: 0 done, 8 some step failed, 64 bad arguments.
+        private static int RunMigrateIndexNames()
+        {
+            ApplyConfigOverrides();
+            InitLogging();
+
+            if (!s_options.OutRootExplicit)
+            {
+                Console.Error.WriteLine("--migrate-index-names 需要显式 --out（避免误迁移默认目录）/ requires an explicit --out so the " +
+                                        "default directory is never migrated by accident");
+                return 64;
+            }
+
+            Console.WriteLine("迁移目标根 / migration root: " + s_options.OutRoot);
+            Console.WriteLine(s_options.DryRun ? "模式 / mode: dry-run（只打印计划，不落盘 / plan only, nothing written）"
+                                               : "模式 / mode: 实际迁移 / real migration");
+            IndexNameMigration.MigrationStats stats = IndexNameMigration.Run(s_options.OutRoot, s_options.DryRun);
+            foreach (string line in stats.Lines) Console.WriteLine("  " + line);
+            Console.WriteLine("目录 / dirs=" + stats.DirsRenamed.ToString(CultureInfo.InvariantCulture) +
+                              " 笔记 / notes=" + stats.NotesRenamed.ToString(CultureInfo.InvariantCulture) +
+                              " 链接 / links=" + stats.LinksRewritten.ToString(CultureInfo.InvariantCulture) +
+                              " 状态 / state=" + stats.StateFilesRenamed.ToString(CultureInfo.InvariantCulture) +
+                              " 片段 / frags=" + stats.FragsRenamed.ToString(CultureInfo.InvariantCulture) +
+                              " 跳过 / skipped=" + stats.Skipped.ToString(CultureInfo.InvariantCulture) +
+                              " 失败 / failed=" + stats.Failed.ToString(CultureInfo.InvariantCulture));
+            foreach (string w in stats.Warnings) Console.WriteLine("[WARN] " + w);
+            return stats.Failed == 0 ? 0 : 8;
+        }
+
         private static int RunRender()
         {
             // 渲染要用到配置里的 outRoot 与 indexDepth，先解析优先级再开日志
