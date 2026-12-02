@@ -52,6 +52,16 @@ namespace FastDiskInfo
         internal long DirsScannedThisRun;
         internal string Root = string.Empty;
         internal int ExitCode;
+        // ---- 阶段 3b-2：盘内索引作为增量基线的结果（采纳与否、采纳了多少、是否覆盖整卷）----
+        // ---- stage 3b-2 results of using the on-volume index as an incremental baseline ----
+        internal bool PortableBaselineUsed;
+        internal string PortableBaselineReason = "not-tried";
+        internal long PortableAdoptedDirs;
+        internal long PortableAdoptedEntries;
+        internal long PortableNotesCopied;
+        // 覆盖整卷 = 没有任何目录需要枚举，因此也不需要重渲染
+        // whole volume coverage means no directory needed enumerating and therefore no re-render is needed
+        internal bool PortableAdoptedAll;
     }
 
     internal static class ScanTask
@@ -364,6 +374,67 @@ namespace FastDiskInfo
                 journal.Append("push", scanRoot);
             }
 
+            // ---- 阶段 3b-2：盘内索引作为增量基线（只读采纳，绝不枚举被采纳的目录）----
+            // ---- stage 3b-2: the on-volume index as an incremental baseline; adopting never enumerates those directories ----
+            // 触发条件：非续跑、整卷（非子树）、要写清单。子树扫描的清单只覆盖半棵树，不能拿整卷基线去对。
+            // Trigger conditions: not a resume, a whole volume rather than a subtree, and an inventory is wanted. A subtree
+            // inventory covers only half the tree and must never be compared against a whole volume baseline.
+            PortableBaseline baseline = null;
+            if (!resuming && string.IsNullOrEmpty(opt.Subtree) && inventory != null)
+            {
+                try
+                {
+                    PortableIndexExpectation expected = PortableIndexExpectation.FromDrive(opt.Drive);
+                    PortableIndexPlan plan;
+                    baseline = PortableIndexAdoption.TryBuild(root, expected, VolumeIdentity.Tag(opt.Drive), out plan);
+                    result.PortableBaselineReason = baseline.ReasonCode;
+                    Log.Info("[portable] 基线判定 / baseline decision: usable=" + baseline.Usable +
+                             " reason=" + baseline.ReasonCode + " plan='" + plan.Why + "' detail='" + baseline.Detail + "'");
+                    if (baseline.Usable)
+                    {
+                        // 抄条目：**没有任何枚举调用**，这是「跳过」的物理含义
+                        // replay the entries with no enumeration call whatsoever, which is what "skip" physically means
+                        long replayed = PortableIndexAdoption.Replay(baseline, inventory);
+                        inventoryLines += replayed;
+                        // 把盘内已完成目录全部灌进 doneSet：DFS 取到它们时直接 continue，绝不 EnumerateChildren
+                        // seed every completed directory into doneSet, so the DFS continues past them and never calls
+                        // EnumerateChildren on them
+                        foreach (string rel in baseline.Dirs)
+                        {
+                            string abs = string.IsNullOrEmpty(rel) ? scanRoot : Path.Combine(scanRoot, rel);
+                            if (doneSet.Add(abs)) result.PortableAdoptedDirs++;
+                        }
+                        if (doneSet.Add(scanRoot) == false) { /* 已在集合里，根目录本来就采纳了 */ }
+                        // counters 变量在下面才声明，这里直接用 state.Counters（同一个对象）
+                        // the counters variable is declared further down, so state.Counters is used here directly (same object)
+                        state.Counters.Files += baseline.Files;
+                        state.Counters.Folders += baseline.Folders;
+                        state.Counters.Bytes += baseline.Bytes;
+                        result.PortableBaselineUsed = true;
+                        result.PortableAdoptedEntries = replayed;
+                        // 覆盖整卷：盘内清单是整卷扫描的产物，因此不需要再枚举任何目录（也就不需要重渲染）
+                        // whole volume coverage: the on-volume inventory came from a whole volume scan, so no directory needs
+                        // enumerating and consequently no re-render is needed
+                        result.PortableAdoptedAll = true;
+                        Log.Info("[portable] 采纳盘内索引做基线 / adopted the on-volume index: dirs=" +
+                                 result.PortableAdoptedDirs.ToString(CultureInfo.InvariantCulture) +
+                                 " entries=" + replayed.ToString(CultureInfo.InvariantCulture) +
+                                 " files=" + baseline.Files.ToString(CultureInfo.InvariantCulture) +
+                                 " folders=" + baseline.Folders.ToString(CultureInfo.InvariantCulture) +
+                                 " builtAt='" + baseline.BuiltAt + "'");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // 采纳失败绝不能让扫描失败：回落全量扫描即可 / a failed adoption must never fail the scan; full scan instead
+                    baseline = null;
+                    result.PortableBaselineUsed = false;
+                    result.PortableBaselineReason = "error";
+                    Log.Warn("[portable] 基线采纳失败，回落全量扫描 / adoption failed, falling back to a full scan: " +
+                             ex.GetType().Name + ": " + ex.Message);
+                }
+            }
+
             var counters = state.Counters;
             var buffer = new List<FoundEntry>(512);
             // ④ 本层待预取的子目录（每层处理完就交给后台线程）/ ④ child directories to prefetch for this level
@@ -623,7 +694,44 @@ namespace FastDiskInfo
                 // decisions. It happens before the final Save so the report lands in the same write as the scan result,
                 // which avoids an extra state write.
                 AttachPortableIndexReport(state, opt);
+                // 采纳标记写进状态：usedAsBaseline / 来源路径 / 盘内 builtAt（3b-2 要求的三个字段）
+                // the adoption flags go into the state: usedAsBaseline, the source path and the on-volume build time,
+                // exactly the three fields stage 3b-2 asks for
+                if (state.PortableIndex != null)
+                {
+                    state.PortableIndex.UsedAsBaseline = result.PortableBaselineUsed;
+                    if (result.PortableBaselineUsed && baseline != null)
+                    {
+                        state.PortableIndex.BaselineSource = baseline.SourceDir;
+                        state.PortableIndex.BaselineBuiltAt = baseline.BuiltAt;
+                        state.PortableIndex.BaselineDirs = result.PortableAdoptedDirs;
+                        state.PortableIndex.BaselineEntries = result.PortableAdoptedEntries;
+                    }
+                    state.PortableIndex.BaselineReason = result.PortableBaselineReason;
+                }
                 state.Save(statePath);
+
+                // 笔记复用：被采纳（= 不再重渲染）的目录，其 .md 直接从盘内拷贝落地
+                // note reuse: the .md files of adopted (that is, never re-rendered) directories are copied straight from the
+                // on-volume index
+                if (result.PortableBaselineUsed && baseline != null && opt.WriteInventory)
+                {
+                    try
+                    {
+                        string localNotes = Path.Combine(opt.OutRoot, VolumeIdentity.Tag(opt.Drive));
+                        long identical, failed;
+                        long copied = PortableIndexAdoption.CopyNotes(baseline, localNotes, out identical, out failed);
+                        result.PortableNotesCopied = copied;
+                        Log.Info("[portable] 笔记复用 / notes reused: copied=" + copied.ToString(CultureInfo.InvariantCulture) +
+                                 " identical=" + identical.ToString(CultureInfo.InvariantCulture) +
+                                 " skipped=" + failed.ToString(CultureInfo.InvariantCulture));
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("[portable] 笔记复用异常（已忽略）/ note reuse failed and was ignored: " +
+                                 ex.GetType().Name + ": " + ex.Message);
+                    }
+                }
 
                 // ① 完成且无未决目录 = 队列已无续跑价值，回收它（本机 C 盘实测遗留 102.5 MB）。
                 // partial / interrupted 一律保留：那是 --resume 的唯一依据，删了就等于丢掉断点。

@@ -3068,6 +3068,9 @@ namespace FastDiskInfo
             // 扫描完成通知：不许出现第二个 NotifyIcon（2026-12-02 管理员报的 bug）
             // scan notification: a second NotifyIcon is never allowed, the bug reported 2026-12-02
             RunNotifyBusSelfTest(ref problems);
+            // 阶段 3b-2：盘内索引作为增量基线（采纳 / 不采纳 / 笔记复用 / 不写卷根）
+            // stage 3b-2: the on-volume index as an incremental baseline (adopted, refused, notes reused, nothing written back)
+            RunPortableAdoptionSelfTest(ref problems);
 
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
@@ -4481,6 +4484,294 @@ namespace FastDiskInfo
             }
         }
 
+        // ---- 盘内索引作为增量基线（阶段 3b-2）/ the on-volume index as an incremental baseline ----
+        // 关键证明手法：先把「假卷」上的源文件与子目录**全部删掉**，只留盘内索引目录，然后再采纳。
+        // 若采纳过程中发生任何枚举，源树已空 → 抄不出条目；条目齐全就说明数据只能来自盘内索引。
+        // The key proof: every source file and subdirectory on the fake volume is deleted, leaving only the on-volume index
+        // directory, and only then is the baseline adopted. Any enumeration during adoption would find nothing at all, so a
+        // complete entry set can only have come from the on-volume index.
+        private static void RunPortableAdoptionSelfTest(ref int problems)
+        {
+            Console.WriteLine();
+            Console.WriteLine("== 盘内索引作为增量基线 / on-volume index as an incremental baseline ==");
+            int ap = 0;
+            string baseDir = Path.Combine(s_options.OutRoot, "_selftest_portable_adopt");
+            try
+            {
+                if (Directory.Exists(baseDir)) Directory.Delete(baseDir, true);
+                Directory.CreateDirectory(baseDir);
+
+                const string serial = "A1A2A3A4";
+                const string label = "ADOPTVOL";
+                const string fs = "NTFS";
+                const long totalSize = 4000000000L;
+                var expected = new PortableIndexExpectation();
+                expected.Serial = serial;
+                expected.Label = label;
+                expected.FileSystem = fs;
+                expected.TotalSize = totalSize;
+
+                string volumeTag = "A_ADOPTVOL_A1A2A3A4";
+                string localRoot = Path.Combine(baseDir, "local");
+                string volRoot = Path.Combine(baseDir, "vol");
+                Directory.CreateDirectory(volRoot);
+
+                // ---- 造「假卷」的真实目录与文件，同时写出与之一致的本机清单与笔记 ----
+                // ---- build the fake volume's real tree together with a matching local inventory and notes ----
+                var tree = new List<string>();
+                string[] dirs = { "alpha", "beta", "beta\\nested", "gamma" };
+                foreach (string d in dirs)
+                {
+                    Directory.CreateDirectory(Path.Combine(volRoot, d));
+                    tree.Add(d);
+                }
+                string[] filesWithContent =
+                {
+                    "alpha\\a1.txt", "alpha\\a2.txt", "beta\\b1.txt", "beta\\nested\\c1.txt", "gamma\\g1.txt", "root.txt"
+                };
+                foreach (string f in filesWithContent)
+                {
+                    string full = Path.Combine(volRoot, f);
+                    string dir = Path.GetDirectoryName(full);
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    File.WriteAllText(full, "content of " + f, new UTF8Encoding(false));
+                }
+
+                string volumeId = "A_A1A2A3A4";
+                string stateDir = Path.Combine(localRoot, "_state");
+                Directory.CreateDirectory(stateDir);
+                string inventoryPath = Path.Combine(stateDir, volumeId + ".inventory.jsonl");
+                using (var w = new InventoryWriter(inventoryPath, false))
+                {
+                    // 目录条目（与真树一一对应）/ directory entries mirroring the real tree
+                    foreach (string d in dirs)
+                    {
+                        w.Write("{\"p\":" + Json.Quote(d) + ",\"d\":1}");
+                        w.WriteLine(string.Empty);
+                    }
+                    // 文件条目 / file entries
+                    foreach (string f in filesWithContent)
+                    {
+                        long size = new FileInfo(Path.Combine(volRoot, f)).Length;
+                        w.Write("{\"p\":" + Json.Quote(f) + ",\"d\":0,\"s\":" + size.ToString(CultureInfo.InvariantCulture) +
+                                ",\"c\":\"2026-01-01 00:00:00\",\"e\":\"txt\"}\n");
+                    }
+                }
+                var st = new ScanStateFile();
+                st.VolumeId = volumeId;
+                st.Root = "X:\\";
+                st.ScanState = "complete";
+                st.StartedAt = ScanStateFile.NowUtcIso();
+                st.FinishedAt = st.StartedAt;
+                st.Fingerprint = PortableIndexExpectation.BuildFingerprint(serial, label, fs, totalSize);
+                st.Save(Path.Combine(stateDir, volumeId + ".state.json"));
+
+                // 本机笔记：alpha 与 beta\nested 各一份（对应会被采纳的目录）
+                // local notes: one for alpha and one for beta\nested, both inside adopted directories
+                string localNotes = Path.Combine(localRoot, volumeTag);
+                Directory.CreateDirectory(Path.Combine(localNotes, "alpha"));
+                Directory.CreateDirectory(Path.Combine(localNotes, "beta", "nested"));
+                File.WriteAllText(Path.Combine(localNotes, "alpha", "alpha_note.md"), "# alpha\n", new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(localNotes, "beta", "nested", "c1_note.md"), "# c1\n", new UTF8Encoding(false));
+
+                // ---- 用 3b-1 的写侧把盘内索引造出来（这就是「上一台机器留下的索引」）----
+                // ---- use the stage 3b-1 writer to create the on-volume index, standing in for one left by another machine
+                var wopt = new PortableIndexWriteOptions();
+                wopt.VolumeRoot = volRoot;
+                wopt.Expectation = expected;
+                wopt.SwitchEnabled = true;
+                wopt.LocalInventoryPath = inventoryPath;
+                wopt.LocalStatePath = Path.Combine(stateDir, volumeId + ".state.json");
+                wopt.LocalNotesDir = localNotes;
+                wopt.VolumeDirName = volumeTag;
+                wopt.ToolVersion = AppVersion;
+                PortableIndexWriteResult written = PortableIndexWriter.Write(wopt);
+                bool fixtureOk = written.Written && PortableIndex.Detect(volRoot, expected).Trusted;
+                Console.WriteLine("  pa-fixture      -> written=" + written.Written + " trusted=" +
+                                  PortableIndex.Detect(volRoot, expected).Trusted + (fixtureOk ? " OK" : " FAIL"));
+                if (!fixtureOk) { ap++; }
+
+                // ---- 断言 A：删掉源树之后仍然能抄出全部条目 = 证明没有枚举 ----
+                // ---- assertion A: with the source tree gone every entry still comes out, which proves nothing enumerated ----
+                foreach (string f in filesWithContent) File.Delete(Path.Combine(volRoot, f));
+                for (int i = dirs.Length - 1; i >= 0; i--)
+                {
+                    try { Directory.Delete(Path.Combine(volRoot, dirs[i]), true); } catch { }
+                }
+                // 剩下的只能是盘内索引目录自己（它的四个成员），源树必须一个不剩
+                // whatever is left may only be the on-volume index directory itself (its four members); not a trace of the
+                // source tree may remain
+                string indexPrefix = PortableIndex.DirFor(volRoot);
+                int leftover = 0;
+                foreach (string entry in Directory.GetFileSystemEntries(volRoot, "*", SearchOption.AllDirectories))
+                {
+                    if (entry.StartsWith(indexPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    leftover++;
+                }
+                PortableIndexPlan plan;
+                PortableBaseline baseline = PortableIndexAdoption.TryBuild(volRoot, expected, volumeTag, out plan);
+                string replayRoot = Path.Combine(baseDir, "replay");
+                Directory.CreateDirectory(replayRoot);
+                string replayInv = Path.Combine(replayRoot, "replayed.inventory.jsonl");
+                long replayed;
+                using (var w = new InventoryWriter(replayInv, false)) { replayed = PortableIndexAdoption.Replay(baseline, w); }
+                var replayedLines = new List<string>();
+                foreach (string line in Inventory.ReadLines(replayInv)) { if (!string.IsNullOrEmpty(line)) replayedLines.Add(line); }
+                bool hasAlpha = false, hasNested = false, hasRootFile = false;
+                foreach (string line in replayedLines)
+                {
+                    if (line.IndexOf("alpha\\\\a1.txt", StringComparison.Ordinal) >= 0) hasAlpha = true;
+                    if (line.IndexOf("beta\\\\nested\\\\c1.txt", StringComparison.Ordinal) >= 0) hasNested = true;
+                    if (line.IndexOf("\"p\":\"root.txt\"", StringComparison.Ordinal) >= 0) hasRootFile = true;
+                }
+                bool a = baseline.Usable && plan.UseAsBaseline && leftover == 0 &&
+                         replayed == baseline.Entries && replayed == replayedLines.Count && replayed > 0 &&
+                         hasAlpha && hasNested && hasRootFile &&
+                         baseline.Files == filesWithContent.Length && baseline.Folders == dirs.Length;
+                Console.WriteLine("  pa-adopt        -> usable=" + baseline.Usable + " reason=" + baseline.ReasonCode +
+                                  " planUseBaseline=" + plan.UseAsBaseline +
+                                  " sourceTreeLeft=" + leftover +
+                                  " replayed=" + replayed + "/" + baseline.Entries +
+                                  " files=" + baseline.Files + " folders=" + baseline.Folders +
+                                  " entries(alpha/nested/root)=" + hasAlpha + "/" + hasNested + "/" + hasRootFile +
+                                  (a ? " OK" : " FAIL"));
+                if (!a) ap++;
+
+                // ---- 断言 B：开关关 → 基线照样采纳（用了），但卷根一个字节都不写 ----
+                // ---- assertion B: with the switch off the baseline is still used, yet not one byte reaches the volume root
+                SortedDictionary<string, string> before = SnapshotTree(volRoot);
+                string localNotes2 = Path.Combine(baseDir, "local2", volumeTag);
+                Directory.CreateDirectory(localNotes2);
+                long identical2, failed2;
+                PortableIndexAdoption.CopyNotes(baseline, localNotes2, out identical2, out failed2);
+                PortableIndexPlan planOff = PortableIndexPlan.Decide(true, false);
+                SortedDictionary<string, string> after = SnapshotTree(volRoot);
+                int addedOff = 0, changedOff = 0, removedOff = 0;
+                foreach (KeyValuePair<string, string> kv in after)
+                {
+                    if (!before.ContainsKey(kv.Key)) addedOff++;
+                    else if (!string.Equals(before[kv.Key], kv.Value, StringComparison.Ordinal)) changedOff++;
+                }
+                foreach (KeyValuePair<string, string> kv in before) { if (!after.ContainsKey(kv.Key)) removedOff++; }
+                bool b = planOff.UseAsBaseline && !planOff.WriteBack && baseline.Usable &&
+                         addedOff == 0 && changedOff == 0 && removedOff == 0;
+                Console.WriteLine("  pa-switch-off   -> useAsBaseline=" + planOff.UseAsBaseline + " writeBack=" + planOff.WriteBack +
+                                  " files=" + before.Count + " added=" + addedOff + " changed=" + changedOff +
+                                  " removed=" + removedOff + (b ? " OK" : " FAIL"));
+                if (!b) ap++;
+
+                // ---- 断言 C：把 manifest 里的清单 SHA 改坏 → 不可信，不采纳（回落全量扫描）----
+                // ---- assertion C: a broken inventory SHA makes the index untrusted and it is never adopted ----
+                string manifestPath = Path.Combine(PortableIndex.DirFor(volRoot), PortableIndex.ManifestName);
+                string manifestOriginal = File.ReadAllText(manifestPath);
+                bool c;
+                try
+                {
+                    string good = PortableIndex.Sha256OfFile(Path.Combine(PortableIndex.DirFor(volRoot), PortableIndex.InventoryName));
+                    string bad = good.Substring(0, good.Length - 1) +
+                                 (good.EndsWith("0", StringComparison.Ordinal) ? "1" : "0");
+                    File.WriteAllText(manifestPath, manifestOriginal.Replace(good, bad), new UTF8Encoding(false));
+                    PortableIndexPlan planBad;
+                    PortableBaseline badBaseline = PortableIndexAdoption.TryBuild(volRoot, expected, volumeTag, out planBad);
+                    c = !badBaseline.Usable && badBaseline.ReasonCode == "sha256" && !planBad.UseAsBaseline;
+                    Console.WriteLine("  pa-untrusted    -> usable=" + badBaseline.Usable + " reason=" + badBaseline.ReasonCode +
+                                      " planUseBaseline=" + planBad.UseAsBaseline + (c ? " OK" : " FAIL"));
+                }
+                finally
+                {
+                    File.WriteAllText(manifestPath, manifestOriginal, new UTF8Encoding(false));
+                }
+                if (!c) ap++;
+
+                // ---- 断言 D：笔记复用 → 被采纳目录的 .md 落到本机且字节一致；对不上的不带进来 ----
+                // ---- assertion D: adopted directories' .md files land locally byte identical, unmatched ones never travel ----
+                string decoy = Path.Combine(PortableIndex.DirFor(volRoot), PortableIndex.NotesName, volumeTag, "zzz_decoy", "decoy.md");
+                Directory.CreateDirectory(Path.GetDirectoryName(decoy));
+                File.WriteAllText(decoy, "# decoy\n", new UTF8Encoding(false));
+                string localNotes3 = Path.Combine(baseDir, "local3", volumeTag);
+                long identical3, failed3;
+                long copied3 = PortableIndexAdoption.CopyNotes(baseline, localNotes3, out identical3, out failed3);
+                string srcAlpha = Path.Combine(PortableIndex.DirFor(volRoot), PortableIndex.NotesName, volumeTag, "alpha", "alpha_note.md");
+                string dstAlpha = Path.Combine(localNotes3, "alpha", "alpha_note.md");
+                string srcNested = Path.Combine(PortableIndex.DirFor(volRoot), PortableIndex.NotesName, volumeTag, "beta", "nested", "c1_note.md");
+                string dstNested = Path.Combine(localNotes3, "beta", "nested", "c1_note.md");
+                bool alphaSame = File.Exists(dstAlpha) && File.Exists(srcAlpha) &&
+                                 string.Equals(PortableIndex.Sha256OfFile(dstAlpha), PortableIndex.Sha256OfFile(srcAlpha), StringComparison.Ordinal);
+                bool nestedSame = File.Exists(dstNested) && File.Exists(srcNested) &&
+                                  string.Equals(PortableIndex.Sha256OfFile(dstNested), PortableIndex.Sha256OfFile(srcNested), StringComparison.Ordinal);
+                bool noDecoy = !File.Exists(Path.Combine(localNotes3, "zzz_decoy", "decoy.md"));
+                bool okNotes = copied3 >= 2 && alphaSame && nestedSame && noDecoy;
+                Console.WriteLine("  pa-notes        -> copied=" + copied3 + " alphaSame=" + alphaSame +
+                                  " nestedSame=" + nestedSame + " decoyExcluded=" + noDecoy +
+                                  " skippedUnmatched=" + failed3 + (okNotes ? " OK" : " FAIL"));
+                if (!okNotes) ap++;
+
+                // ---- 负对照：把采纳短路成全量扫描 → 断言 A 的核心条件必须翻转 ----
+                // ---- negative control: short circuit adoption into a full scan and assertion A's core condition flips ----
+                bool flip;
+                try
+                {
+                    PortableIndexAdoption.DisableAdoptionForTest = true;
+                    PortableIndexPlan planOff2;
+                    PortableBaseline noAdopt = PortableIndexAdoption.TryBuild(volRoot, expected, volumeTag, out planOff2);
+                    string replayRoot2 = Path.Combine(baseDir, "replay2");
+                    Directory.CreateDirectory(replayRoot2);
+                    long replayed2;
+                    using (var w = new InventoryWriter(Path.Combine(replayRoot2, "x.inventory.jsonl"), false))
+                    {
+                        replayed2 = PortableIndexAdoption.Replay(noAdopt, w);
+                    }
+                    flip = !noAdopt.Usable && replayed2 == 0 && noAdopt.ReasonCode == "adoption-disabled";
+                    Console.WriteLine("  pa-adopt-off    -> usable=" + noAdopt.Usable + " reason=" + noAdopt.ReasonCode +
+                                      " replayed=" + replayed2 + (flip ? " OK" : " FAIL"));
+                }
+                finally
+                {
+                    PortableIndexAdoption.DisableAdoptionForTest = false;
+                }
+                if (!flip) ap++;
+
+                // ---- 状态里的基线字段往返（ScanTask 写入、守护/人工读取）----
+                // ---- the baseline fields round trip through the state block ----
+                var rep = new PortableIndexReport();
+                rep.Found = true;
+                rep.Trusted = true;
+                rep.UsedAsBaseline = true;
+                rep.BaselineSource = PortableIndex.DirFor(volRoot);
+                rep.BaselineBuiltAt = "2026-12-02T00:00:00.000Z";
+                rep.BaselineDirs = baseline.Dirs.Count;
+                rep.BaselineEntries = baseline.Entries;
+                rep.BaselineReason = baseline.ReasonCode;
+                string json = "{\n" + rep.ToJson("  ") + "\n}\n";
+                PortableIndexReport back = PortableIndexReport.ParseFrom(json);
+                bool round = back != null && back.UsedAsBaseline && back.BaselineDirs == baseline.Dirs.Count &&
+                             back.BaselineEntries == baseline.Entries &&
+                             string.Equals(back.BaselineSource, PortableIndex.DirFor(volRoot), StringComparison.Ordinal) &&
+                             string.Equals(back.BaselineReason, baseline.ReasonCode, StringComparison.Ordinal);
+                Console.WriteLine("  pa-state-round  -> usedAsBaseline=" + (back != null && back.UsedAsBaseline) +
+                                  " dirs=" + (back == null ? -1 : back.BaselineDirs) +
+                                  " entries=" + (back == null ? -1 : back.BaselineEntries) + (round ? " OK" : " FAIL"));
+                if (!round) ap++;
+
+                try { Directory.Delete(baseDir, true); } catch { }
+
+                if (ap > 0)
+                {
+                    Console.WriteLine("  PORTABLE-ADOPT problems=" + ap);
+                    problems += ap;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  PORTABLE-ADOPT 段异常 / section failed: " + ex.GetType().Name + ": " + ex.Message);
+                problems++;
+            }
+            finally
+            {
+                PortableIndexAdoption.DisableAdoptionForTest = false;
+            }
+        }
+
         // 自检用：在 exe 目录、其上一级与当前目录里找 rules.default.json        // self test helper: look for rules.default.json beside the exe, one level up and in the current directory
         private static string FindRepoRulesFile()
         {
@@ -4740,7 +5031,22 @@ namespace FastDiskInfo
                 int renderExit = 0;
                 if (s_options.RenderAfterScan && s_options.WriteInventory)
                 {
-                    if (sr.ScanState != "complete")
+                    if (sr.PortableAdoptedAll && sr.PortableBaselineUsed)
+                    {
+                        // 阶段 3b-2：采纳覆盖整卷时不存在「重扫过的目录」，笔记已在扫描收尾时从盘内直接拷好；
+                        // 再渲染一遍等于用同一份清单重算同一批文件，纯属重复劳动，因此跳过。
+                        // Stage 3b-2: when adoption covered the whole volume there is no re-scanned directory and the notes were
+                        // already copied from the on-volume index at the end of the scan, so rendering again would recompute the
+                        // same files from the same inventory for nothing, and is skipped.
+                        Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                            "[RENDER] skipped=baseline-adopted dirs={0} notes={1}",
+                            sr.PortableAdoptedDirs, sr.PortableNotesCopied));
+                        Log.Info("[render] 采纳整卷基线，跳过重渲染 / whole volume baseline adopted, skipping the render: dirs=" +
+                                 sr.PortableAdoptedDirs.ToString(CultureInfo.InvariantCulture) +
+                                 " notes=" + sr.PortableNotesCopied.ToString(CultureInfo.InvariantCulture));
+                        StampRenderedAt(s_options.OutRoot, drive);
+                    }
+                    else if (sr.ScanState != "complete")
                     {
                         Log.Error("[render] 扫描未完成（state=" + sr.ScanState + "），本次不渲染，既有索引保持不变 / scan incomplete, keeping the existing index untouched");
                     }

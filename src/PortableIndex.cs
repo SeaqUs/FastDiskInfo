@@ -104,6 +104,14 @@ namespace FastDiskInfo
         internal string InventoryPath = string.Empty;
         internal string StatePath = string.Empty;
         internal string NotesDir = string.Empty;
+        // ---- 阶段 3b-2：本轮是否把这份盘内索引当成了增量基线 ----
+        // ---- stage 3b-2: whether this run used the on-volume index as an incremental baseline ----
+        internal bool UsedAsBaseline;
+        internal string BaselineSource = string.Empty;
+        internal string BaselineBuiltAt = string.Empty;
+        internal long BaselineDirs;
+        internal long BaselineEntries;
+        internal string BaselineReason = string.Empty;
 
         // 序列化成状态文件里的那一块（缩进由调用方给，便于嵌进现有 JSON）
         // serializes into the block that lives inside the state file; the caller supplies the indentation
@@ -122,7 +130,16 @@ namespace FastDiskInfo
             sb.Append(inner).Append("\"builtAt\": ").Append(Json.Quote(BuiltAt)).Append(",\n");
             sb.Append(inner).Append("\"toolVersion\": ").Append(Json.Quote(ToolVersion)).Append(",\n");
             sb.Append(inner).Append("\"fingerprint\": ").Append(Json.Quote(Fingerprint)).Append(",\n");
-            sb.Append(inner).Append("\"machine\": ").Append(Json.Quote(Machine)).Append("\n");
+            sb.Append(inner).Append("\"machine\": ").Append(Json.Quote(Machine)).Append(",\n");
+            // 基线采纳信息（3b-2）：usedAsBaseline 是硬证据，其余是「从哪来、什么时候建的、采纳了多少」
+            // the baseline adoption block (3b-2): usedAsBaseline is the hard evidence, the rest records where the baseline came
+            // from, when it was built and how much was adopted
+            sb.Append(inner).Append("\"usedAsBaseline\": ").Append(UsedAsBaseline ? "true" : "false").Append(",\n");
+            sb.Append(inner).Append("\"baselineSource\": ").Append(Json.Quote(BaselineSource)).Append(",\n");
+            sb.Append(inner).Append("\"baselineBuiltAt\": ").Append(Json.Quote(BaselineBuiltAt)).Append(",\n");
+            sb.Append(inner).Append("\"baselineDirs\": ").Append(BaselineDirs.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append(inner).Append("\"baselineEntries\": ").Append(BaselineEntries.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append(inner).Append("\"baselineReason\": ").Append(Json.Quote(BaselineReason)).Append("\n");
             sb.Append(indent).Append("}");
             return sb.ToString();
         }
@@ -158,6 +175,12 @@ namespace FastDiskInfo
             r.ToolVersion = ReadString(block, "toolVersion", string.Empty);
             r.Fingerprint = ReadString(block, "fingerprint", string.Empty);
             r.Machine = ReadString(block, "machine", string.Empty);
+            r.UsedAsBaseline = ReadBool(block, "usedAsBaseline", false);
+            r.BaselineSource = ReadString(block, "baselineSource", string.Empty);
+            r.BaselineBuiltAt = ReadString(block, "baselineBuiltAt", string.Empty);
+            r.BaselineDirs = Json.GetLong(block, "baselineDirs", 0);
+            r.BaselineEntries = Json.GetLong(block, "baselineEntries", 0);
+            r.BaselineReason = ReadString(block, "baselineReason", string.Empty);
             return r;
         }
 
