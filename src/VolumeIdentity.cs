@@ -164,14 +164,27 @@ namespace FastDiskInfo
                 return letter + "_" + head;
             }
 
-            string serial = Serial8(drive);
-            if (IsUsableSerial(serial)) return head + "_" + serial;
+            return DeriveTag(label, format, Serial8(drive), totalBytes);
+        }
+
+        // 纯函数版命名规则：给定卷标 / 文件系统 / 序列号 / 总容量即可算出 tag，不需要盘在场。
+        // 迁移包导入时正是用它——包里只有指纹，盘可能没插在本机，也要能算出「本机会用的」那个 tag。
+        // The naming rule as a pure function: label, filesystem, serial and total size are enough and the drive itself is
+        // not needed. The package import uses exactly this, because a package only carries a fingerprint while its tag
+        // still has to be reproduced even when the disk is not plugged in.
+        internal static string DeriveTag(string label, string fileSystem, string serial, long totalBytes)
+        {
+            string suffix = !string.IsNullOrWhiteSpace(label) ? label : fileSystem;
+            if (string.IsNullOrWhiteSpace(suffix)) suffix = "volume";
+            string head = SanitizeTagPart(suffix, 24);
+
+            if (IsUsableSerial(serial)) return head + "_" + serial.ToUpperInvariant();
 
             // 序列号不可用：改用「卷标_总容量G_文件系统」；容量向上取整，避免 0G
             // the serial is unusable, so fall back to label plus total gigabytes plus filesystem; the size is rounded up
             // so a small volume never shows up as zero
             long gb = totalBytes <= 0 ? 0 : (totalBytes + (1L << 30) - 1) >> 30;
-            string fs = string.IsNullOrWhiteSpace(format) ? "fs" : SanitizeTagPart(format, 12);
+            string fs = string.IsNullOrWhiteSpace(fileSystem) ? "fs" : SanitizeTagPart(fileSystem, 12);
             return head + "_" + gb.ToString(System.Globalization.CultureInfo.InvariantCulture) + "G_" + fs;
         }
 

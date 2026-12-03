@@ -263,6 +263,35 @@ FastDiskInfo.exe --uninstall-autostart
 - `*.stale-<时间戳>\` 是命名方案或指纹变旧之后留下的旧目录，确认没用了可以直接删。
 - 用 Obsidian 把 `<out>` 直接打开为仓库即可，`.obsidian` 会自己生成。
 
+### 6.1 索引迁移包（把索引搬到另一台机器）
+
+一台机器已经有索引、另一台什么都没有时，用迁移包搬过去，不用在第二台重扫整盘：
+
+```bat
+REM 导出（只读源索引，写完立刻回读校验）
+FastDiskInfo.exe --export-index F:  D:\F.fdipkg          REM 单盘包（也可以写卷 tag：--export-index exFAT_6E8BB28F）
+FastDiskInfo.exe --export-index all D:\all.fdipkg        REM 全量包
+
+REM 导入（先 dry-run 看计划）
+FastDiskInfo.exe --import-index D:\all.fdipkg --out C:\FastDiskInfo --dry-run
+FastDiskInfo.exe --import-index D:\all.fdipkg --out C:\FastDiskInfo
+```
+
+- **包格式**：zip（store 模式，不压缩，只用 .NET 4.0 自带能力），内含 `manifest.json` 和每卷的
+  `volumes\<卷tag>\inventory.jsonl`、`volumes\<卷tag>\state.json`、`volumes\<卷tag>\notes\*.md`、`<卷tag>.frag`。
+  `manifest.json` 记录 `formatVersion` / `toolVersion` / `exportedAt` / `sourceMachine` / `manifestDigest`，
+  以及每卷的 `fingerprint{serial, fs, totalBytes, label}`、`tag`、`builtAt`、`entries`、`notes` 和逐文件 `{name, bytes, sha256}`。
+- **不打包**：`_logs`、`_state\trash`、`.stale-*` / `.preimport-*` / `.premigrate-*` 这些归档目录，以及其它卷的内容。
+- **匹配只认指纹**（序列号 + 文件系统 + 总容量 + 卷标），不认盘符、不认目录名：A 机的 E 盘到 B 机变成 G 盘照样对得上；
+  命中时用**本机**引擎按本机卷信息算出的 tag 落地。盘不在场时也能导入，落地为包里的 tag，并在报告里标注「该卷当前未插入」。
+- **校验**：格式版本、`manifestDigest`（manifest 自身被改过就拒绝）、`tag` 必须与指纹推导一致（篡改 serial 会让两者对不上而被拒）、
+  每个包内文件的长度与 SHA-256。
+- **冲突**（目标已存在）：`--on-conflict skip`（缺省，不动现有，只报告）/ `replace`（先把现有备份成 `<tag>.preimport-<时间戳>` 再写）/
+  `keep-both`（新数据落到 `<tag>.imported-<时间戳>`）。**任何模式都不会静默覆盖。**
+- **导入即基线**：落地后写一份 `<tag>.import.json`（指纹 + 导入时间 + 来源包 + `"trusted": true`），状态文件里的
+  `scanState` 与指纹已齐，下次扫描按指纹命中走增量，不再全量重扫。
+- 退出码：`0` 成功 / `8` 有失败 / `64` 参数错误。
+
 ### 渲染规模控制 / Render scale
 
 笔记层数由 `--depth 1..5` 控制（优先级：`--depth` > `config.json` 的 `indexDepth` > 内置默认 5）。层数越少，独立笔记文件越少，更深的内容折叠进祖先笔记。

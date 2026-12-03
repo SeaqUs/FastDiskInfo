@@ -52,7 +52,11 @@ namespace FastDiskInfo
         PortableProbe = 17,
         // --migrate-index-names：把旧格式（含盘符）的索引命名一次性迁到新格式（2026-12-03 去盘符）
         // --migrate-index-names: migrate the old letter carrying index names to the new letter free form once
-        MigrateIndexNames = 18
+        MigrateIndexNames = 18,
+        // --export-index / --import-index：索引迁移包（2026-12-03，单盘包与全量包）
+        // --export-index and --import-index: the index migration package (2026-12-03, per volume and for all volumes)
+        ExportIndex = 19,
+        ImportIndex = 20
     }
 
     internal sealed class Options
@@ -202,6 +206,15 @@ namespace FastDiskInfo
         // --dry-run：只打印计划不落盘（目前供 --migrate-index-names 使用）
         // --dry-run: print the plan and write nothing; currently used by --migrate-index-names
         internal bool DryRun = false;
+
+        // --export-index 的卷参数（盘符或 all）与包路径 / the volume argument (a letter or "all") and the package path
+        internal string ExportVolume = null;
+        internal string ExportPackage = null;
+        // --import-index 的包路径 / the package path of --import-index
+        internal string ImportPackage = null;
+        // --on-conflict：skip（缺省）/ replace / keep-both
+        // --on-conflict: skip (default), replace or keep-both
+        internal string OnConflict = "skip";
     }
 
     internal static class ArgParser
@@ -255,6 +268,11 @@ namespace FastDiskInfo
             sb.AppendLine("  --migrate-index-names 把旧格式（含盘符）索引命名一次性迁到新格式（需 --out，幂等）");
             sb.AppendLine("                      migrate old letter carrying index names to the new form, idempotent, needs --out");
             sb.AppendLine("  --dry-run           配合 --migrate-index-names 只打印计划不落盘 / plan only, write nothing");
+            sb.AppendLine("  --export-index <盘符|all> <包.fdipkg>  导出索引迁移包（只读源索引，写完回读校验）");
+            sb.AppendLine("                      export an index migration package from one volume or all of them");
+            sb.AppendLine("  --import-index <包.fdipkg> [--dry-run] [--on-conflict skip|replace|keep-both]");
+            sb.AppendLine("  --on-conflict       导入冲突处理：skip（缺省，不动）/ replace（先备份）/ keep-both（新数据另存）");
+            sb.AppendLine("                      conflict policy on import: skip (default), replace (with a backup) or keep both");
             sb.AppendLine("  --rules <文件>      指定规则文件 / use a specific rules file");
             sb.AppendLine("  --no-render         扫描后不做渲染 / skip rendering after a scan");
             sb.AppendLine("  --max-age-hours <N> 定期刷新阈值（小时，0=禁用，默认 0）：常驻盘与网盘都按它复查");
@@ -374,6 +392,34 @@ namespace FastDiskInfo
                     // one shot, idempotent name migration from the old <letter>_<label>_<serial8> family to the new form;
                     // with --dry-run it only prints the plan so production data can be reviewed first.
                     o.Mode = RunMode.MigrateIndexNames;
+                    continue;
+                }
+                if (string.Equals(key, "--export-index", StringComparison.OrdinalIgnoreCase))
+                {
+                    // --export-index <盘符|all> <输出.fdipkg>：只读导出，写完立刻回读校验
+                    // --export-index <letter|all> <output.fdipkg>: a read only export that verifies its own output
+                    string vol = NextValue(args, ref i);
+                    if (vol == null) { o.ParseError = "--export-index 需要卷参数（盘符或 all）/ needs a volume argument"; return o; }
+                    string pkg = NextValue(args, ref i);
+                    if (pkg == null) { o.ParseError = "--export-index 需要输出包路径 / needs an output package path"; return o; }
+                    o.ExportVolume = vol;
+                    o.ExportPackage = pkg;
+                    o.Mode = RunMode.ExportIndex;
+                    continue;
+                }
+                if (string.Equals(key, "--import-index", StringComparison.OrdinalIgnoreCase))
+                {
+                    string pkg = NextValue(args, ref i);
+                    if (pkg == null) { o.ParseError = "--import-index 需要包路径 / needs a package path"; return o; }
+                    o.ImportPackage = pkg;
+                    o.Mode = RunMode.ImportIndex;
+                    continue;
+                }
+                if (string.Equals(key, "--on-conflict", StringComparison.OrdinalIgnoreCase))
+                {
+                    string v = NextValue(args, ref i);
+                    if (v == null) { o.ParseError = "--on-conflict 需要取值 skip|replace|keep-both / needs skip, replace or keep-both"; return o; }
+                    o.OnConflict = v;
                     continue;
                 }
                 if (string.Equals(key, "--dry-run", StringComparison.OrdinalIgnoreCase))

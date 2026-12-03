@@ -92,6 +92,10 @@ namespace FastDiskInfo
                         return RunRender();
                     case RunMode.MigrateIndexNames:
                         return RunMigrateIndexNames();
+                    case RunMode.ExportIndex:
+                        return RunExportIndex();
+                    case RunMode.ImportIndex:
+                        return RunImportIndex();
                     case RunMode.PrintConfig:
                         return RunPrintConfig();
                     case RunMode.ConfigWizard:
@@ -3085,6 +3089,10 @@ namespace FastDiskInfo
             // name migration (drive letter removal, 2026-12-03): the whole family moves together, and the case also checks
             // idempotency, the dry run writing nothing and the negative control
             RunIndexMigrationSelfTest(ref problems);
+            // 索引迁移包（2026-12-03）：导出→导入闭环、指纹匹配、篡改拦截、dry-run、三种冲突、负对照
+            // the index migration package (2026-12-03): the export and import loop, fingerprint matching, tamper refusal,
+            // the dry run, the three conflict policies and the negative control
+            RunIndexPackageSelfTest(ref problems);
 
             Console.WriteLine(problems == 0 ? "[RESULT] OK 自检通过 / self test passed"
                                             : "[RESULT] FAILED 问题数 / problems=" + problems);
@@ -3457,6 +3465,260 @@ namespace FastDiskInfo
             }
             problems += sp;
             Console.WriteLine("  MIGRATE problems=" + sp);
+        }
+
+        // ---- 索引迁移包自检 / self test for the index migration package ----
+
+        // 造一个「本机索引」夹具：卷目录 + 三篇互链笔记 + 状态（含指纹四要素）+ 清单 + frag
+        // Builds a local index fixture: a volume directory, three interlinked notes, a state file carrying the four part
+        // fingerprint, an inventory and a fragment.
+        private static string MakeIndexFixture(string root, string serial, string label, string fs, long totalBytes)
+        {
+            string tag = VolumeIdentity.DeriveTag(label, fs, serial, totalBytes);
+            string dir = Path.Combine(root, tag);
+            Directory.CreateDirectory(dir);
+            string stateDir = Path.Combine(root, "_state");
+            Directory.CreateDirectory(stateDir);
+            Directory.CreateDirectory(Path.Combine(stateDir, "volumes"));
+
+            string[] names = { "L1_a", "L1_b", "L1_c" };
+            var index = new StringBuilder();
+            index.Append("# ").Append(tag).Append("\n\n");
+            foreach (string n in names) index.Append("- [[").Append(tag).Append("_").Append(n).Append("]]\n");
+            File.WriteAllText(Path.Combine(dir, tag + "_index.md"), index.ToString(), new UTF8Encoding(false));
+            for (int i = 0; i < names.Length; i++)
+            {
+                var sb = new StringBuilder();
+                sb.Append("# ").Append(names[i]).Append("\n\n");
+                for (int j = 0; j < names.Length; j++)
+                {
+                    if (i == j) continue;
+                    sb.Append("- [[").Append(tag).Append("_").Append(names[j]).Append("]]\n");
+                }
+                sb.Append("- [[").Append(tag).Append("_index]]\n");
+                File.WriteAllText(Path.Combine(dir, tag + "_" + names[i] + ".md"), sb.ToString(), new UTF8Encoding(false));
+            }
+
+            var state = new StringBuilder();
+            state.Append("{\n");
+            state.Append("  \"volumeId\": ").Append(Json.Quote(tag)).Append(",\n");
+            state.Append("  \"root\": \"X:\\\\\",\n");
+            state.Append("  \"engine\": \"direct\",\n");
+            state.Append("  \"scanState\": \"complete\",\n");
+            state.Append("  \"finishedAt\": \"2026-12-03T00:00:00Z\",\n");
+            state.Append("  \"serial\": ").Append(Json.Quote(serial)).Append(",\n");
+            state.Append("  \"fileSystem\": ").Append(Json.Quote(fs)).Append(",\n");
+            state.Append("  \"totalBytes\": ").Append(totalBytes.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            state.Append("  \"label\": ").Append(Json.Quote(label)).Append("\n");
+            state.Append("}\n");
+            File.WriteAllText(Path.Combine(stateDir, tag + ".state.json"), state.ToString(), new UTF8Encoding(false));
+
+            File.WriteAllText(Path.Combine(stateDir, tag + ".inventory.jsonl"),
+                              "{\"p\":\"" + names[0] + "\"}\n{\"p\":\"" + names[1] + "\"}\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(stateDir, "volumes", tag + ".frag"),
+                              "serial=" + serial + "\n- [[" + tag + "_index]]  文件 3 个\n", new UTF8Encoding(false));
+            return tag;
+        }
+
+        private static void RunIndexPackageSelfTest(ref int problems)
+        {
+            int sp = 0;
+            string root = Path.Combine(Path.GetTempPath(), "fdi-pkg-" + Guid.NewGuid().ToString("N"));
+            IndexPackage.DisableShaCheckForTest = false;
+            try
+            {
+                string src = Path.Combine(root, "src");
+                Directory.CreateDirectory(src);
+                string tag = MakeIndexFixture(src, "6E8BB28F", "exFAT", "exFAT", 31L * 1024 * 1024 * 1024);
+                string pkg = Path.Combine(root, "one.fdipkg");
+
+                // 一、导出：只读源索引 + 写完回读校验 / 1) export reads the source and verifies its own output
+                IndexPackage.Report ex = IndexPackage.Export(src, tag, pkg);
+                bool okExport = ex.Failed == 0 && File.Exists(pkg) && ex.Ok == 1;
+                if (!okExport) sp++;
+                Console.WriteLine("  pkg-export failed=" + ex.Failed + " ok=" + ex.Ok + " bytes=" + ex.Bytes +
+                                  " tag=" + tag + (okExport ? " OK" : " FAIL"));
+
+                // 二、导入到空根：目录名与源一致、逐文件 SHA 一致、wikilink 依然全部可解析
+                // 2) import into an empty root: same directory name, same per file SHA-256 and every wikilink still resolves
+                string dst = Path.Combine(root, "dst");
+                Directory.CreateDirectory(dst);
+                IndexPackage.Report im = IndexImporter.Import(pkg, dst, "skip", false);
+                var srcFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string f in Directory.GetFiles(Path.Combine(src, tag), "*.md"))
+                    srcFiles[Path.GetFileName(f)] = IndexPackage.Sha256Of(File.ReadAllBytes(f));
+                int same = 0;
+                int diff = 0;
+                foreach (var kv in srcFiles)
+                {
+                    string local = Path.Combine(dst, tag, kv.Key);
+                    if (!File.Exists(local)) { diff++; continue; }
+                    if (string.Equals(IndexPackage.Sha256Of(File.ReadAllBytes(local)), kv.Value, StringComparison.OrdinalIgnoreCase)) same++;
+                    else diff++;
+                }
+                int linksA, badA;
+                string firstBadA;
+                bool linksAOk = AllLinksResolve(Path.Combine(dst, tag), out linksA, out badA, out firstBadA);
+                bool stateOk = File.Exists(Path.Combine(dst, "_state", tag + ".state.json"))
+                            && File.Exists(Path.Combine(dst, "_state", tag + ".inventory.jsonl"))
+                            && File.Exists(Path.Combine(dst, "_state", "volumes", tag + ".frag"))
+                            && File.Exists(Path.Combine(dst, "_state", tag + ".import.json"));
+                bool dirOk = Directory.Exists(Path.Combine(dst, tag));
+                bool okA = im.Failed == 0 && dirOk && same == srcFiles.Count && diff == 0 && linksAOk && stateOk;
+                if (!okA) sp++;
+                Console.WriteLine("  pkg-loop dir=" + dirOk + " sha same=" + same + "/" + srcFiles.Count + " diff=" + diff +
+                                  " links=" + linksA + " bad=" + badA + " state+frag+import=" + stateOk +
+                                  (okA ? " OK" : " FAIL(" + (firstBadA ?? "-") + ")"));
+
+                // 三、指纹匹配（B）：盘符换掉也照样匹配、落地 tag 不变（命名不含盘符，所以换字母不影响结果）
+                // 3) fingerprint matching (B): a different drive letter still matches and the tag is unchanged, because the
+                // naming carries no letter at all
+                string dst2 = Path.Combine(root, "dst2");
+                Directory.CreateDirectory(dst2);
+                IndexPackage.Report im2 = IndexImporter.Import(pkg, dst2, "skip", false);
+                bool okB = im2.Failed == 0 && Directory.Exists(Path.Combine(dst2, tag))
+                        && !tag.StartsWith("F", StringComparison.OrdinalIgnoreCase);
+                if (!okB) sp++;
+                Console.WriteLine("  pkg-fingerprint tag='" + tag + "' 落地一致=" + Directory.Exists(Path.Combine(dst2, tag)) +
+                                  " 不含盘符前缀=" + !tag.StartsWith("F", StringComparison.OrdinalIgnoreCase) +
+                                  (okB ? " OK" : " FAIL"));
+
+                // 四、篡改 manifest 的 serial（C）：tag 与指纹不再自洽，必须拒绝并说明原因
+                // 4) tampering with the serial in the manifest (C): the tag no longer agrees with the fingerprint, so the
+                // import must refuse it and say why
+                string pkgC = Path.Combine(root, "tamper-serial.fdipkg");
+                RepackWithManifestEdit(pkg, pkgC, "6E8BB28F", "DEADBEEF");
+                IndexPackage.Report imC = IndexImporter.Import(pkgC, Path.Combine(root, "dstC"), "skip", false);
+                bool okC = imC.Failed > 0 && imC.Ok == 0 && ContainsReason(imC, "manifest");
+                if (!okC) sp++;
+                Console.WriteLine("  pkg-tamper-serial failed=" + imC.Failed + " ok=" + imC.Ok +
+                                  " 拒绝原因含 manifest=" + ContainsReason(imC, "manifest") + (okC ? " OK" : " FAIL"));
+
+                // 五、包内文件被改一个字节（D）：SHA-256 必须拦下（这里连 CRC 一起重算，只有 SHA 能发现）
+                // 5) one byte changed in a packaged file (D): SHA-256 must catch it. The CRC is recomputed on purpose so
+                // only the SHA-256 check can notice.
+                string pkgD = Path.Combine(root, "tamper-data.fdipkg");
+                RepackWithDataFlip(pkg, pkgD);
+                IndexPackage.Report imD = IndexImporter.Import(pkgD, Path.Combine(root, "dstD"), "skip", false);
+                bool okD = imD.Failed > 0 && imD.Ok == 0;
+                if (!okD) sp++;
+                Console.WriteLine("  pkg-tamper-data failed=" + imD.Failed + " ok=" + imD.Ok + (okD ? " OK" : " FAIL"));
+
+                // 六、负对照：把 SHA 校验短路，同一个被改过的包必须能过（证明红相来自 SHA 校验本身）
+                // 6) negative control: with the SHA check short circuited the very same modified package must import, which
+                // proves the red comes from that check
+                IndexPackage.DisableShaCheckForTest = true;
+                IndexPackage.Report imRed = IndexImporter.Import(pkgD, Path.Combine(root, "dstRed"), "skip", false);
+                IndexPackage.DisableShaCheckForTest = false;
+                bool red = imRed.Ok == 1 && imRed.Failed == 0;
+                if (!red) sp++;
+                Console.WriteLine("  pkg-red shaShortCircuited ok=" + imRed.Ok + " failed=" + imRed.Failed +
+                                  " (短路后放行=红相确认) " + (red ? " OK" : " FAIL"));
+
+                // 七、dry-run（E）：整树逐文件比对零改动 / 7) the dry run (E): the whole tree stays byte identical
+                string dstE = Path.Combine(root, "dstE");
+                Directory.CreateDirectory(dstE);
+                string beforeE = TreeFingerprint(dstE);
+                IndexPackage.Report imE = IndexImporter.Import(pkg, dstE, "replace", true);
+                string afterE = TreeFingerprint(dstE);
+                bool okE = imE.Failed == 0 && string.Equals(beforeE, afterE, StringComparison.Ordinal);
+                if (!okE) sp++;
+                Console.WriteLine("  pkg-dryrun plannedOK=" + imE.Ok + " treeSame=" + string.Equals(beforeE, afterE, StringComparison.Ordinal) +
+                                  (okE ? " OK" : " FAIL"));
+
+                // 八、三种冲突（F）：skip 不动 / replace 先备份 / keep-both 另存
+                // 8) the three conflict policies (F): skip leaves it, replace backs it up first, keep-both saves a copy
+                string existing = Path.Combine(dstE, tag);
+                Directory.CreateDirectory(existing);
+                File.WriteAllText(Path.Combine(existing, "sentinel.txt"), "sentinel-body", new UTF8Encoding(false));
+                string sentinelBody = File.ReadAllText(Path.Combine(existing, "sentinel.txt"), Encoding.UTF8);
+
+                IndexPackage.Report f1 = IndexImporter.Import(pkg, dstE, "skip", false);
+                bool skipOk = f1.Skipped == 1 && File.Exists(Path.Combine(existing, "sentinel.txt"))
+                           && !File.Exists(Path.Combine(existing, tag + "_index.md"));
+
+                IndexPackage.Report f2 = IndexImporter.Import(pkg, dstE, "replace", false);
+                string[] backups = Directory.GetDirectories(dstE, tag + ".preimport-*");
+                bool replaceOk = f2.Replaced == 1 && backups.Length == 1
+                              && File.Exists(Path.Combine(backups[0], "sentinel.txt"))
+                              && string.Equals(File.ReadAllText(Path.Combine(backups[0], "sentinel.txt"), Encoding.UTF8), sentinelBody, StringComparison.Ordinal)
+                              && File.Exists(Path.Combine(existing, tag + "_index.md"));
+
+                IndexPackage.Report f3 = IndexImporter.Import(pkg, dstE, "keep-both", false);
+                string[] kept = Directory.GetDirectories(dstE, tag + ".imported-*");
+                // keep-both 落地目录名带 .imported-<时间戳> 后缀，笔记前缀随之改写，因此按「有 4 篇 .md」判定
+                int keptNotes = (kept.Length == 1 && Directory.Exists(kept[0])) ? Directory.GetFiles(kept[0], "*.md").Length : 0;
+                bool keepOk = f3.Ok == 1 && kept.Length == 1 && keptNotes == 4
+                           && File.Exists(Path.Combine(existing, tag + "_index.md"));
+                bool okF = skipOk && replaceOk && keepOk;
+                if (!okF) sp++;
+                Console.WriteLine("  pkg-conflict skip=" + skipOk + " replace=" + replaceOk + "(备份=" + backups.Length +
+                                  ") keep-both=" + keepOk + "(另存=" + kept.Length + ")" + (okF ? " OK" : " FAIL"));
+            }
+            catch (Exception ex)
+            {
+                sp++;
+                Console.WriteLine("  pkg-* 异常 / exception: " + ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                IndexPackage.DisableShaCheckForTest = false;
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+            }
+            problems += sp;
+            Console.WriteLine("  PKG problems=" + sp);
+        }
+
+        private static bool ContainsReason(IndexPackage.Report r, string needle)
+        {
+            foreach (string line in r.Lines) if (line.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            foreach (string w in r.Warnings) if (w.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        // 重打包：把 manifest 里的一处文本替换掉（用于篡改 serial 的用例）
+        // Repack with one textual replacement inside the manifest, used by the serial tampering case.
+        private static void RepackWithManifestEdit(string srcPkg, string dstPkg, string from, string to)
+        {
+            List<ZipStore.Entry> entries = ZipStore.Parse(File.ReadAllBytes(srcPkg));
+            var rebuilt = new List<ZipStore.Entry>();
+            foreach (ZipStore.Entry e in entries)
+            {
+                if (string.Equals(e.Name, IndexPackage.ManifestName, StringComparison.OrdinalIgnoreCase))
+                {
+                    string text = Encoding.UTF8.GetString(e.Data).Replace(from, to);
+                    rebuilt.Add(new ZipStore.Entry(e.Name, Encoding.UTF8.GetBytes(text)));
+                }
+                else
+                {
+                    rebuilt.Add(e);
+                }
+            }
+            File.WriteAllBytes(dstPkg, ZipStore.Build(rebuilt));
+        }
+
+        // 重打包：翻转某个笔记里的一个字节，并重新计算 CRC（让只有 SHA-256 能发现篡改）
+        // Repack with one byte flipped inside a note and the CRC recomputed, so only the SHA-256 check can notice.
+        private static void RepackWithDataFlip(string srcPkg, string dstPkg)
+        {
+            List<ZipStore.Entry> entries = ZipStore.Parse(File.ReadAllBytes(srcPkg));
+            var rebuilt = new List<ZipStore.Entry>();
+            bool flipped = false;
+            foreach (ZipStore.Entry e in entries)
+            {
+                if (!flipped && e.Name.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && e.Data.Length > 4)
+                {
+                    var data = (byte[])e.Data.Clone();
+                    data[2] = (byte)(data[2] == (byte)'a' ? (byte)'b' : (byte)'a');
+                    rebuilt.Add(new ZipStore.Entry(e.Name, data));
+                    flipped = true;
+                }
+                else
+                {
+                    rebuilt.Add(e);
+                }
+            }
+            File.WriteAllBytes(dstPkg, ZipStore.Build(rebuilt));
         }
 
         // ---- 一体化模式（--all）自检 / self test for the merged mode ----
@@ -6219,6 +6481,49 @@ namespace FastDiskInfo
         }
 
         // ---- --render ----
+        // --export-index / --import-index：索引迁移包（报告逐卷结果；退出码 0 成功 / 8 部分或全部失败 / 64 参数错误）
+        // --export-index and --import-index: the index migration package. Per volume results are reported and the exit
+        // code is 0 on success, 8 when anything failed and 64 for bad arguments.
+        private static int RunExportIndex()
+        {
+            ApplyConfigOverrides();
+            InitLogging();
+            if (!s_options.OutRootExplicit)
+            {
+                Console.Error.WriteLine("--export-index 需要显式 --out（要导出的是那个输出根里的索引）/ requires an explicit --out");
+                return 64;
+            }
+            Console.WriteLine("导出源根 / export root: " + s_options.OutRoot);
+            Console.WriteLine("卷 / volume: " + s_options.ExportVolume + "   包 / package: " + s_options.ExportPackage);
+            IndexPackage.Report r = IndexPackage.Export(s_options.OutRoot, s_options.ExportVolume, s_options.ExportPackage);
+            foreach (string line in r.Lines) Console.WriteLine("  " + line);
+            foreach (string w in r.Warnings) Console.WriteLine("[WARN] " + w);
+            Console.WriteLine("结果 / result: 成功 / ok=" + r.Ok + " 跳过 / skipped=" + r.Skipped +
+                              " 失败 / failed=" + r.Failed + " 字节 / bytes=" + r.Bytes.ToString("N0", CultureInfo.InvariantCulture));
+            return r.ExitCode;
+        }
+
+        private static int RunImportIndex()
+        {
+            ApplyConfigOverrides();
+            InitLogging();
+            if (!s_options.OutRootExplicit)
+            {
+                Console.Error.WriteLine("--import-index 需要显式 --out（要导入到那个输出根）/ requires an explicit --out");
+                return 64;
+            }
+            Console.WriteLine("导入目标根 / import root: " + s_options.OutRoot);
+            Console.WriteLine("包 / package: " + s_options.ImportPackage + "   冲突策略 / conflict=" + s_options.OnConflict +
+                              (s_options.DryRun ? "   dry-run（不落盘 / nothing written）" : string.Empty));
+            IndexPackage.Report r = IndexImporter.Import(s_options.ImportPackage, s_options.OutRoot, s_options.OnConflict,
+                                                         s_options.DryRun);
+            foreach (string line in r.Lines) Console.WriteLine("  " + line);
+            foreach (string w in r.Warnings) Console.WriteLine("[WARN] " + w);
+            Console.WriteLine("结果 / result: 成功 / ok=" + r.Ok + " 新增 / added=" + r.Added + " 替换 / replaced=" + r.Replaced +
+                              " 跳过 / skipped=" + r.Skipped + " 失败 / failed=" + r.Failed);
+            return r.ExitCode;
+        }
+
         // --migrate-index-names：一次性把旧格式（含盘符）的索引命名迁到新格式；支持 --dry-run 只打印计划
         // --migrate-index-names: migrate the old letter carrying index names to the new form once; --dry-run prints the
         // plan only. Exit codes: 0 done, 8 some step failed, 64 bad arguments.
