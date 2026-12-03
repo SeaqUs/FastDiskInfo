@@ -50,6 +50,7 @@ $expectedWarnPatterns = @(
     '配置文件写坏，已另存为'                                  # [CONFIG] corrupt-preserve 用例故意写坏配置 / the corrupt-preserve case writes a broken configuration on purpose
     '渲染未成功，保留本轮归档目录'                            # [STALE] 渲染失败用例故意让它保住本轮归档 / the failed-render case keeps this run's archive on purpose
     '旧命名时代的孤儿状态文件'                                # [MIGRATE] 迁移夹具故意放一个旧命名时代的孤儿状态文件 / the migration fixture plants an orphan from the letter era on purpose
+    '卷容量读不到'                                            # [MIGRATE] 加固断言故意用「序列号不可用 + 容量 0」的假卷触发退化命名 / the hardening case uses a zero size fake volume on purpose
 )
 
 if (-not (Test-Path $exePath)) {

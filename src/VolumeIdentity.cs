@@ -180,11 +180,33 @@ namespace FastDiskInfo
 
             if (IsUsableSerial(serial)) return head + "_" + serial.ToUpperInvariant();
 
+            string fs = string.IsNullOrWhiteSpace(fileSystem) ? "fs" : SanitizeTagPart(fileSystem, 12);
+
+            // 容量也取不到（网盘挂载如 CloudDrive 常报错或给 0）：绝不允许产出 `P123_0G_exFAT` 这种看着像「0 GB 的盘」的
+            // 误导性名字，退化成 <卷标>_na_<文件系统>，并（每个卷标一次）记一条 WARN。
+            // The size is unavailable as well (network mounts such as CloudDrive often throw or report zero). A misleading name
+            // like P123_0G_exFAT, which reads as a zero gigabyte disk, must never be produced, so the tag degrades to
+            // <label>_na_<filesystem> and a warning is logged once per name.
+            if (totalBytes <= 0)
+            {
+                string degraded = head + "_na_" + fs;
+                lock (s_warned)
+                {
+                    if (s_warned.Add("size:" + degraded))
+                    {
+                        Log.Warn("[volume] 卷容量读不到（网盘挂载常见），卷标识退化为 " + degraded +
+                                 "；仍不含盘符、同一块盘反复挂载得到同一个名字 / cannot read the volume size, common for network " +
+                                 "mounts; the identifier degrades to " + degraded + ", which still carries no drive letter and " +
+                                 "stays stable across remounts");
+                    }
+                }
+                return degraded;
+            }
+
             // 序列号不可用：改用「卷标_总容量G_文件系统」；容量向上取整，避免 0G
             // the serial is unusable, so fall back to label plus total gigabytes plus filesystem; the size is rounded up
             // so a small volume never shows up as zero
-            long gb = totalBytes <= 0 ? 0 : (totalBytes + (1L << 30) - 1) >> 30;
-            string fs = string.IsNullOrWhiteSpace(fileSystem) ? "fs" : SanitizeTagPart(fileSystem, 12);
+            long gb = (totalBytes + (1L << 30) - 1) >> 30;
             return head + "_" + gb.ToString(System.Globalization.CultureInfo.InvariantCulture) + "G_" + fs;
         }
 

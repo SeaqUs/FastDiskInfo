@@ -3609,7 +3609,13 @@ namespace FastDiskInfo
                 // proves the red comes from that check
                 IndexPackage.DisableShaCheckForTest = true;
                 IndexPackage.Report imRed = IndexImporter.Import(pkgD, Path.Combine(root, "dstRed"), "skip", false);
-                IndexPackage.DisableShaCheckForTest = false;
+                // 加固断言：serial 不可用且容量读不到时，绝不能产出 0G 这种误导名字（网盘挂载场景）
+                // Hardening assertion: when the serial is unusable AND the size cannot be read (the network mount case), a
+                // misleading zero gigabyte name must never be produced.
+                string degradedTag = VolumeIdentity.DeriveTag("P123", "exFAT", "00000000", 0);
+                bool okDegraded = string.Equals(degradedTag, "P123_na_exFAT", StringComparison.OrdinalIgnoreCase);
+                if (!okDegraded) sp++;
+                Console.WriteLine("  pkg-degraded-tag '" + degradedTag + "' 无0G=" + (!degradedTag.Contains("0G")) + (okDegraded ? " OK" : " FAIL"));                IndexPackage.DisableShaCheckForTest = false;
                 bool red = imRed.Ok == 1 && imRed.Failed == 0;
                 if (!red) sp++;
                 Console.WriteLine("  pkg-red shaShortCircuited ok=" + imRed.Ok + " failed=" + imRed.Failed +
