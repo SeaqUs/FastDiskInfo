@@ -9,16 +9,17 @@
 - 平台：Windows x64（只依赖系统自带的 .NET Framework 4.0 或更高版本）
 - 形态：**单个 exe，零外部依赖**，拷过去就能用（命令行程序，参数见第 4 节）
 - 许可：**PolyForm Noncommercial 1.0.0**（source-available，非开源；见 [LICENSE](LICENSE)）
-- 版本：**beta 26.1130**（内部测试版 / internal beta；机读版本号 `26.1130-beta`）
+- 版本：**1.0.0**（正式版 / stable release；机读版本号 `1.0.0`）
 
 ## 下载使用
 
-1. 打开本仓库的 **Releases** 页面，下载 `FastDiskInfo.exe` 与同页的 `FastDiskInfo.exe.sha256` 校验文件。
-2. 校验（可选但推荐）：`certutil -hashfile FastDiskInfo.exe SHA256`，与 `.sha256` 文件里的值逐字比对。
+1. 打开本仓库的 **Releases** 页面，下载 `FastDiskInfo.exe` 与同页的 `SHA256SUMS.txt` 校验文件。
+2. 校验（可选但推荐）：`certutil -hashfile FastDiskInfo.exe SHA256`，与 `SHA256SUMS.txt` 里的值逐字比对。
 3. 把 `FastDiskInfo.exe` 放到一个固定目录（例如 `C:\FastDiskInfo\`），双击即可：出现托盘图标并弹出设置窗口。
 4. 无需安装、无需安装包、**不需要管理员权限**、不写系统目录；依赖只有系统自带的 .NET Framework 4.0 或更高版本（Windows 10/11 已内置）。
 
-> 当前是 **beta 26.1130 内部测试版**：索引格式与命令行参数仍可能在小版本内调整，升级前建议先备份 `<out>` 目录。
+> 当前是 **v1.0.0 正式版**：命令行参数与配置项在本版本内保持稳定；索引格式仍带格式版本号（`Inventory.FormatVersion`），
+> 跨版本升级时程序会自行判断要不要重建状态，但仍建议升级前先备份 `<out>` 目录。
 
 ---
 

@@ -14,8 +14,13 @@ namespace FastDiskInfo
     internal static class Program
     {
         internal const string AppName = "FastDiskInfo";
-        internal const string AppVersion = "26.1130-beta";
-        internal const string BatchMarker = "batch1";
+        // 正式版版本号：v1.0.0 起不再带 beta 前缀（正式版用 v 开头的语义化版本，见全局 Git 版本规范）
+        // Release version: from v1.0.0 on there is no beta prefix any more (stable releases use a v prefixed semver)
+        internal const string AppVersion = "1.0.0";
+        // 批次标记：预发布期用来区分内部批次（如 "batch1"）；正式版留空，横幅与 --version 不再输出括号后缀
+        // Batch marker: distinguished internal batches during the pre-release period (for example "batch1"); a release
+        // leaves it empty so neither the banner nor --version prints the parenthesised suffix any more.
+        internal const string BatchMarker = "";
 
         private static Options s_options;
 
@@ -70,7 +75,7 @@ namespace FastDiskInfo
                         Console.Write(ArgParser.Usage());
                         return 0;
                     case RunMode.Version:
-                        Console.WriteLine(AppName + " " + AppVersion + " (" + BatchMarker + ")");
+                        Console.WriteLine(AppName + " " + VersionText());
                         return 0;
                     case RunMode.SelfTest:
                         return RunSelfTest();
@@ -139,11 +144,20 @@ namespace FastDiskInfo
         }
 
         // ---- 公共辅助 / shared helpers ----
+
+        // 版本横幅文本：批次标记为空（正式版）时不输出括号后缀 / version banner text: no parenthesised suffix when the
+        // batch marker is empty, which is the case for a release
+        internal static string VersionText()
+        {
+            if (string.IsNullOrEmpty(BatchMarker)) return AppVersion;
+            return AppVersion + " (" + BatchMarker + ")";
+        }
+
         private static void InitLogging()
         {
             string logDir = Path.Combine(s_options.OutRoot, "_logs");
             Log.Init(logDir, true);
-            Log.Info(AppName + " " + AppVersion + " (" + BatchMarker + ") 启动 / starting");
+            Log.Info(AppName + " " + VersionText() + " 启动 / starting");
             Log.Info("输出根目录 / output root: " + s_options.OutRoot);
         }
 
