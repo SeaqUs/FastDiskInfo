@@ -1,3 +1,21 @@
+// IndexNameMigration.cs - 索引命名去盘符的一次性迁移 / one shot migration from letter carrying index names to letter free ones
+// 迁移为什么要成套搬 / why the whole set has to move together:
+//   目录名、目录内每个 .md 的文件名前缀、.md 正文里的标题与 [[wikilink]]、_state 的状态/清单/队列文件键、
+//   以及 _state\volumes 下的 <tag>.frag，全部都由同一个 tag 派生；只改一半就会留下断链与认不出的旧键。
+//   The directory name, every note file name inside it, the headings and [[wikilinks]] in the note bodies, the state,
+//   inventory and queue keys under _state and the per volume <tag>.frag all derive from one tag; migrating only half of
+//   them leaves broken links and unrecognised old keys behind.
+// 2026-12-06 修订 / revision 2026-12-06:
+//   1. 名字里序列号不可用（全 0 或非十六进制）的卷不再一律跳过，改为从 _state\<旧键>.state.json 的 fingerprint
+//      读回卷标 / 文件系统 / 总容量 / 序列号，用与运行时完全相同的 DeriveTag 算出新 tag，盘不在本机也能迁。
+//   2. 正文不再只改 [[wikilink]]：整篇按整张映射表替换旧 tag，标题行、裸文本提及、markdown 链接一并更新；
+//      根层的 _全部存储设备.md 与 _state\volumes\*.frag 也一起改，因此「别的盘指向它」的双链同样得到修正。
+//   1. Volumes whose serial in the name is unusable (all zeros or not hexadecimal) are no longer skipped outright: the
+//      label, filesystem, total size and serial are read back from the fingerprint recorded in _state\<oldkey>.state.json
+//      and fed to the very same DeriveTag the runtime uses, so a disk that is not plugged in still migrates.
+//   2. The note bodies are no longer limited to [[wikilinks]]: the whole text is rewritten through the full mapping, which
+//      also updates the heading line, plain mentions and markdown links, and the root level _全部存储设备.md plus every
+//      _state\volumes\*.frag are rewritten too, so links coming from other volumes are corrected as well.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -6,15 +24,6 @@ using System.Text;
 
 namespace FastDiskInfo
 {
-    // 索引命名迁移（2026-12-03，去盘符）：把旧格式 <字母>_<卷标>_<serial8> 的整套名字搬到新格式 <卷标>_<serial8>
-    // Index name migration (2026-12-03, drive letter removal): rewrites the whole old family <letter>_<label>_<serial8>
-    // into the new <label>_<serial8> form.
-    //
-    // 为什么必须成套搬：目录名、目录内每个 .md 的文件名前缀、.md 内容里的 [[wikilink]]、_state 的状态/清单/队列文件键、
-    // 「全部存储设备」的 <tag>.frag，全都由同一个 tag 派生。只改其中一部分，链接就会全部断掉。
-    // Why the whole family has to move together: the directory name, every note file name prefix, the [[wikilinks]] inside
-    // the notes, the state, inventory and queue file keys under _state and the per volume <tag>.frag all derive from the
-    // same tag. Rewriting only part of them would break every link.
     internal static class IndexNameMigration
     {
         // 迁移标记：卷目录与 _state 里的文件都以它结尾 / the marker the volume directory and the _state files end with
@@ -23,9 +32,9 @@ namespace FastDiskInfo
         internal const string NotesSuffix = ".notes.json";
         internal const string QueueSuffix = ".queue.jsonl";
 
-        // 负对照开关：把「改写 wikilink」短路掉，用来证明用例会变红（链接目标会与文件名对不上）
-        // Negative control: short circuits the wikilink rewrite so the test can be shown to fail, because the link
-        // targets would no longer match the renamed files.
+        // 负对照开关：把「内容改写」短路掉，用来证明用例会变红（标题与链接都会与文件名对不上）
+        // Negative control: short circuits the content rewrite so the test can be shown to fail, because the headings and
+        // the link targets would no longer match the renamed files.
         internal static bool DisableLinkRewriteForTest;
 
         internal sealed class MigrationStats
@@ -45,10 +54,9 @@ namespace FastDiskInfo
         // 旧格式卷目录名 -> 新 tag；不是旧格式（或迁移不安全）返回 null
         // Maps an old style volume directory name to the new tag, or null when the name is not an old style one (or when
         // migrating it would be unsafe).
-        // 旧格式：<单个字母>_<其余>_<8 位十六进制序列号>；序列号全 0（本机 U:）无法从名字推出新格式所需的容量，
-        // 因此不迁移、只记入告警，绝不在信息不足时硬改名。
-        // Old style is <one letter>_<rest>_<eight hex digits>. A serial of all zeros (the local U: volume) cannot yield the
-        // capacity the new form needs, so it is reported and left alone instead of being renamed on a guess.
+        // 旧格式：<单个字母>_<其余>_<8 位十六进制序列号>；序列号不可用时本方法返回 null，由 MapDirNameFromState 兜底。
+        // Old style is <one letter>_<rest>_<eight hex digits>. When the serial is unusable this returns null and
+        // MapDirNameFromState takes over.
         internal static string MapDirName(string oldName)
         {
             if (string.IsNullOrEmpty(oldName) || oldName.Length < 12) return null;
@@ -78,6 +86,38 @@ namespace FastDiskInfo
             return serial.ToUpperInvariant();
         }
 
+        // 名字里算不出新 tag 时的兜底：从 _state 的状态文件读回指纹，用与运行时相同的 DeriveTag 复算。
+        // 指纹两种形态都认识：v2|类型|卷标|文件系统|总容量|序列号 与 v3|类型|卷标|文件系统|总容量|序列号|可用空间。
+        // Fallback when the name alone cannot yield a tag: read the fingerprint back from the state file and recompute
+        // with the same DeriveTag the runtime uses. Both shapes are understood: the six field v2 and the seven field v3.
+        internal static string MapDirNameFromState(string stateDir, string oldName)
+        {
+            if (string.IsNullOrEmpty(stateDir) || string.IsNullOrEmpty(oldName)) return null;
+            string path = Path.Combine(stateDir, oldName + StateSuffix);
+            if (!File.Exists(path)) return null;
+
+            string text;
+            try { text = File.ReadAllText(path, Encoding.UTF8); }
+            catch { return null; }
+
+            string fp = Json.GetString(text, "fingerprint", string.Empty);
+            if (string.IsNullOrEmpty(fp)) return null;
+
+            string[] f = fp.Split('|');
+            if (f.Length < 6) return null;
+
+            // 字段下标固定：0 版本 / 1 类型 / 2 卷标 / 3 文件系统 / 4 总容量 / 5 序列号
+            // The field order is fixed: 0 revision, 1 type, 2 label, 3 filesystem, 4 total size, 5 serial.
+            string label = f[2];
+            string fileSystem = f[3];
+            string serial = f[5];
+            long total = 0;
+            long.TryParse(f[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out total);
+            if (string.IsNullOrEmpty(label) && string.IsNullOrEmpty(fileSystem)) return null;
+
+            return VolumeIdentity.DeriveTag(label, fileSystem, serial, total);
+        }
+
         // 目录里是否真有旧格式的痕迹：只有存在 <旧名>_index.md 才认为这是本工具写的卷目录
         // Whether the directory really carries the old naming: only when <oldName>_index.md exists is it treated as a
         // volume directory written by this tool.
@@ -102,6 +142,7 @@ namespace FastDiskInfo
         {
             var stats = new MigrationStats();
             stats.DryRun = dryRun;
+
             if (string.IsNullOrEmpty(outRoot) || !Directory.Exists(outRoot))
             {
                 stats.Warnings.Add("输出根不存在，迁移未执行 / the output root does not exist, nothing migrated: " + outRoot);
@@ -111,7 +152,6 @@ namespace FastDiskInfo
             string stateDir = Path.Combine(outRoot, "_state");
             string fragDir = Path.Combine(stateDir, "volumes");
 
-            // 一、卷目录 / first, the volume directories
             string[] dirs;
             try { dirs = Directory.GetDirectories(outRoot); }
             catch (Exception ex)
@@ -121,8 +161,11 @@ namespace FastDiskInfo
                 return stats;
             }
 
-            // 序列号 -> 新 tag，供后面的旧键文件名换算用 / serial to new tag, used to convert the old key file names
+            // 一、先算出整张映射表，再动任何文件：正文里的跨卷双链需要「所有卷的新名字」都在手里
+            // First build the whole mapping before touching anything: cross volume links in the bodies need every new name.
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var bySerial = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var owners = new List<string>();   // 参与迁移的旧目录名 / old directory names that take part
 
             foreach (string dir in dirs)
             {
@@ -130,72 +173,109 @@ namespace FastDiskInfo
                 string newTag = MapDirName(oldName);
                 if (newTag == null)
                 {
-                    // 全 0 序列号或不是旧格式：列出来但不猜 / all zero serial or not old style: reported, never guessed
-                    if (oldName.Length > 2 && oldName[1] == '_' && char.IsLetter(oldName[0]))
+                    // 名字算不出：先试状态文件里的指纹（盘没插也能迁），仍算不出才跳过并告警
+                    // The name is not enough: try the fingerprint in the state file (works for offline disks) and only skip
+                    // with a warning when that fails too.
+                    string fromState = MapDirNameFromState(stateDir, oldName);
+                    if (fromState != null && !string.Equals(fromState, oldName, StringComparison.OrdinalIgnoreCase))
                     {
-                        stats.Skipped++;
-                        stats.Warnings.Add("目录名含旧格式前缀但缺可用序列号，未迁移（请人工确认）/ the name looks old style but has " +
-                                           "no usable serial, left untouched (needs a manual decision): " + oldName);
+                        newTag = fromState;
                     }
-                    continue;
+                    else
+                    {
+                        if (oldName.Length > 2 && oldName[1] == '_' && char.IsLetter(oldName[0]))
+                        {
+                            stats.Skipped++;
+                            stats.Warnings.Add("目录名含旧格式前缀，但名字与状态指纹都算不出新名字，未迁移（请人工确认）/ " +
+                                               "the name looks old style but neither the name nor the state fingerprint yields a " +
+                                               "new name, left untouched (needs a manual decision): " + oldName);
+                        }
+                        continue;
+                    }
                 }
+
                 if (!LooksLikeOldVolumeDir(dir, oldName))
                 {
                     stats.Skipped++;
                     continue;
                 }
-
-                string target = Path.Combine(outRoot, newTag);
-                stats.Lines.Add("[dir] " + oldName + " -> " + newTag);
                 if (string.Equals(oldName, newTag, StringComparison.OrdinalIgnoreCase))
                 {
                     stats.Skipped++;
                     continue;
                 }
-                bySerial[newTag.Substring(newTag.LastIndexOf('_') + 1)] = newTag;
 
-                if (!dryRun)
+                map[oldName] = newTag;
+                owners.Add(oldName);
+                bySerial[newTag.Substring(newTag.LastIndexOf('_') + 1)] = newTag;
+                stats.Lines.Add("[dir] " + oldName + " -> " + newTag);
+            }
+
+            // 二、目录改名 / second, rename the volume directories
+            foreach (string oldName in owners)
+            {
+                string newTag = map[oldName];
+                string dir = Path.Combine(outRoot, oldName);
+                string target = Path.Combine(outRoot, newTag);
+
+                if (dryRun) { stats.DirsRenamed++; continue; }
+
+                try
                 {
-                    try
+                    if (Directory.Exists(target))
                     {
-                        if (Directory.Exists(target))
-                        {
-                            // 目标已存在（同一块盘的第二代）：先把它改名备份，再把旧目录就位，绝不静默丢数据
-                            // the target already exists (a second generation of the same disk): back it up first and only
-                            // then move the old directory into place, so no data is ever dropped silently
-                            string backup = BackupName(target);
-                            Directory.Move(target, backup);
-                            stats.Warnings.Add("目标已存在，已备份 / the target existed and was backed up: " + backup);
-                        }
-                        Directory.Move(dir, target);
-                        stats.DirsRenamed++;
+                        // 目标已存在（同一块盘的第二代）：先把它改名备份，再把旧目录就位，绝不静默丢数据
+                        // the target already exists (a second generation of the same disk): back it up first and only
+                        // then move the old directory into place, so no data is ever dropped silently
+                        string backup = BackupName(target);
+                        Directory.Move(target, backup);
+                        stats.Warnings.Add("目标已存在，已备份 / the target existed and was backed up: " + backup);
                     }
-                    catch (Exception ex)
-                    {
-                        stats.Failed++;
-                        stats.Warnings.Add("卷目录改名失败 / cannot rename the volume directory: " + oldName + " " +
-                                           ex.GetType().Name + ": " + ex.Message);
-                        continue;
-                    }
-                }
-                else
-                {
+                    Directory.Move(dir, target);
                     stats.DirsRenamed++;
                 }
+                catch (Exception ex)
+                {
+                    stats.Failed++;
+                    stats.Warnings.Add("卷目录改名失败 / cannot rename the volume directory: " + oldName + " " +
+                                       ex.GetType().Name + ": " + ex.Message);
+                }
+            }
 
-                // 二、目录内的笔记：文件名前缀 + 内容里的 wikilink / second, the notes: file name prefix and wikilinks
-                // dry-run 时目录还没改名，只能读改名前的目录；否则读到的是已就位的新目录
-                // in a dry run the directory has not been renamed yet, so the source directory is read instead of the target
-                MigrateNotes(dryRun ? dir : target, oldName, newTag, stats);
-
-                // 三、全局索引片段 / third, the global index fragment
-                MigrateFrag(fragDir, outRoot, oldName, newTag, stats);
+            // 三、笔记与片段改名（只动文件名，正文统一放到第五步整篇改写）
+            // Third, rename the notes and the fragments (names only; the bodies are rewritten in one pass in step five).
+            foreach (string oldName in owners)
+            {
+                string newTag = map[oldName];
+                if (dryRun)
+                {
+                    // dry-run 时目录还没改名，读旧目录 / in a dry run the directory is still under its old name
+                    RenameNoteFiles(Path.Combine(outRoot, oldName), oldName, newTag, stats);
+                    stats.FragsRenamed += PlanFrag(fragDir, outRoot, oldName, newTag, stats);
+                    continue;
+                }
+                RenameNoteFiles(Path.Combine(outRoot, newTag), oldName, newTag, stats);
+                RenameFrag(fragDir, outRoot, oldName, newTag, stats);
             }
 
             // 四、_state 里的状态/清单/队列文件 / fourth, the state, inventory and queue files under _state
             MigrateStateFiles(stateDir, bySerial, stats);
 
-            // 五、旧命名时代的孤儿状态文件：只列出来，绝不删 / fifth, orphans from the old naming: listed only, never deleted
+            // 五、整篇正文改写：卷内笔记、根层笔记、全局片段，全部按整张映射表替换
+            // Fifth, rewrite the bodies: notes inside every volume, the root level notes and the fragments, all through
+            // the complete mapping.
+            if (!DisableLinkRewriteForTest)
+            {
+                foreach (string oldName in owners)
+                {
+                    string dir = Path.Combine(outRoot, dryRun ? oldName : map[oldName]);
+                    RewriteNotesInDir(dir, map, stats);
+                }
+                RewriteRootNotes(outRoot, map, stats);
+                RewriteFrags(fragDir, map, stats);
+            }
+
+            // 六、旧命名时代的孤儿状态文件：只列出来，绝不删 / sixth, orphans from the old naming: listed only, never deleted
             ListOrphanStateFiles(stateDir, stats);
 
             Log.Info("[migrate] 命名迁移完成 / name migration finished" + (dryRun ? "（dry-run 未落盘 / nothing written）" : string.Empty) +
@@ -210,8 +290,9 @@ namespace FastDiskInfo
             return stats;
         }
 
-        // 目录内所有 .md：改名 + 改内容里的链接 / every .md inside: rename it and rewrite the links in its text
-        private static void MigrateNotes(string dir, string oldTag, string newTag, MigrationStats stats)
+        // 目录内 .md 的改名：<旧tag>_xxx.md -> <新tag>_xxx.md（不碰内容）
+        // Renames the notes inside one directory: <oldTag>_xxx.md becomes <newTag>_xxx.md, content untouched.
+        private static void RenameNoteFiles(string dir, string oldTag, string newTag, MigrationStats stats)
         {
             string prefix = oldTag + "_";
             string newPrefix = newTag + "_";
@@ -227,69 +308,130 @@ namespace FastDiskInfo
             foreach (string path in files)
             {
                 string name = Path.GetFileName(path);
-                bool mine = name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
-                string text = null;
-                try { text = File.ReadAllText(path, Encoding.UTF8); }
-                catch (Exception ex)
-                {
-                    stats.Failed++;
-                    stats.Warnings.Add("笔记不可读 / cannot read a note: " + path + " " + ex.Message);
-                    continue;
-                }
+                if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
 
-                // 内容改写：[[旧tag_...]] -> [[新tag_...]]；负对照时跳过（用例据此变红）
-                // Rewrite [[oldTag_...]] into [[newTag_...]]; the negative control skips this on purpose.
-                string rewritten = text;
-                int hits = 0;
-                if (!DisableLinkRewriteForTest)
-                {
-                    rewritten = RewriteLinks(text, prefix, newPrefix, out hits);
-                }
+                string targetName = newPrefix + name.Substring(prefix.Length);
+                if (string.Equals(name, targetName, StringComparison.Ordinal)) continue;
 
-                string targetName = mine ? newPrefix + name.Substring(prefix.Length) : name;
-                string targetPath = Path.Combine(dir, targetName);
-
-                if (stats.DryRun)
-                {
-                    if (hits > 0) stats.LinksRewritten += hits;
-                    if (!string.Equals(name, targetName, StringComparison.Ordinal))
-                    {
-                        stats.NotesRenamed++;
-                        stats.Lines.Add("[md] " + oldTag + "/" + name + " -> " + targetName + "（链接改写 " + hits + " 处）");
-                    }
-                    continue;
-                }
+                stats.NotesRenamed++;
+                stats.Lines.Add("[md] " + oldTag + "/" + name + " -> " + targetName);
+                if (stats.DryRun) continue;
 
                 try
                 {
-                    if (!string.Equals(name, targetName, StringComparison.Ordinal))
-                    {
-                        // 先写内容再改名：中途失败最多是内容已改、名字没改，重跑可修正
-                        // write the content first and rename afterwards: a failure in between leaves the new text under the
-                        // old name, which a rerun fixes
-                        if (hits > 0) File.WriteAllText(path, rewritten, new UTF8Encoding(false));
-                        if (File.Exists(targetPath)) File.Delete(targetPath);
-                        File.Move(path, targetPath);
-                        stats.NotesRenamed++;
-                        stats.LinksRewritten += hits;
-                    }
-                    else if (hits > 0)
-                    {
-                        File.WriteAllText(path, rewritten, new UTF8Encoding(false));
-                        stats.LinksRewritten += hits;
-                    }
+                    string targetPath = Path.Combine(dir, targetName);
+                    if (File.Exists(targetPath)) File.Delete(targetPath);
+                    File.Move(path, targetPath);
                 }
                 catch (Exception ex)
                 {
                     stats.Failed++;
-                    stats.Warnings.Add("笔记改名/改写失败 / cannot rename or rewrite a note: " + name + " " +
+                    stats.Warnings.Add("笔记改名失败 / cannot rename a note: " + name + " " +
                                        ex.GetType().Name + ": " + ex.Message);
                 }
             }
         }
 
-        // 把 [[旧前缀...]] 全部改写成 [[新前缀...]]；返回改写处数
-        // Rewrites every [[oldPrefix...]] into [[newPrefix...]] and returns how many were rewritten.
+        // 目录内每篇笔记的正文改写 / rewrite the body of every note inside one directory
+        private static void RewriteNotesInDir(string dir, Dictionary<string, string> map, MigrationStats stats)
+        {
+            string[] files;
+            try { files = Directory.GetFiles(dir, "*.md"); }
+            catch { return; }
+
+            foreach (string path in files) RewriteFile(path, map, stats);
+        }
+
+        // 根层笔记（如 _全部存储设备.md）：它们的双链指向各卷，必须一起改
+        // Root level notes such as _全部存储设备.md link into every volume, so they have to be rewritten as well.
+        private static void RewriteRootNotes(string outRoot, Dictionary<string, string> map, MigrationStats stats)
+        {
+            string[] files;
+            try { files = Directory.GetFiles(outRoot, "*.md"); }
+            catch { return; }
+
+            foreach (string path in files) RewriteFile(path, map, stats);
+        }
+
+        // 全局片段内容改写 / rewrite the content of every global fragment
+        private static void RewriteFrags(string fragDir, Dictionary<string, string> map, MigrationStats stats)
+        {
+            string[] files;
+            try { files = Directory.GetFiles(fragDir, "*.frag"); }
+            catch { return; }
+
+            foreach (string path in files) RewriteFile(path, map, stats);
+        }
+
+        // 单个文件按映射表整篇替换：先长后短，避免短名字吃掉长名字的一部分
+        // Rewrites one file through the mapping, longest old name first so a short name cannot eat part of a longer one.
+        private static void RewriteFile(string path, Dictionary<string, string> map, MigrationStats stats)
+        {
+            string text;
+            try { text = File.ReadAllText(path, Encoding.UTF8); }
+            catch (Exception ex)
+            {
+                stats.Failed++;
+                stats.Warnings.Add("笔记不可读 / cannot read a note: " + path + " " + ex.Message);
+                return;
+            }
+
+            int hits;
+            string rewritten = RewriteByMap(text, map, out hits);
+            if (hits == 0) return;
+
+            stats.LinksRewritten += hits;
+            stats.Lines.Add("[text] " + Path.GetFileName(path) + "（改写 " + hits + " 处 / replacements）");
+            if (stats.DryRun) return;
+
+            try { File.WriteAllText(path, rewritten, new UTF8Encoding(false)); }
+            catch (Exception ex)
+            {
+                stats.Failed++;
+                stats.Warnings.Add("正文改写失败 / cannot rewrite a note body: " + path + " " +
+                                   ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        // 整篇按映射表替换旧 tag -> 新 tag；返回替换处数。标题行、裸文本、[[双链]]、markdown 链接一视同仁。
+        // Replaces every old tag with its new name across the whole text and returns the number of replacements. Heading
+        // lines, plain text, [[wikilinks]] and markdown links are all treated the same.
+        internal static string RewriteByMap(string text, Dictionary<string, string> map, out int hits)
+        {
+            hits = 0;
+            if (string.IsNullOrEmpty(text) || map == null || map.Count == 0) return text;
+
+            var keys = new List<string>(map.Keys);
+            keys.Sort(delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
+
+            string work = text;
+            foreach (string oldName in keys)
+            {
+                if (string.IsNullOrEmpty(oldName)) continue;
+                int n = CountOccurrences(work, oldName);
+                if (n == 0) continue;
+                work = work.Replace(oldName, map[oldName]);
+                hits += n;
+            }
+            return work;
+        }
+
+        private static int CountOccurrences(string text, string needle)
+        {
+            int n = 0;
+            int i = 0;
+            while (true)
+            {
+                int at = text.IndexOf(needle, i, StringComparison.OrdinalIgnoreCase);
+                if (at < 0) return n;
+                n++;
+                i = at + needle.Length;
+            }
+        }
+
+        // 把 [[旧前缀...]] 全部改写成 [[新前缀...]]；返回改写处数（保留给负对照与单卷场景使用）
+        // Rewrites every [[oldPrefix...]] into [[newPrefix...]] and returns how many were rewritten (kept for the negative
+        // control and the single volume case).
         internal static string RewriteLinks(string text, string oldPrefix, string newPrefix, out int hits)
         {
             hits = 0;
@@ -318,9 +460,22 @@ namespace FastDiskInfo
             return sb.ToString();
         }
 
-        // 全局索图片段：_state\volumes\<旧tag>.frag -> <新tag>.frag，内容里的 [[旧tag_...]] 一并改
-        // The global index fragment: <oldTag>.frag becomes <newTag>.frag and the links inside it are rewritten too.
-        private static void MigrateFrag(string fragDir, string outRoot, string oldTag, string newTag, MigrationStats stats)
+        // dry-run 用的片段改名计数（只数不动盘）/ counts a fragment rename during a dry run without touching the disk
+        private static int PlanFrag(string fragDir, string outRoot, string oldTag, string newTag, MigrationStats stats)
+        {
+            string oldPath = Path.Combine(fragDir, oldTag + ".frag");
+            if (!File.Exists(oldPath))
+            {
+                string legacy = Path.Combine(outRoot, oldTag + ".frag");
+                if (!File.Exists(legacy)) return 0;
+            }
+            stats.Lines.Add("[frag] " + oldTag + ".frag -> " + newTag + ".frag");
+            return 1;
+        }
+
+        // 全局索图片段改名：_state\volumes\<旧tag>.frag -> <新tag>.frag（内容由第五步整篇改写）
+        // Renames the global index fragment; its content is rewritten by the whole text pass in step five.
+        private static void RenameFrag(string fragDir, string outRoot, string oldTag, string newTag, MigrationStats stats)
         {
             string oldPath = Path.Combine(fragDir, oldTag + ".frag");
             string newPath = Path.Combine(fragDir, newTag + ".frag");
@@ -328,21 +483,20 @@ namespace FastDiskInfo
             {
                 // 旧片段可能还在更早的位置（<out>\<tag>.frag），一并处理 / an older layout kept it under the output root
                 string legacy = Path.Combine(outRoot, oldTag + ".frag");
-                if (File.Exists(legacy)) { oldPath = legacy; newPath = Path.Combine(fragDir, newTag + ".frag"); }
-                else return;
+                if (!File.Exists(legacy)) return;
+                oldPath = legacy;
+            }
+            if (File.Exists(newPath) && !string.Equals(oldPath, newPath, StringComparison.OrdinalIgnoreCase))
+            {
+                stats.Warnings.Add("片段目标已存在，未覆盖 / the fragment target already exists, left untouched: " + newPath);
+                return;
             }
 
             stats.Lines.Add("[frag] " + Path.GetFileName(oldPath) + " -> " + Path.GetFileName(newPath));
-            if (stats.DryRun) { stats.FragsRenamed++; return; }
             try
             {
-                string text = File.ReadAllText(oldPath, Encoding.UTF8);
-                int hits;
-                string rewritten = DisableLinkRewriteForTest ? text
-                    : RewriteLinks(text, oldTag + "_", newTag + "_", out hits);
                 if (!Directory.Exists(fragDir)) Directory.CreateDirectory(fragDir);
-                File.WriteAllText(newPath, rewritten, new UTF8Encoding(false));
-                File.Delete(oldPath);
+                if (!string.Equals(oldPath, newPath, StringComparison.OrdinalIgnoreCase)) File.Move(oldPath, newPath);
                 stats.FragsRenamed++;
             }
             catch (Exception ex)
@@ -387,18 +541,25 @@ namespace FastDiskInfo
                     string serialOnly = MapKeyStem(stem);
                     if (serialOnly == null)
                     {
-                        continue;
+                        // 序列号不可用的旧键：同样用状态指纹兜底，盘不在本机也能迁
+                        // An old key with an unusable serial: the state fingerprint is the fallback again, so an offline disk
+                        // migrates too.
+                        newStem = MapDirNameFromState(stateDir, stem);
+                        if (newStem == null) continue;
                     }
-                    string full;
-                    if (!bySerial.TryGetValue(serialOnly, out full))
+                    else
                     {
-                        // 找不到对应卷目录（卷当前不在线）：不猜，留给人工
-                        // the volume directory is unknown because the volume is offline, so it is reported instead of guessed
-                        stats.Warnings.Add("状态文件对应的卷目录未找到，未迁移 / no volume directory matches this state file, left " +
-                                           "untouched: " + name);
-                        continue;
+                        string full;
+                        if (!bySerial.TryGetValue(serialOnly, out full))
+                        {
+                            // 找不到对应卷目录（卷当前不在线）：不猜，留给人工
+                            // the volume directory is unknown because the volume is offline, so it is reported instead of guessed
+                            stats.Warnings.Add("状态文件对应的卷目录未找到，未迁移 / no volume directory matches this state file, left " +
+                                               "untouched: " + name);
+                            continue;
+                        }
+                        newStem = full;
                     }
-                    newStem = full;
                 }
 
                 if (string.Equals(stem, newStem, StringComparison.OrdinalIgnoreCase)) continue;
@@ -433,8 +594,7 @@ namespace FastDiskInfo
                 string name = Path.GetFileName(path);
                 if (!name.EndsWith(StateSuffix, StringComparison.OrdinalIgnoreCase)) continue;
                 string stem = name.Substring(0, name.Length - StateSuffix.Length);
-                // 两个字母的纯盘符键（E、F）或盘符加单段（E_x）：无力判断归属，只告警
-                // a bare drive letter key (E, F) or a single segment: the owner cannot be decided, so report it only
+                // 纯盘符键（E、F）：无力判断归属，只告警 / a bare drive letter key (E, F): the owner cannot be decided, report only
                 if (stem.Length == 1 && char.IsLetter(stem[0]))
                 {
                     stats.Warnings.Add("旧命名时代的孤儿状态文件（未删除，请人工确认）/ orphan state file from the letter era " +
