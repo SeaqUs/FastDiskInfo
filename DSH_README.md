@@ -3,7 +3,7 @@
 本文件说明本目录（`C:\deepseekHarness_projects\FastDiskInfo`）的用途、构建与自检方式、
 以及当前必须知道的运维事实。面向后续接手者，不重复源码注释里的实现细节。
 
-当前产品版本：**beta 26.1130**（机读 `26.1130-beta`；数据格式版本另计，见 `Inventory.FormatVersion` 与 `Config.Version`）。
+当前产品版本：**1.0.0**（正式版；机读 `1.0.0`；数据格式版本另计，见 `Inventory.FormatVersion` 与 `Config.Version`）。
 
 - 本机历史备份（`*.bak-*`、`selftest.log` 等，均不被 git 跟踪）已集中到 `_internal\local-backups\`（2026-11-30）。
 

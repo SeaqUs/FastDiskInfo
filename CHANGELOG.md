@@ -6,6 +6,12 @@
 
 ---
 
+## 2026-12-07（v1.0.0 正式版）
+
+| 时间 | 动作 | 文件 | 大小 |
+| --- | --- | --- | --- |
+| 01:50 | **版本转正：`26.1130-beta (batch1)` -> `1.0.0`（v1.0.0 正式版）**（管理员拍板：原计划的 `beta-26.1203` 取消，直接发正式版）。改动点逐个如下：① `Program.AppVersion` 由 `26.1130-beta` 改为 `1.0.0`；② `Program.BatchMarker` 由 `batch1` 改为空串（批次标记只用于预发布期），并新增 `Program.VersionText()` 统一拼横幅文本——标记为空时不输出括号后缀，因此 `--version` 由 `FastDiskInfo 26.1130-beta (batch1)` 变为 `FastDiskInfo 1.0.0`，启动横幅日志同步；③ `ArgParser.Usage()` 首行由 `FastDiskInfo beta 26.1130 - ...` 改为 `FastDiskInfo 1.0.0 - ...`；④ `README.md` 版本行、下载使用一节的校验文件说明（`.sha256` -> `SHA256SUMS.txt`，与本次 Release 实际上传的资产对齐）与版本提示块（beta 内部测试版 -> v1.0.0 正式版）一并更新；⑤ `DSH_README.md` 版本行更新。**未动**：`Inventory.FormatVersion = 2`、`Config.Version = 1`（数据格式版本不是产品版本）；`CHANGELOG.md` 历史条目里的 `beta 26.1130` 保留原样（历史事实不改写，本条即为转正起点）；`rules.default.json` 与全部测试夹具里的旧版本号不动。**版本变更安全性前置核对**：盘内索引的信任闸只比对 `formatVersion` / 指纹 / SHA-256 / 条目数（`PortableIndex.cs:370`），**不比对 `toolVersion`**，因此升级到 1.0.0 不会让既有盘内索引失效（既有索引里的 `"toolVersion": "26.1130-beta"` 被原样读取、不被判不信任）。**验证**：两次 clean 重建 SHA-256 一致 `A68716D6E6D5E25F4FF0587E4841023960A2CF284426C0C50B7BD3094EBD8EEF`（454,144 B，比转正前 454,656 B 少 512 B，差额来自被删掉的两处固定字符串拼接）；`--version` -> `FastDiskInfo 1.0.0`；`--help` 首行 -> `FastDiskInfo 1.0.0 - 存储设备快照索引 / storage snapshot indexer`；`--selftest` problems=0（STALE / MIGRATE / PKG 三族各 0，216 条 OK 判定行，0 条 FAIL），`port-trusted` 用例回读 `tool='1.0.0'`；`scripts\ci\selftest.ps1 -StrictWarnings` 退出码 0（warn 账本 total=14 expected=14 unexpected=0）。**未验证**：真实卷上的全量扫描 + 渲染未重跑（版本号不参与扫描/渲染逻辑，且 `--selftest` 已覆盖渲染与盘内索引读写两族）；Windows 10/11 之外的系统未验证 | `src\Program.cs`、`src\Args.cs`、`README.md`、`DSH_README.md` | exe 454,656 -> 454,144 B |
+
 ## 2026-12-06（beta 26.1130）
 
 | 时间 | 动作 | 文件 | 大小 |
