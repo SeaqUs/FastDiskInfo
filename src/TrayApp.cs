@@ -11,11 +11,15 @@
 //      caught, "an interactive desktop session is required" is printed and the exit code is 64.
 //   2) 图标不依赖任何外部图片文件：全部由 TrayIconLogic 用 GDI+ 代码绘制（盘片 + 扫描弧，未配置时常驻盘时再叠一个
 //      黄色警告三角），部署时不会因为缺文件而失败。每 2 秒复检一次状态（配置 + _state 目录），只有状态真的变了才换
-//      图标，换下来的旧 Icon 立即 Dispose，避免 GDI 句柄泄漏。
+//      图标；换下来的旧 Icon 不立刻销毁，而是暂存一代、等到下一次换图标时才释放（见 SwapIcon 的注释），并且每隔
+//      30 分钟无条件重画一次同状态图标，用一次多余的绘制买回「外壳掉队后最终会自愈」这个性质。
 //      The icon depends on no external image file: TrayIconLogic draws it with GDI+ (a platter plus a scan arc, with a
 //      yellow warning triangle layered on top when no persistent volume is configured), so a missing file can never break
-//      the deployment. The state (configuration plus the _state directory) is re-checked every two seconds and the icon
-//      is swapped only when it really changed; the replaced Icon is disposed right away to avoid leaking GDI handles.
+//      the deployment. The state (configuration plus the _state directory) is re-checked every two seconds and the icon is
+//      swapped only when it really changed. The replaced Icon is not destroyed right away: it is parked for one generation
+//      and released at the next swap (see the comment on SwapIcon). On top of that a forced redraw of the same state
+//      happens every thirty minutes, paying one extra drawing to buy the guarantee that a shell which fell behind heals
+//      eventually.
 //   3) 退出时先把 NotifyIcon 置为不可见再 Dispose，避免通知区域里残留一个死图标。
 //      On exit the NotifyIcon is made invisible before being disposed, so no dead icon is left in the notification area.
 using System;
@@ -202,8 +206,24 @@ namespace FastDiskInfo
     // it also re-checks the icon state every two seconds
     internal sealed class TrayContext : ApplicationContext
     {
-        // 状态复检间隔（毫秒）/ the state re-check interval in milliseconds
-        private const int PollIntervalMs = 2000;
+        // 状态复检间隔（毫秒）：internal 是为了让 --selftest 用真实值模拟轮询序列
+        // the state re-check interval in milliseconds; internal so that --selftest can simulate the very same tick rate
+        internal const int PollIntervalMs = 2000;
+        // 周期强制重绘的间隔（毫秒）：30 分钟 / the interval of the periodic forced redraw in milliseconds: 30 minutes
+        // 为什么需要定期强制重绘 / why a periodic forced redraw is needed:
+        //   RefreshState 只在「状态或常驻盘数真的变了」时换图标，这是避免 GDI 抖动的必要条件，但也意味着一旦外壳把
+        //   某一帧钉在旧图上就无法自愈。Windows 11 的通知区域已按 XAML 实现，外壳会缓存 HICON 快照并在稍晚的时刻再
+        //   取用，生产环境实测过「日志里已经是 Idle、托盘却停在琥珀色扫描中长达数小时、中间没有任何状态变化」的陈旧
+        //   显示。每 30 分钟无条件重画一次同状态图标，用一次多余的绘制买回「显示最终会自愈」这个性质；间隔取得这么长
+        //   是为了不引入 GDI 抖动，也绝不改成每 2 秒强制重绘。
+        //   RefreshState swaps the icon only when the state or the persistent count really changed, which is what keeps the
+        //   GDI churn low, but it also means that once the shell pins one frame to an old drawing nothing heals it. The
+        //   Windows 11 notification area is a XAML surface: it caches the HICON snapshot and reads it again a moment later,
+        //   and production showed the resulting stale display, the log already saying Idle while the tray kept the amber
+        //   scanning icon for hours with no state change in between. One forced redraw of the same state every thirty
+        //   minutes pays one extra drawing to buy the guarantee that the display heals eventually; the interval is this long
+        //   on purpose so that no GDI churn is introduced, and it must never become a forced redraw on every two second tick.
+        internal const int ForcedRedrawIntervalMs = 30 * 60 * 1000;
         // 配置重载的最小间隔（毫秒）：距上次 reload 不足该值时，本次 Tick 直接跳过读取
         // the minimum interval between two configuration reloads in milliseconds; a tick inside this window skips the load
         private const int MinReloadIntervalMs = 2000;
@@ -214,6 +234,13 @@ namespace FastDiskInfo
         // 输出根：用来探测 <out>\_state\*.state.json 是否在扫描 / the output root used to probe <out>\_state for running scans
         private readonly string _outRoot;
         private NotifyIcon _icon;
+        // 图标宿主与换代记账：把「装新图标 + 延迟释放旧图标」这套逻辑集中到可单独验证的对象里
+        // the icon surface and the generation bookkeeping: the "install the new icon and release the old one later" logic
+        // lives in objects that can be verified on their own
+        private IIconSurface _surface;
+        private readonly IconSwapper _swapper = new IconSwapper();
+        // 周期强制重绘的判定器 / the decision object of the periodic forced redraw
+        private readonly ForcedRedrawClock _forceClock;
         private ContextMenuStrip _menu;
         private VolumeConfig _cfg;
         // 状态复检定时器（WinForms 定时器，跑在 UI 线程，因此可以直接换图标）
@@ -255,6 +282,7 @@ namespace FastDiskInfo
             _menu.Items.Add("退出托盘", null, delegate { ExitTray(); });
 
             _icon = new NotifyIcon();
+            _surface = new NotifyIconSurface(_icon);
             _icon.ContextMenuStrip = _menu;
             _icon.DoubleClick += delegate { OpenSettings(); };
             _icon.Visible = true;
@@ -262,12 +290,20 @@ namespace FastDiskInfo
             // 先按当前状态画一次图标，再启动复检 / draw the icon once, then start re-checking
             RefreshState(true);
 
+            // 周期强制重绘从「刚才这次绘制」开始计时，第一次强制重绘落在 30 分钟之后
+            // the periodic forced redraw is timed from the drawing that just happened, so the first forced one lands thirty
+            // minutes later
+            _forceClock = new ForcedRedrawClock(ForcedRedrawIntervalMs, DateTime.UtcNow);
+
             _poll = new System.Windows.Forms.Timer();
             _poll.Interval = PollIntervalMs;
             // 轮询里顺带做两件事：写「托盘存活」心跳、消费扫描侧留下的通知请求（都用托盘自己的图标弹，不建第二个）
             // the tick does two extra jobs: write the tray liveness heartbeat and consume notification requests left by a
             // scan, showing them through this very NotifyIcon instead of creating a second one
-            _poll.Tick += delegate { RefreshState(false); PollNotifyBus(); };
+            // 另外每 30 分钟一次 force=true：状态没变也重画一遍，外壳掉队时靠它自愈
+            // every thirty minutes the tick also passes force=true, redrawing even when the state did not change, which is
+            // what lets a shell that fell behind heal itself
+            _poll.Tick += delegate { RefreshState(_forceClock.ShouldForce(DateTime.UtcNow)); PollNotifyBus(); };
             _poll.Start();
 
             // 任务栏重建：explorer.exe 重启（崩溃、更新、注销重登）会把通知区域整体清空，外壳随后广播
@@ -380,6 +416,11 @@ namespace FastDiskInfo
         // 复检：重读配置 + 探测 _state 目录，状态或常驻盘数变了才换图标；force 为真时无条件重画
         // re-check: reload the configuration and probe the _state directory; the icon is swapped only when the state or
         // the persistent count changed, unless force is set, which always redraws
+        // force 有三个来源：设置窗口保存后、任务栏重建后、以及每 ForcedRedrawIntervalMs 一次的周期强制重绘。三者都是
+        // 「外壳侧的显示可能已经不可信」的时刻，与每 2 秒的常规轮询走同一个入口，不另开定时器。
+        // force comes from three places: after the settings window saves, after a taskbar rebuild, and from the periodic
+        // forced redraw every ForcedRedrawIntervalMs. All three are moments where the shell side may no longer be
+        // trustworthy, and all three go through this single entry point instead of adding another timer.
         private void RefreshState(bool force)
         {
             int persistentCount = 0;
@@ -458,9 +499,21 @@ namespace FastDiskInfo
             return 16;
         }
 
-        // 换图标：先建新的，再换，最后释放旧的（旧 Icon 必须 Dispose，否则每 2 秒泄漏一个 GDI 句柄）
-        // swap the icon: build the new one, assign it, then dispose the old one, which must be released or the process
-        // would leak one GDI handle per two-second tick
+        // 换图标：先建新的，装到托盘上，然后把被换下来的那一代暂存起来，等到下一次换图标时才释放
+        // swap the icon: build the new one, install it on the tray, then park the generation it replaced and release that
+        // parked one only at the next swap
+        // 为什么不能立刻释放旧 Icon / why the old Icon must not be released right away:
+        //   Windows 11 的通知区域已按 XAML 实现，外壳把图标句柄做成快照后可能在稍晚的时刻再读一次；旧句柄若在换图
+        //   之后立刻 Dispose，外壳读到的就是已销毁的 HICON，那一帧会停在旧图上且不再自愈——生产环境实测过「进程内部
+        //   已是 Idle、托盘却仍是琥珀色扫描中」的陈旧显示，无障碍名同时挂着新旧两个名字，正说明外壳侧存在旧快照。
+        //   延迟一代释放让外壳有充足的过渡时间，代价最多是多留一个 HICON，不会累积泄漏（下一次换图标就把它放掉）。
+        //   The Windows 11 notification area is a XAML surface: it snapshots the icon handle and may read it again a moment
+        //   later. If the old handle were disposed right after the swap the shell would read a destroyed HICON, and that
+        //   frame keeps showing the old drawing with no self healing. Production observed exactly that stale display, the
+        //   process already idle while the tray still showed amber "scanning", and the accessibility name carrying both the
+        //   old and the new text proved that the shell held the old snapshot. Deferring the release by one generation gives
+        //   the shell ample transition time and costs at most one extra live HICON, which is released at the next swap, so
+        //   nothing accumulates.
         private void SwapIcon(TrayIconState state, int pixelSize, bool redraw)
         {
             if (_icon == null) return;
@@ -477,23 +530,19 @@ namespace FastDiskInfo
                 return;
             }
 
-            Icon previous = null;
             try
             {
-                previous = _icon.Icon;
-                _icon.Icon = next;
+                _swapper.Swap(_surface, next);
                 _iconPixelSize = pixelSize;
             }
             catch (Exception ex)
             {
                 try { Log.Error("[tray] 设置图标失败 / cannot assign the icon: " + ex.GetType().Name + ": " + ex.Message); } catch { }
+                // 装失败时新图标没有交给托盘，由这里回收；旧图标原封不动地留在托盘上
+                // a failed install means the new icon never reached the tray, so it is released here and the old one stays
+                // exactly where it was
                 try { next.Dispose(); } catch { }
                 return;
-            }
-
-            if (previous != null)
-            {
-                try { previous.Dispose(); } catch { }
             }
         }
 
@@ -649,6 +698,10 @@ namespace FastDiskInfo
             // writes a request to a dead tray
             try { ScanNotify.SetBalloonHost(null); } catch { }
             try { NotifyBus.ClearAlive(_outRoot); } catch { }
+            // 退出时把「延迟释放」里暂存的那一代图标也放掉，保证进程结束前所有 HICON 都已归还
+            // release the generation parked by the deferred release as well, so every HICON is handed back before the
+            // process ends
+            try { _swapper.ReleaseAll(); } catch { }
             NotifyIcon icon = _icon;
             _icon = null;
             if (icon == null) return;
@@ -684,6 +737,135 @@ namespace FastDiskInfo
                 }
             }
             base.Dispose(disposing);
+        }
+    }
+
+    // 周期强制重绘的判定器 / the decision object of the periodic forced redraw
+    // 为什么单独抽出来 / why it is a separate object:
+    //   「到点没有」是个纯时间判定，抽出来之后 --selftest 可以直接灌入 60 分钟 x 每 2 秒的假时刻序列来验证「恰好触发
+    //   两次」，既不需要真的等 30 分钟，也不需要桌面会话。
+    //   "is it due" is a pure time decision. Extracted this way, --selftest can feed it a fake sixty minute sequence of
+    //   two second ticks and verify that exactly two forced redraws happen, with no thirty minute wait and no desktop
+    //   session involved.
+    internal sealed class ForcedRedrawClock
+    {
+        private readonly int _intervalMs;
+        private DateTime _lastForceUtc;
+
+        // startUtc 是计时起点（托盘里传入「刚才那次绘制」的时刻）
+        // startUtc is where the clock starts, which the tray sets to the moment of the drawing that just happened
+        internal ForcedRedrawClock(int intervalMs, DateTime startUtc)
+        {
+            _intervalMs = intervalMs;
+            _lastForceUtc = startUtc;
+        }
+
+        internal int IntervalMs { get { return _intervalMs; } }
+
+        // 到点返回 true，并把计时起点推进到 now；间隔非正数表示关闭该机制，永远返回 false
+        // returns true when the interval has elapsed and moves the stamp to now; a non positive interval disables the
+        // mechanism and always returns false
+        internal bool ShouldForce(DateTime nowUtc)
+        {
+            if (_intervalMs <= 0) return false;
+            if (_lastForceUtc != DateTime.MinValue && (nowUtc - _lastForceUtc).TotalMilliseconds < _intervalMs) return false;
+            _lastForceUtc = nowUtc;
+            return true;
+        }
+    }
+
+    // 图标宿主的最小可替换面 / the minimal replaceable surface of an icon host
+    // 为什么抽接口 / why this interface exists:
+    //   真实的宿主是托盘自己的 NotifyIcon，而 NotifyIcon 需要通知区域才能工作，自检里没法安全地造一个。把这层收成
+    //   两个成员（读当前图标、装一个新图标）之后，换代与延迟释放的逻辑就能用假宿主完整驱动，验的还是生产同一份代码。
+    //   The real host is the tray's own NotifyIcon, which needs a notification area and cannot be created safely inside the
+    //   self test. Reducing the layer to two members (read the current icon, install a new one) lets a fake host drive the
+    //   swap and the deferred release in full, while the code under test is the very same production code.
+    internal interface IIconSurface
+    {
+        // 当前挂在宿主上的图标（可能为 null）/ the icon currently installed on the host, possibly null
+        Icon Current { get; }
+        // 装一个新图标；失败允许抛异常，由调用方回收新图标并保留旧图标
+        // installs a new icon; a failure may throw, and the caller then releases the new icon and keeps the old one
+        void Install(Icon next);
+    }
+
+    // 真实实现：包住托盘自己的 NotifyIcon / the real implementation wrapping the tray's own NotifyIcon
+    internal sealed class NotifyIconSurface : IIconSurface
+    {
+        private readonly NotifyIcon _icon;
+
+        internal NotifyIconSurface(NotifyIcon icon)
+        {
+            _icon = icon;
+        }
+
+        public Icon Current
+        {
+            get { return _icon == null ? null : _icon.Icon; }
+        }
+
+        public void Install(Icon next)
+        {
+            if (_icon == null) throw new InvalidOperationException("no NotifyIcon to install into / 没有可安装图标的 NotifyIcon");
+            _icon.Icon = next;
+        }
+    }
+
+    // 图标换代的记账器：装新一代、把上一代暂存、把更早的一代在此刻释放
+    // the bookkeeping of one icon generation: install the new one, park the previous one, release the older one now
+    // 为什么需要它 / why it exists:
+    //   旧 HICON 不能立刻释放（原因见 SwapIcon 的注释），但也不能无限制地留着，否则每换一次图标就泄漏一个句柄。这里
+    //   的做法是「最多延迟一代」：暂存字段只保留最近一代，下一次成功换代时才把更早那一代 Dispose 掉；退出路径调用
+    //   ReleaseAll 把最后一代也放掉。
+    //   The old HICON must not be released right away (see the comment on SwapIcon), but it must not be kept forever
+    //   either, or every swap would leak one handle. The rule here is "at most one generation of delay": the parked field
+    //   only ever holds the newest previous generation, and that one is disposed at the next successful swap. The exit path
+    //   calls ReleaseAll to release whatever is still parked.
+    internal sealed class IconSwapper
+    {
+        private Icon _retired;
+
+        // 已经被释放掉的图标个数（自检据此区分「延迟释放」与「立刻释放」）
+        // how many icons this swapper has already released; the self test uses it to tell a deferred release from an
+        // immediate one
+        internal int ReleasedCount { get; private set; }
+
+        // 当前暂存着、尚未释放的那一代（可能为 null）/ the generation currently parked and not released yet, possibly null
+        internal Icon RetiredIcon { get { return _retired; } }
+
+        // 装新一代：先装，成功之后把上一代暂存，并把更早的一代释放掉
+        // install a new generation: install first, then park the previous one and release the older one
+        // 顺序不能颠倒：装失败时托盘上仍是旧图标，此时把旧句柄销毁会让外壳拿到已销毁的 HICON
+        // The order matters: a failed install leaves the old icon on the tray, and destroying that handle would hand the
+        // shell a destroyed HICON.
+        internal void Swap(IIconSurface surface, Icon next)
+        {
+            if (surface == null) throw new ArgumentNullException("surface");
+            if (next == null) throw new ArgumentNullException("next");
+
+            Icon previous = surface.Current;
+            surface.Install(next);
+
+            Icon older = _retired;
+            _retired = previous;
+            // 同一对象不可能既是「刚被换下来的」又是「上一代暂存的」，这里只是防一手重复释放
+            // one object cannot be both "just replaced" and "previously parked"; the guard only rules out a double release
+            if (older != null && !ReferenceEquals(older, previous))
+            {
+                try { older.Dispose(); } catch { }
+                ReleasedCount++;
+            }
+        }
+
+        // 退出路径：把还暂存着的那一代也释放掉 / the exit path: release whatever is still parked
+        internal void ReleaseAll()
+        {
+            Icon retired = _retired;
+            _retired = null;
+            if (retired == null) return;
+            try { retired.Dispose(); } catch { }
+            ReleasedCount++;
         }
     }
 

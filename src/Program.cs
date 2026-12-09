@@ -16,7 +16,10 @@ namespace FastDiskInfo
         internal const string AppName = "FastDiskInfo";
         // 正式版版本号：v1.0.0 起不再带 beta 前缀（正式版用 v 开头的语义化版本，见全局 Git 版本规范）
         // Release version: from v1.0.0 on there is no beta prefix any more (stable releases use a v prefixed semver)
-        internal const string AppVersion = "1.0.0";
+        // 1.0.1 是补丁版本：托盘陈旧图标修复（周期强制重绘 + 延迟释放旧 HICON），不涉及格式与命令行行为变更
+        // 1.0.1 is a patch release: the stale tray icon fix (a periodic forced redraw plus the deferred release of the old
+        // HICON), with no format change and no command line change
+        internal const string AppVersion = "1.0.1";
         // 批次标记：预发布期用来区分内部批次（如 "batch1"）；正式版留空，横幅与 --version 不再输出括号后缀
         // Batch marker: distinguished internal batches during the pre-release period (for example "batch1"); a release
         // leaves it empty so neither the banner nor --version prints the parenthesised suffix any more.
@@ -2375,6 +2378,82 @@ namespace FastDiskInfo
                     }
                     Console.WriteLine("  build-icon      ->" + detail9.ToString() + (case9 ? " OK" : " FAIL"));
                     if (!case9) iconProblems++;
+
+                    // 10) 周期强制重绘：用生产常量模拟 60 分钟、每 2 秒一次的轮询，必须恰好触发 2 次
+                    //     0 次说明机制被关掉或间隔被改成极大值（陈旧图标不再自愈）；次数等于 tick 数说明改成了每次
+                    //     轮询都强制重绘（GDI 抖动）。这两种改坏方式都会让这条变红。
+                    // 10) the periodic forced redraw: simulate sixty minutes of two second ticks with the production constant
+                    //     and expect exactly two forces. Zero means the mechanism is disabled or the interval was made
+                    //     enormous, so a stale icon would never heal; a count equal to the number of ticks means every tick
+                    //     forces a redraw, which is exactly the GDI churn this has to avoid. Either regression turns this red.
+                    DateTime forceBase = new DateTime(2026, 12, 10, 0, 0, 0, DateTimeKind.Utc);
+                    int tickCount = (int)(60L * 60 * 1000 / TrayContext.PollIntervalMs);
+                    var prodClock = new ForcedRedrawClock(TrayContext.ForcedRedrawIntervalMs, forceBase);
+                    int prodForces = 0;
+                    DateTime firstForceUtc = DateTime.MinValue;
+                    DateTime lastForceUtc = DateTime.MinValue;
+                    for (int ti = 1; ti <= tickCount; ti++)
+                    {
+                        DateTime tickUtc = forceBase.AddMilliseconds((long)TrayContext.PollIntervalMs * ti);
+                        if (!prodClock.ShouldForce(tickUtc)) continue;
+                        prodForces++;
+                        if (firstForceUtc == DateTime.MinValue) firstForceUtc = tickUtc;
+                        lastForceUtc = tickUtc;
+                    }
+                    double forceGapMinutes = (lastForceUtc - firstForceUtc).TotalMinutes;
+
+                    // 对照组：间隔改成极大值时必须一次都不触发（模拟「把机制关掉」），证明这条用例真的在数次数
+                    // control group: an enormous interval must force nothing, which simulates disabling the mechanism and
+                    // proves that this case really counts the forces
+                    var offClock = new ForcedRedrawClock(int.MaxValue, forceBase);
+                    int offForces = 0;
+                    for (int ti = 1; ti <= tickCount; ti++)
+                    {
+                        if (offClock.ShouldForce(forceBase.AddMilliseconds((long)TrayContext.PollIntervalMs * ti))) offForces++;
+                    }
+
+                    bool case10 = TrayContext.ForcedRedrawIntervalMs >= 5 * 60 * 1000 &&
+                                  TrayContext.ForcedRedrawIntervalMs <= 120 * 60 * 1000 &&
+                                  prodForces == 2 && Math.Abs(forceGapMinutes - 30.0) < 0.05 &&
+                                  offForces == 0 && prodForces < tickCount;
+                    Console.WriteLine("  force-redraw    -> intervalMs=" + TrayContext.ForcedRedrawIntervalMs +
+                                      " ticks=" + tickCount + " forced=" + prodForces +
+                                      " gapMin=" + forceGapMinutes.ToString("0.0", CultureInfo.InvariantCulture) +
+                                      " off=" + offForces + (case10 ? " OK" : " FAIL"));
+                    if (!case10) iconProblems++;
+
+                    // 11) 延迟释放旧 HICON：换图标时被换下的那一代必须「先留着」，到下一次换图标才释放，退出时统一放掉。
+                    //     若把延迟释放改回「立刻 Dispose」，第二次换图标之后 ReleasedCount 会变成 1（而正确值是 0），
+                    //     暂存字段也不再持有旧图标，这条随即变红。
+                    // 11) the deferred release of the old HICON: the generation a swap replaced has to stay alive and is
+                    //     released only at the next swap, with the exit path releasing whatever is left. Reverting to an
+                    //     immediate Dispose makes ReleasedCount 1 instead of 0 right after the second swap and no longer
+                    //     parks the replaced icon, so this case turns red at once.
+                    var fakeSurface = new FakeIconSurface();
+                    var swapper = new IconSwapper();
+                    Icon iconA = TrayIconLogic.BuildIcon(TrayIconState.Idle, 16);
+                    Icon iconB = TrayIconLogic.BuildIcon(TrayIconState.Scanning, 16);
+                    Icon iconC = TrayIconLogic.BuildIcon(TrayIconState.Idle, 16);
+                    swapper.Swap(fakeSurface, iconA);
+                    bool retire1 = ReferenceEquals(fakeSurface.Current, iconA) && swapper.RetiredIcon == null &&
+                                   swapper.ReleasedCount == 0;
+                    swapper.Swap(fakeSurface, iconB);
+                    bool retire2 = ReferenceEquals(fakeSurface.Current, iconB) && ReferenceEquals(swapper.RetiredIcon, iconA) &&
+                                   swapper.ReleasedCount == 0;
+                    swapper.Swap(fakeSurface, iconC);
+                    bool retire3 = ReferenceEquals(fakeSurface.Current, iconC) && ReferenceEquals(swapper.RetiredIcon, iconB) &&
+                                   swapper.ReleasedCount == 1;
+                    swapper.ReleaseAll();
+                    bool retire4 = swapper.RetiredIcon == null && swapper.ReleasedCount == 2;
+                    bool case11 = retire1 && retire2 && retire3 && retire4;
+                    Console.WriteLine("  retire-icon     -> install=" + retire1 + " keptNext=" + retire2 +
+                                      " releasedAtNext=" + retire3 + " exitRelease=" + retire4 +
+                                      " released=" + swapper.ReleasedCount + (case11 ? " OK" : " FAIL"));
+                    if (!case11) iconProblems++;
+                    // 收尾：还挂在假宿主上的那一代由用例自己放掉，别让自检进程多留一个句柄
+                    // cleanup: the generation still installed on the fake host is released here so the self test process
+                    // does not keep an extra handle
+                    if (fakeSurface.Current != null) fakeSurface.Current.Dispose();
 
                     // 清理探测目录 / clean the probe tree up
                     try { if (Directory.Exists(probeRoot)) Directory.Delete(probeRoot, true); } catch { }
@@ -6682,6 +6761,24 @@ namespace FastDiskInfo
         {
             if (serials == null || serials.Count == 0) return "(empty)";
             return string.Join(",", serials.ToArray());
+        }
+
+        // 自检用的假图标宿主：只记账，绝不碰任何真实通知区域，因此不需要桌面会话
+        // the fake icon host used by the self test: it only keeps bookkeeping and never touches a real notification area,
+        // so no desktop session is needed
+        private sealed class FakeIconSurface : IIconSurface
+        {
+            private Icon _current;
+
+            public Icon Current
+            {
+                get { return _current; }
+            }
+
+            public void Install(Icon next)
+            {
+                _current = next;
+            }
         }
 
         // 自检用的脚本化控制台：按脚本回放输入，把输出收进内存，用来整条跑通交互流程
