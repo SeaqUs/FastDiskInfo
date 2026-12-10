@@ -3,6 +3,7 @@
 项目 FastDiskInfo 变更记录。格式：时间 / 做了什么 / 涉及文件 / 大小变化。
 （本文件代替 `<machine-root>\WorkLog`：本会话沙箱无法写该目录，改由项目内留痕，之后由有权限的会话转录。）
 （注：文中提到的 `probe/*.cs` 探针源码与 `DSH_README.md` 已于 2026-11-26 移入 `_internal/` 并从版本控制移除；历史条目保留原样以便追溯。）
+（发版策略 / release policy（2026-12-10 起 / effective 2026-12-10）：只有 minor 级功能更新（`vX.Y.Z` 里的 Y）才在 GitHub 发 Release 包（带可直接运行的单文件 exe + `SHA256SUMS.txt`）；补丁级（Z）只打 annotated tag，不发 Release、不上传任何资产、不改 Latest。首例是 `v1.0.1` 托盘图标自愈补丁：2026-12-10 只打 tag 指向提交 `64a0bb7`，releases 列表仍只有 v1.0.0。/ Only a minor feature release (the Y of `vX.Y.Z`) publishes a GitHub Release carrying a runnable single-file exe plus `SHA256SUMS.txt`; a patch release (Z) gets an annotated tag only, with no Release, no uploaded asset and no Latest change. The first case is `v1.0.1`, the tray icon healing patch: on 2026-12-10 it was only tagged at commit `64a0bb7`, and the releases list still holds v1.0.0 alone.）
 
 ---
 
