@@ -142,12 +142,77 @@ namespace FastDiskInfo
 
         // ---- 扫描状态探测 / scan-state probing ----
 
-        // <outRoot>\_state 下是否有任何一个 *.state.json 的 scanState 为 running
-        // whether any *.state.json under <outRoot>\_state reports scanState == "running"
-        // 只读文件开头 4KB：scanState 是状态文件里最早写出的字段，这样每 2 秒复检也不会把整个状态文件读进内存。
-        // only the first 4 KB are read: scanState is the earliest field the state writer emits, so a two-second
-        // re-check never pulls a whole state file into memory.
+        // 陈旧阈值：状态文件的时间字段（updatedAt 与 startedAt 取较新者）比当前时刻早超过该值，就判定这个 running
+        // 是孤儿状态（扫描进程被强杀或机器重启打断后留下的残留），不再视作「正在扫描」。
+        // 为什么取 30 分钟：ScanStateFile.Save 每落一次状态都会把 updatedAt 刷成当前 UTC，而扫描侧的 flush 策略缺省是
+        // FlushSecs=10 秒 / FlushDirs=500，即真实在跑的扫描最多落后几十秒；连 30 分钟都没有任何推进，只可能是写这份
+        // 状态文件的进程已经不在了。阈值比正常刷新周期大两个数量级：宁可晚半小时自愈，也绝不把正常扫描判成陈旧。
+        // The staleness threshold: when the newer of the state file's timestamps (updatedAt and startedAt) is more than
+        // this far behind now, the running state is an orphan left by a hard kill or a restart and no longer counts as
+        // scanning. Why thirty minutes: every ScanStateFile.Save refreshes updatedAt to the current UTC time, and the
+        // scanner flushes every ten seconds (FlushSecs) or every five hundred directories, so a live scan never lags
+        // more than a few tens of seconds. Thirty minutes without a single update can only mean the writer is gone. The
+        // threshold sits two orders of magnitude above the normal refresh period: healing half an hour late is far
+        // better than calling a live scan stale.
+        internal static readonly TimeSpan ScanStateStaleAfter = TimeSpan.FromMinutes(30);
+
+        // 陈旧告警的节流间隔：托盘每 2 秒复检一次，不节流会把日志写爆（本项目历史上出过 399 B / 6 秒的日志膨胀事故）
+        // the throttle interval of the stale warning: the tray re-checks every two seconds, so an unthrottled warning
+        // would flood the log, and this project has already been through a log growth incident of 399 B every six seconds
+        internal static readonly TimeSpan StaleWarnThrottle = TimeSpan.FromMinutes(10);
+
+        // 陈旧告警的上次打印时刻，按状态文件路径记账（仅内存，进程内节流用）
+        // the last printed time of the stale warning per state file path; in memory only, throttling is per process
+        private static readonly Dictionary<string, DateTime> s_staleWarnedUtc = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        // 一份状态文件的头部探测结果：状态字符串与两个时间字段
+        // the head probe result of one state file: the state string plus both timestamp fields
+        internal struct ScanStateHead
+        {
+            internal string ScanState;
+            internal string UpdatedAt;
+            internal string StartedAt;
+
+            // 判定用的时间戳：updatedAt 与 startedAt 取较新者；两者都解析不出则为 DateTime.MinValue
+            // the timestamp used for the decision: the newer of updatedAt and startedAt, MinValue when neither parses
+            internal DateTime NewestStamp()
+            {
+                DateTime updated = ScanStateFile.ParseStamp(UpdatedAt);
+                DateTime started = ScanStateFile.ParseStamp(StartedAt);
+                return updated > started ? updated : started;
+            }
+
+            // 是否真实地表示「正在扫描」：状态为 running 且时间戳未超阈值。
+            // 时间字段缺失或解析不出时按旧行为仍算在扫——升级前写的状态文件没有这些字段，把它们一律判成陈旧会把
+            // 正常续跑的状态一并误杀；向后兼容优先于激进自愈。
+            // whether this genuinely means running: the state is running and the timestamp is within the threshold. A
+            // missing or unparseable timestamp keeps the old behaviour and still counts as running, because state files
+            // written before this change carry no timestamps and treating them as stale would kill healthy resumes;
+            // backward compatibility comes before aggressive self healing.
+            internal bool IsRunning(DateTime nowUtc, TimeSpan staleAfter)
+            {
+                if (!string.Equals(ScanState, "running", StringComparison.OrdinalIgnoreCase)) return false;
+                DateTime stamp = NewestStamp();
+                if (stamp == DateTime.MinValue) return true;
+                return (nowUtc - stamp) <= staleAfter;
+            }
+        }
+
+        // <outRoot>\_state 下是否有任何一个 *.state.json 真实地报告「正在扫描」（running 且时间未超阈值）
+        // whether any *.state.json under <outRoot>\_state genuinely reports scanning: running with a timestamp inside
+        // the threshold
+        // 只读文件开头 8KB：scanState 与时间字段都在状态文件的前段，这样每 2 秒复检也不会把整个状态文件读进内存。
+        // only the first 8 KB are read: scanState and the timestamps all sit in the leading part of a state file, so a
+        // two-second re-check never pulls a whole state file into memory.
         internal static bool AnyScanRunning(string outRoot)
+        {
+            return AnyScanRunning(outRoot, DateTime.UtcNow);
+        }
+
+        // 同上，但由调用方给出「当前时刻」：自检用它固定时间基准，使陈旧判定可红绿验证
+        // the same probe with the current time supplied by the caller: the self test needs a fixed time base to make
+        // the staleness decision verifiable
+        internal static bool AnyScanRunning(string outRoot, DateTime nowUtc)
         {
             try
             {
@@ -169,8 +234,14 @@ namespace FastDiskInfo
 
                 foreach (string file in files)
                 {
-                    string state = ReadScanState(file);
-                    if (string.Equals(state, "running", StringComparison.OrdinalIgnoreCase)) return true;
+                    ScanStateHead head = ReadStateHead(file);
+                    if (head.IsRunning(nowUtc, ScanStateStaleAfter)) return true;
+                    // 是 running 但已陈旧：按「没在扫」处理，同时留一条节流告警便于现场排查
+                    // running but stale: treat it as not scanning and leave a throttled warning for field diagnosis
+                    if (string.Equals(head.ScanState, "running", StringComparison.OrdinalIgnoreCase))
+                    {
+                        WarnStaleOnce(file, head, nowUtc);
+                    }
                 }
                 return false;
             }
@@ -187,34 +258,168 @@ namespace FastDiskInfo
             }
         }
 
+        // 陈旧告警（按路径节流）/ the stale warning, throttled per path
+        private static void WarnStaleOnce(string file, ScanStateHead head, DateTime nowUtc)
+        {
+            try
+            {
+                lock (s_staleWarnedUtc)
+                {
+                    DateTime last;
+                    if (s_staleWarnedUtc.TryGetValue(file, out last) && (nowUtc - last) < StaleWarnThrottle) return;
+                    s_staleWarnedUtc[file] = nowUtc;
+                }
+                Log.Warn("[trayicon] running 状态已陈旧，不视作正在扫描 / stale running state ignored: " + file +
+                         " newestStamp=" + head.NewestStamp().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) +
+                         " thresholdMinutes=" + ((int)ScanStateStaleAfter.TotalMinutes).ToString(CultureInfo.InvariantCulture));
+            }
+            catch { }
+        }
+
         // 从状态文件开头取 scanState 的值；取不到返回空串
         // read the scanState value from the head of a state file; an empty string means it could not be read
         internal static string ReadScanState(string path)
         {
+            return ReadStateHead(path).ScanState;
+        }
+
+        // 从状态文件开头一次性取出 scanState / updatedAt / startedAt（8KB 头部，字段顺序与 ScanStateFile.Save 一致）
+        // read scanState, updatedAt and startedAt in one pass over the first 8 KB of a state file; the field order
+        // matches ScanStateFile.Save
+        internal static ScanStateHead ReadStateHead(string path)
+        {
+            var head = new ScanStateHead();
+            head.ScanState = string.Empty;
+            head.UpdatedAt = string.Empty;
+            head.StartedAt = string.Empty;
             try
             {
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 using (var reader = new StreamReader(fs, Encoding.UTF8))
                 {
-                    char[] buffer = new char[4096];
+                    char[] buffer = new char[8192];
                     int read = reader.Read(buffer, 0, buffer.Length);
-                    if (read <= 0) return string.Empty;
+                    if (read <= 0) return head;
                     string text = new string(buffer, 0, read);
-                    int key = text.IndexOf("\"scanState\"", StringComparison.Ordinal);
-                    if (key < 0) return string.Empty;
-                    int colon = text.IndexOf(':', key);
-                    if (colon < 0) return string.Empty;
-                    int open = text.IndexOf('"', colon + 1);
-                    if (open < 0) return string.Empty;
-                    int close = text.IndexOf('"', open + 1);
-                    if (close < 0) return string.Empty;
-                    return text.Substring(open + 1, close - open - 1);
+                    head.ScanState = Json.GetString(text, "scanState", string.Empty);
+                    head.UpdatedAt = Json.GetString(text, "updatedAt", string.Empty);
+                    head.StartedAt = Json.GetString(text, "startedAt", string.Empty);
                 }
             }
             catch
             {
-                return string.Empty;
+                // 读不到就保持空字段：scanState 为空即不视作在扫，时间字段为空即按「无时间戳」处理
+                // an unreadable head keeps the empty fields: an empty scanState means not scanning, and an empty
+                // timestamp is handled as "no timestamp"
             }
+            return head;
+        }
+
+        // 启动收敛：把「running 但已陈旧、且没有任何进程持有该卷扫描锁」的状态文件改写为 interrupted。
+        // 为什么是保守的双条件：新鲜 running 可能正是启动瞬间还在跑的恢复扫描，持锁的 running 说明另一进程正在扫，
+        // 两种情况都不能碰；只有「陈旧 + 无锁」才既不可能在跑、也不会有别的进程替我们把状态刷回去。
+        // 拿不准时宁可不收敛：这一层只负责把现场清干净，托盘的显示正确性由第一层的陈旧判定保证。
+        // Startup convergence: rewrite state files that say running while being stale and while no process holds the
+        // scan lock of that volume into interrupted. Why the two conditions are conservative: a fresh running state may
+        // be a resumed scan that is literally running right now, and a locked running state means another process is
+        // scanning, so neither may be touched. Only stale plus lock free can neither be running nor get its state
+        // refreshed by somebody else. When in doubt it converges nothing: this layer only cleans the scene, and the
+        // tray display is guaranteed by the staleness decision of the first layer.
+        internal static int ConvergeStaleRunningStates(string outRoot)
+        {
+            return ConvergeStaleRunningStates(outRoot, DateTime.UtcNow);
+        }
+
+        // 同上，由调用方给出「当前时刻」/ the same with the current time supplied by the caller
+        internal static int ConvergeStaleRunningStates(string outRoot, DateTime nowUtc)
+        {
+            int converged = 0;
+            try
+            {
+                if (string.IsNullOrEmpty(outRoot)) return 0;
+                string stateDir = Path.Combine(outRoot, "_state");
+                if (!Directory.Exists(stateDir)) return 0;
+
+                string[] files;
+                try
+                {
+                    files = Directory.GetFiles(stateDir, "*.state.json");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("[trayicon] 启动收敛：无法枚举状态目录 / startup convergence cannot enumerate the state directory: " +
+                             stateDir + " error=" + ex.GetType().Name + ": " + ex.Message);
+                    return 0;
+                }
+
+                foreach (string file in files)
+                {
+                    try
+                    {
+                        ScanStateHead head = ReadStateHead(file);
+                        // 只处理「running 且陈旧」的文件，其余（含新鲜 running 与时间字段缺失的旧文件）一律不碰
+                        // only files that are running and stale are handled; everything else is left alone, including a
+                        // fresh running state and legacy files without timestamps
+                        if (head.IsRunning(nowUtc, ScanStateStaleAfter)) continue;
+                        if (!string.Equals(head.ScanState, "running", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        ScanStateFile st = ScanStateFile.Load(file);
+                        if (st == null) continue;
+
+                        // 该卷的扫描锁被持有 = 有进程在扫，绝不改写
+                        // a held scan lock means another process is scanning, so the file is never rewritten
+                        string drive = DriveOfRoot(st.Root);
+                        if (drive != null)
+                        {
+                            string lockError;
+                            using (ScanLock lockHandle = ScanLock.TryAcquire(drive, out lockError))
+                            {
+                                if (lockHandle == null) continue;
+                            }
+                        }
+
+                        st.ScanState = "interrupted";
+                        st.FinishedAt = string.Empty;
+                        if (string.IsNullOrEmpty(st.LastError))
+                        {
+                            st.LastError = "stale running state converged at startup (no scan in progress)";
+                        }
+                        st.Save(file);
+                        converged++;
+                        Log.Warn("[trayicon] 启动收敛：陈旧 running 状态已改写为 interrupted / startup convergence rewrote a stale " +
+                                 "running state into interrupted: " + file +
+                                 " root=" + st.Root + " newestStamp=" +
+                                 head.NewestStamp().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture));
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("[trayicon] 启动收敛：处理单个状态文件失败 / startup convergence failed on one state file: " +
+                                 file + " error=" + ex.GetType().Name + ": " + ex.Message);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    Log.Warn("[trayicon] 启动收敛失败 / startup convergence failed: " + ex.GetType().Name + ": " + ex.Message);
+                }
+                catch { }
+            }
+            return converged;
+        }
+
+        // 从状态文件的 root 字段取盘符（形如 "U:\" 取 "U:"）；不是盘符形式（网络路径等）返回 null
+        // take the drive out of the state file's root field ("U:\" yields "U:"); a non drive form such as a network path
+        // returns null
+        private static string DriveOfRoot(string root)
+        {
+            if (string.IsNullOrEmpty(root)) return null;
+            if (root.Length < 2) return null;
+            if (root[1] != ':') return null;
+            char letter = root[0];
+            if (!char.IsLetter(letter)) return null;
+            return char.ToUpperInvariant(letter).ToString() + ":";
         }
 
         // ---- 绘制 / drawing ----

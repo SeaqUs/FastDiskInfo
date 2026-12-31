@@ -287,6 +287,25 @@ namespace FastDiskInfo
             _icon.DoubleClick += delegate { OpenSettings(); };
             _icon.Visible = true;
 
+            // 启动收敛：把上次异常退出（强杀 / 重启打断）留下的陈旧 running 状态文件先收敛为 interrupted，再画图标。
+            // 收敛本身失败绝不能挡住托盘启动，因此整段包在 try 里只记日志。
+            // Startup convergence: stale running state files left behind by an abnormal exit (a hard kill or a restart in
+            // the middle of a scan) are turned into interrupted before the icon is drawn. A failing convergence must never
+            // keep the tray from starting, so the whole step is wrapped and only logs on failure.
+            try
+            {
+                int converged = TrayIconLogic.ConvergeStaleRunningStates(_outRoot);
+                if (converged > 0)
+                {
+                    Log.Warn("[tray] 启动收敛完成 / startup convergence finished: converged=" +
+                             converged.ToString(CultureInfo.InvariantCulture) + " outRoot=" + _outRoot);
+                }
+            }
+            catch (Exception ex)
+            {
+                try { Log.Warn("[tray] 启动收敛失败 / startup convergence failed: " + ex.GetType().Name + ": " + ex.Message); } catch { }
+            }
+
             // 先按当前状态画一次图标，再启动复检 / draw the icon once, then start re-checking
             RefreshState(true);
 
