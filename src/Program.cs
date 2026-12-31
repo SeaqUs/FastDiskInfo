@@ -19,7 +19,7 @@ namespace FastDiskInfo
         // 1.0.1 是补丁版本：托盘陈旧图标修复（周期强制重绘 + 延迟释放旧 HICON），不涉及格式与命令行行为变更
         // 1.0.1 is a patch release: the stale tray icon fix (a periodic forced redraw plus the deferred release of the old
         // HICON), with no format change and no command line change
-        internal const string AppVersion = "1.0.1";
+        internal const string AppVersion = "1.0.2";
         // 批次标记：预发布期用来区分内部批次（如 "batch1"）；正式版留空，横幅与 --version 不再输出括号后缀
         // Batch marker: distinguished internal batches during the pre-release period (for example "batch1"); a release
         // leaves it empty so neither the banner nor --version prints the parenthesised suffix any more.
@@ -2320,6 +2320,129 @@ namespace FastDiskInfo
                                       " completeOnly=" + onlyCompleteIdle + " withRunning=" + withRunning +
                                       " parses=" + parsedRunning + "/" + parsedComplete + (case7 ? " OK" : " FAIL"));
                     if (!case7) iconProblems++;
+
+                    // 7b) 陈旧判定三例：running 但时间字段已超过阈值的孤儿状态不得再算「正在扫描」，
+                    //     新鲜 running 必须仍算「正在扫描」，非 running 一律不算。
+                    //     夹具取历史孤儿现场（P123_na_CloudFS：startedAt 2026-12-28、无 finishedAt、盘已不在线）的形状。
+                    // 7b) the three staleness cases: an orphan running state whose timestamp is past the threshold must no
+                    //     longer count as scanning, a fresh running state still must, and a non running state never does.
+                    //     The fixture copies the historical orphan (P123_na_CloudFS: startedAt 2026-12-28, no finishedAt,
+                    //     the volume is no longer online).
+                    string staleRoot = Path.Combine(s_options.OutRoot, "_selftest_trayicon_stale");
+                    string staleState = Path.Combine(staleRoot, "_state");
+                    bool staleIdle = false;
+                    bool freshRunning = false;
+                    bool completeIdle2 = false;
+                    bool legacyRunning = false;
+                    try
+                    {
+                        if (Directory.Exists(staleRoot)) Directory.Delete(staleRoot, true);
+                        Directory.CreateDirectory(staleState);
+
+                        string nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+                        string oldIso = DateTime.UtcNow.AddHours(-2).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+                        string staleFile = Path.Combine(staleState, "P123_na.state.json");
+                        string freshFile = Path.Combine(staleState, "F_22222222.state.json");
+                        string legacyFile = Path.Combine(staleState, "G_33333333.state.json");
+
+                        // a) 陈旧 running：两小时前最后一次推进 / a stale running state, last advanced two hours ago
+                        File.WriteAllText(staleFile,
+                            "{\n  \"scanState\": \"running\",\n  \"startedAt\": \"" + oldIso + "\",\n  \"updatedAt\": \"" + oldIso +
+                            "\",\n  \"root\": \"U:\\\\\"\n}\n", new UTF8Encoding(false));
+                        staleIdle = !TrayIconLogic.AnyScanRunning(staleRoot);
+
+                        // b) 非 running（陈旧的 complete 不算扫描）/ a non running state never counts, even when stale
+                        File.WriteAllText(staleFile,
+                            "{\n  \"scanState\": \"complete\",\n  \"updatedAt\": \"" + oldIso + "\",\n  \"root\": \"U:\\\\\"\n}\n",
+                            new UTF8Encoding(false));
+                        completeIdle2 = !TrayIconLogic.AnyScanRunning(staleRoot);
+
+                        // c) 新鲜 running：刚刚还在推进 / a fresh running state, advanced just now
+                        File.WriteAllText(freshFile,
+                            "{\n  \"scanState\": \"running\",\n  \"startedAt\": \"" + nowIso + "\",\n  \"updatedAt\": \"" + nowIso +
+                            "\",\n  \"root\": \"F:\\\\\"\n}\n", new UTF8Encoding(false));
+                        freshRunning = TrayIconLogic.AnyScanRunning(staleRoot);
+
+                        // d) 向后兼容：旧版状态文件没有时间字段时，running 仍按 running 处理（行为与改动前一致）
+                        // d) backward compatibility: a legacy state without timestamps still counts as running
+                        File.Delete(freshFile);
+                        File.WriteAllText(legacyFile,
+                            "{\n  \"scanState\": \"running\",\n  \"root\": \"G:\\\\\"\n}\n", new UTF8Encoding(false));
+                        legacyRunning = TrayIconLogic.AnyScanRunning(staleRoot);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("  stale-setup     -> " + ex.GetType().Name + ": " + ex.Message + " FAIL");
+                        iconProblems++;
+                    }
+                    bool case7b = staleIdle && freshRunning && completeIdle2 && legacyRunning;
+                    Console.WriteLine("  stale-running   -> staleIdle=" + staleIdle + " freshRunning=" + freshRunning +
+                                      " completeIdle=" + completeIdle2 + " legacyNoStampRunning=" + legacyRunning +
+                                      (case7b ? " OK" : " FAIL"));
+                    if (!case7b) iconProblems++;
+
+                    // 7c) 启动收敛：陈旧 running 被改写为 interrupted，且新鲜 running 与无时间字段的旧 running 必须原样保留
+                    //     （只收敛「陈旧 + 无扫描锁」这一种，绝不碰可能正在跑的扫描）
+                    // 7c) startup convergence: a stale running state is rewritten into interrupted while a fresh running state
+                    //     and a legacy running state without timestamps are left exactly as they are; only stale plus lock
+                    //     free is converged, a scan that may be running is never touched
+                    string convRoot = Path.Combine(s_options.OutRoot, "_selftest_trayicon_converge");
+                    string convState = Path.Combine(convRoot, "_state");
+                    int convCount = -1;
+                    string convStaleState = string.Empty;
+                    bool convFreshKept = false;
+                    bool convLegacyKept = false;
+                    bool convClearsFinishedAt = false;
+                    try
+                    {
+                        if (Directory.Exists(convRoot)) Directory.Delete(convRoot, true);
+                        Directory.CreateDirectory(convState);
+
+                        string convNowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+                        string convOldIso = DateTime.UtcNow.AddHours(-3).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+                        string convStaleFile = Path.Combine(convState, "P123_na.state.json");
+                        string convFreshFile = Path.Combine(convState, "K_11111111.state.json");
+                        string convLegacyFile = Path.Combine(convState, "L_22222222.state.json");
+
+                        // 陈旧 running 夹具：与 ScanStateFile.Load 的结构校验要求一致（volumeId / scanState / journalBytes）
+                        // the stale running fixture satisfies the structural validation of ScanStateFile.Load
+                        File.WriteAllText(convStaleFile,
+                            "{\n  \"version\": 1,\n  \"volumeId\": \"P123_na\",\n  \"root\": \"K:\\\\\",\n  \"engine\": \"direct\",\n" +
+                            "  \"schemaVersion\": 2,\n  \"scanState\": \"running\",\n  \"startedAt\": \"" + convOldIso + "\",\n" +
+                            "  \"finishedAt\": \"\",\n  \"updatedAt\": \"" + convOldIso + "\",\n  \"journalBytes\": 0\n}\n",
+                            new UTF8Encoding(false));
+                        File.WriteAllText(convFreshFile,
+                            "{\n  \"version\": 1,\n  \"volumeId\": \"K_11111111\",\n  \"root\": \"L:\\\\\",\n  \"engine\": \"direct\",\n" +
+                            "  \"schemaVersion\": 2,\n  \"scanState\": \"running\",\n  \"startedAt\": \"" + convNowIso + "\",\n" +
+                            "  \"finishedAt\": \"\",\n  \"updatedAt\": \"" + convNowIso + "\",\n  \"journalBytes\": 0\n}\n",
+                            new UTF8Encoding(false));
+                        File.WriteAllText(convLegacyFile,
+                            "{\n  \"volumeId\": \"L_22222222\",\n  \"scanState\": \"running\",\n  \"journalBytes\": 0\n}\n",
+                            new UTF8Encoding(false));
+
+                        convCount = TrayIconLogic.ConvergeStaleRunningStates(convRoot);
+                        convStaleState = TrayIconLogic.ReadScanState(convStaleFile);
+                        convFreshKept = string.Equals(TrayIconLogic.ReadScanState(convFreshFile), "running",
+                                                      StringComparison.OrdinalIgnoreCase);
+                        convLegacyKept = string.Equals(TrayIconLogic.ReadScanState(convLegacyFile), "running",
+                                                      StringComparison.OrdinalIgnoreCase);
+                        // interrupted 不允许带 finishedAt：读回整份状态确认 Save 的硬断言没有被绕过
+                        // an interrupted state must not carry a finishedAt, so the whole state is read back
+                        ScanStateFile convReloaded = ScanStateFile.Load(convStaleFile);
+                        convClearsFinishedAt = convReloaded != null && string.IsNullOrEmpty(convReloaded.FinishedAt);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("  converge-setup  -> " + ex.GetType().Name + ": " + ex.Message + " FAIL");
+                        iconProblems++;
+                    }
+                    bool case7c = convCount == 1 &&
+                                  string.Equals(convStaleState, "interrupted", StringComparison.OrdinalIgnoreCase) &&
+                                  convFreshKept && convLegacyKept && convClearsFinishedAt;
+                    Console.WriteLine("  converge        -> converged=" + convCount + " staleBecame='" + convStaleState +
+                                      "' freshKept=" + convFreshKept + " legacyKept=" + convLegacyKept +
+                                      " finishedAtEmpty=" + convClearsFinishedAt + (case7c ? " OK" : " FAIL"));
+                    if (!case7c) iconProblems++;
 
                     // 8) 绘制：每个尺寸都能画出来，且位图尺寸就等于请求的尺寸（4 倍超采样后缩回）
                     // 8) drawing: every size renders and the bitmap really has the requested size after the 4x downscale

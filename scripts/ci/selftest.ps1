@@ -51,6 +51,8 @@ $expectedWarnPatterns = @(
     '渲染未成功，保留本轮归档目录'                            # [STALE] 渲染失败用例故意让它保住本轮归档 / the failed-render case keeps this run's archive on purpose
     '旧命名时代的孤儿状态文件'                                # [MIGRATE] 迁移夹具故意放一个旧命名时代的孤儿状态文件 / the migration fixture plants an orphan from the letter era on purpose
     '卷容量读不到'                                            # [MIGRATE] 加固断言故意用「序列号不可用 + 容量 0」的假卷触发退化命名 / the hardening case uses a zero size fake volume on purpose
+    'running 状态已陈旧，不视作正在扫描'                      # [TRAYICON] stale-running 用例故意放一份三小时前的孤儿 running 状态 / the stale-running case plants a three-hour-old orphan running state on purpose
+    '启动收敛：陈旧 running 状态已改写为 interrupted'          # [TRAYICON] converge 用例故意让启动收敛改写那份陈旧的 running 状态 / the converge case lets startup convergence rewrite that stale running state on purpose
 )
 
 if (-not (Test-Path $exePath)) {
